@@ -1,0 +1,55 @@
+[workspace]
+
+[package]
+name = "deepseek-v41-ascend"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust DeepSeek-V4.1-Flash inference engine for Huawei Ascend 8x910B1 (direct CANN 9.3 ACLNN + HCCL + ACL Graph, zero Python)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+libc = "0.2"
+half = { version = "2", features = ["bytemuck", "num-traits"] }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1.10"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["loop_controls", "json", "preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[[bin]]
+name = "dsv41-ascend-smoke"
+path = "src/bin/cann_smoke.rs"
+
+[[bin]]
+name = "dsv41-load-bench"
+path = "src/bin/load_bench.rs"
+
+[[bin]]
+name = "dsv41-parity-check"
+path = "src/bin/parity_check.rs"
+
+[[bin]]
+name = "dsv41-op-test"
+path = "src/bin/op_unit_test.rs"
+
+[[bin]]
+name = "dsv41-ascend-serve"
+path = "src/bin/dsv41_ascend_serve.rs"
+
+[[bin]]
+name = "dsv41-bench"
+path = "src/bin/bench_client.rs"

@@ -1,0 +1,380 @@
+use crate::config::TextConfig;
+use crate::safetensors::MmapShard;
+use anyhow::{bail, Context, Result};
+use half::bf16;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use tokenizers::normalizers::{
+    Lowercase, NormalizerWrapper, Replace, Sequence, Strip, StripAccents, NFD, NFKC,
+};
+use tokenizers::Normalizer;
+
+pub const ENGRAM_DEPTH: usize = 3; // 2-gram, 3-gram, 4-gram
+pub const ENGRAM_HEADS: usize = 8;
+pub const ENGRAM_ROWS_PER_TOK: usize = ENGRAM_DEPTH * ENGRAM_HEADS; // 24
+pub const ENGRAM_HEAD_DIM: usize = 256;
+pub const ENGRAM_OUT_DIM: usize = ENGRAM_ROWS_PER_TOK * ENGRAM_HEAD_DIM; // 6144
+pub const ENGRAM_SCALE_GROUP: usize = 32; // 256 / 32 = 8 scales per row
+
+/// Exact DeepSeek-V4.1-Flash hash multipliers for engram_layer_ids = [1, 14]
+/// (compressed_vocab_size = 99092, np.random.default_rng(10007 * layer_id)).
+const DSV41_LAYER1_MULTS: [i64; 4] = [
+    76632096046245,
+    4839876093313,
+    35959672319349,
+    73987337458391,
+];
+const DSV41_LAYER14_MULTS: [i64; 4] = [
+    67716810739261,
+    51510806800915,
+    30921347202721,
+    82619226485591,
+];
+
+fn is_prime(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n % p == 0 {
+            return n == p;
+        }
+    }
+    let mut d = n - 1;
+    let mut r = 0u32;
+    while d % 2 == 0 {
+        d /= 2;
+        r += 1;
+    }
+    let mod_pow = |mut base: u128, mut exp: u64, m: u128| -> u128 {
+        let mut res = 1u128;
+        base %= m;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                res = (res * base) % m;
+            }
+            base = (base * base) % m;
+            exp >>= 1;
+        }
+        res
+    };
+    'witness: for a in [2u128, 7, 61] {
+        if a >= n as u128 {
+            continue;
+        }
+        let mut x = mod_pow(a, d, n as u128);
+        if x == 1 || x == (n - 1) as u128 {
+            continue;
+        }
+        for _ in 0..r - 1 {
+            x = (x * x) % (n as u128);
+            if x == (n - 1) as u128 {
+                continue 'witness;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn find_next_prime(start: u64, seen: &HashSet<u64>) -> u64 {
+    let mut c = start + 1;
+    while !is_prime(c) || seen.contains(&c) {
+        c += 1;
+    }
+    c
+}
+
+/// Pure-Rust Engram N-gram Hasher matching `vllm/models/deepseek_v41/common/engram.py` bit-for-bit.
+pub struct EngramHasher {
+    pub token_map: Vec<i32>,
+    pub compressed_vocab_size: usize,
+    pub primes: [[i64; ENGRAM_ROWS_PER_TOK]; 2],
+    pub offsets: [[i64; ENGRAM_ROWS_PER_TOK]; 2],
+    pub multipliers: [[i64; ENGRAM_DEPTH + 1]; 2],
+    pub pad_id: i64,
+    pub image_token_id: i32,
+    pub image_pad_token_id: i32,
+}
+
+impl EngramHasher {
+    pub fn build(model_dir: impl AsRef<Path>, tc: &TextConfig, image_token_id: i32) -> Result<Self> {
+        let tok_path = model_dir.as_ref().join("tokenizer.json");
+        let tokenizer = tokenizers::Tokenizer::from_file(&tok_path)
+            .map_err(|e| anyhow::anyhow!("Failed loading {}: {e}", tok_path.display()))?;
+
+        // Build exact NFKC -> NFD -> StripAccents -> Lowercase -> Replacews -> sentinel -> Strip -> restore normalizer
+        let sentinel = "\u{e000}";
+        let normalizer = Sequence::new(vec![
+            NormalizerWrapper::NFKC(NFKC),
+            NormalizerWrapper::NFD(NFD),
+            NormalizerWrapper::StripAccents(StripAccents),
+            NormalizerWrapper::Lowercase(Lowercase),
+            NormalizerWrapper::Replace(
+                Replace::new(tokenizers::normalizers::replace::ReplacePattern::Regex(
+                    r"[ \t\r\n]+".to_string(),
+                ), " ")
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            NormalizerWrapper::Replace(
+                Replace::new(tokenizers::normalizers::replace::ReplacePattern::Regex(
+                    r"^ $".to_string(),
+                ), sentinel)
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            NormalizerWrapper::from(Strip::new(true, true)),
+            NormalizerWrapper::Replace(
+                Replace::new(sentinel, " ").map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+        ]);
+
+        let vocab_len = tokenizer.get_vocab_size(true);
+        let mut key_to_new: HashMap<String, i32> = HashMap::with_capacity(tc.engram_compressed_vocab_size + 1024);
+        let mut token_map = vec![0i32; vocab_len.max(tc.vocab_size)];
+
+        for tid in 0..vocab_len {
+            let text = tokenizer
+                .decode(&[tid as u32], false)
+                .unwrap_or_default();
+            let key = if text.contains('\u{fffd}') {
+                tokenizer
+                    .id_to_token(tid as u32)
+                    .unwrap_or_else(|| text.clone())
+            } else {
+                let mut ns = tokenizers::NormalizedString::from(text.as_str());
+                let _ = normalizer.normalize(&mut ns);
+                let norm = ns.get().to_string();
+                if norm.is_empty() {
+                    text
+                } else {
+                    norm
+                }
+            };
+            let next_id = key_to_new.len() as i32;
+            let mapped = *key_to_new.entry(key).or_insert(next_id);
+            token_map[tid] = mapped;
+        }
+        let compressed_vocab_size = key_to_new.len();
+
+        // Compute exact primes & cumulative offsets for layers [1, 14]
+        let mut primes = [[0i64; ENGRAM_ROWS_PER_TOK]; 2];
+        let mut offsets = [[0i64; ENGRAM_ROWS_PER_TOK]; 2];
+        let mut seen: HashSet<u64> = HashSet::new();
+        for slot in 0..2 {
+            let mut off = 0i64;
+            for order in 0..ENGRAM_DEPTH {
+                let mut current = (tc.engram_vocab_size - 1) as u64;
+                for head in 0..ENGRAM_HEADS {
+                    current = find_next_prime(current, &seen);
+                    seen.insert(current);
+                    let col = order * ENGRAM_HEADS + head;
+                    primes[slot][col] = current as i64;
+                    offsets[slot][col] = off;
+                    off += current as i64;
+                }
+            }
+        }
+
+        let pad_id = token_map
+            .get(tc.engram_pad_token_id as usize)
+            .copied()
+            .unwrap_or(tc.engram_pad_token_id as i32) as i64;
+
+        Ok(Self {
+            token_map,
+            compressed_vocab_size,
+            primes,
+            offsets,
+            multipliers: [DSV41_LAYER1_MULTS, DSV41_LAYER14_MULTS],
+            pad_id,
+            image_token_id,
+            image_pad_token_id: image_token_id + 1,
+        })
+    }
+
+    #[inline]
+    pub fn compress_token(&self, token_id: i32) -> i64 {
+        if token_id < 0
+            || token_id == self.image_token_id
+            || token_id == self.image_pad_token_id
+        {
+            -1
+        } else {
+            self.token_map
+                .get(token_id as usize)
+                .copied()
+                .unwrap_or(0) as i64
+        }
+    }
+
+    /// Hash one token at `(current_compressed, lookback_3_oldest_first)` for `slot` (`0` = layer 1, `1` = layer 14).
+    /// Writes 24 row indices into `out_rows`.
+    #[inline]
+    pub fn hash_one(&self, slot: usize, cur: i64, lookback: [i64; 3], out_rows: &mut [usize; ENGRAM_ROWS_PER_TOK]) {
+        let m = &self.multipliers[slot];
+        let src = [cur, lookback[2], lookback[1], lookback[0]];
+        let mut blocked = false;
+        let mut prod = [0i64; 4];
+        for shift in 0..4 {
+            let s = src[shift];
+            if s == -1 {
+                blocked = true;
+            }
+            let val = if blocked { self.pad_id } else { s };
+            prod[shift] = val.wrapping_mul(m[shift]);
+        }
+        let mut rolling = prod[0];
+        let ps = &self.primes[slot];
+        let os = &self.offsets[slot];
+        for shift in 1..=ENGRAM_DEPTH {
+            rolling ^= prod[shift];
+            let base = (shift - 1) * ENGRAM_HEADS;
+            for h in 0..ENGRAM_HEADS {
+                let col = base + h;
+                let row = rolling.rem_euclid(ps[col]) + os[col];
+                out_rows[col] = row as usize;
+            }
+        }
+    }
+}
+
+/// Zero-copy shared host-RAM Engram tables (both layers 1 & 14 mmapped once and shared across all 8 NPU threads).
+pub struct EngramTables {
+    _shards: [Arc<MmapShard>; 2],
+    /// Raw byte slices into mmap for `layers.{1,14}.engram.embed.weight` (`[num_rows, 256]` i8)
+    weight_ptrs: [(*const i8, usize); 2],
+    /// Raw byte slices into mmap for `layers.{1,14}.engram.embed.scale` (`[num_rows, 8]` E8M0 u8)
+    scale_ptrs: [(*const u8, usize); 2],
+    e8m0_lut: [f32; 256],
+    /// Block-32 QuaRot rotation matrix (`[32, 32]` f32, or `[160, 32, 32]` if distinct per block)
+    pub quarot_block: Vec<f32>,
+    pub quarot_uniform: bool,
+}
+
+unsafe impl Send for EngramTables {}
+unsafe impl Sync for EngramTables {}
+
+impl EngramTables {
+    pub fn open(model_dir: impl AsRef<Path>, hidden_size: usize) -> Result<Self> {
+        let root = model_dir.as_ref();
+        let s1 = Arc::new(MmapShard::open(root.join("quant_model_weights-engram-1.safetensors"))?);
+        let s14 = Arc::new(MmapShard::open(root.join("quant_model_weights-engram-14.safetensors"))?);
+
+        let (w1_ptr, w1_rows, sc1_ptr, sc1_rows) = {
+            let (w1_m, w1_b) = s1.get_bytes("layers.1.engram.embed.weight")?;
+            let (sc1_m, sc1_b) = s1.get_bytes("layers.1.engram.embed.scale")?;
+            if w1_m.shape[1] != ENGRAM_HEAD_DIM || sc1_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
+                bail!("Unexpected engram-1 shape: w={:?} s={:?}", w1_m.shape, sc1_m.shape);
+            }
+            (w1_b.as_ptr() as *const i8, w1_m.shape[0], sc1_b.as_ptr(), sc1_m.shape[0])
+        };
+        let (w14_ptr, w14_rows, sc14_ptr, sc14_rows) = {
+            let (w14_m, w14_b) = s14.get_bytes("layers.14.engram.embed.weight")?;
+            let (sc14_m, sc14_b) = s14.get_bytes("layers.14.engram.embed.scale")?;
+            if w14_m.shape[1] != ENGRAM_HEAD_DIM || sc14_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
+                bail!("Unexpected engram-14 shape: w={:?} s={:?}", w14_m.shape, sc14_m.shape);
+            }
+            (w14_b.as_ptr() as *const i8, w14_m.shape[0], sc14_b.as_ptr(), sc14_m.shape[0])
+        };
+
+        // Precompute exact OCP E8M0 -> f32 LUT: 2^(e - 127)
+        let mut e8m0_lut = [0.0f32; 256];
+        for e in 0..255usize {
+            e8m0_lut[e] = 2.0f32.powi(e as i32 - 127);
+        }
+        e8m0_lut[255] = 0.0;
+
+        // Load QuaRot global_rotation block32 diagonal from optional/quarot.safetensors
+        let (quarot_block, quarot_uniform) = load_quarot_blocks(root, hidden_size)?;
+
+        Ok(Self {
+            _shards: [s1, s14],
+            weight_ptrs: [(w1_ptr, w1_rows), (w14_ptr, w14_rows)],
+            scale_ptrs: [(sc1_ptr, sc1_rows), (sc14_ptr, sc14_rows)],
+            e8m0_lut,
+            quarot_block,
+            quarot_uniform,
+        })
+    }
+
+    /// Parallel CPU gather + INT8*E8M0 dequant directly into `[num_tokens, 6144]` BF16 buffer!
+    /// All 8 NPU worker threads can share this read-only table concurrently with zero lock contention.
+    pub fn lookup_batch_bf16(
+        &self,
+        slot: usize,
+        row_indices: &[[usize; ENGRAM_ROWS_PER_TOK]],
+        out_bf16: &mut [bf16],
+    ) {
+        let (w_base, max_rows) = self.weight_ptrs[slot];
+        let (s_base, _) = self.scale_ptrs[slot];
+        let lut = &self.e8m0_lut;
+        let w_addr = w_base as usize;
+        let s_addr = s_base as usize;
+
+        out_bf16
+            .par_chunks_exact_mut(ENGRAM_OUT_DIM)
+            .zip(row_indices.par_iter())
+            .for_each(|(tok_out, rows)| {
+                let w_ptr = w_addr as *const i8;
+                let s_ptr = s_addr as *const u8;
+                for (h, &row) in rows.iter().enumerate() {
+                    let r = row.min(max_rows - 1);
+                    let dst = &mut tok_out[h * ENGRAM_HEAD_DIM..(h + 1) * ENGRAM_HEAD_DIM];
+                    unsafe {
+                        let wr = w_ptr.add(r * ENGRAM_HEAD_DIM);
+                        let sr = s_ptr.add(r * 8);
+                        for g in 0..8 {
+                            let scale = lut[*sr.add(g) as usize];
+                            let base = g * 32;
+                            for j in 0..32 {
+                                // Exact: i8 (<=7 mantissa bits) * 2^(e-127) has zero lower 16 mantissa bits in f32!
+                                let v = (*wr.add(base + j) as f32) * scale;
+                                dst[base + j] = bf16::from_bits((v.to_bits() >> 16) as u16);
+                            }
+                        }
+                    }
+                }
+            });
+    }
+}
+
+fn load_quarot_blocks(model_dir: &Path, hidden_size: usize) -> Result<(Vec<f32>, bool)> {
+    let qpath = model_dir.join("optional/quarot.safetensors");
+    if !qpath.is_file() {
+        // Identity 32x32
+        let mut id = vec![0.0f32; 32 * 32];
+        for i in 0..32 {
+            id[i * 32 + i] = 1.0;
+        }
+        return Ok((id, true));
+    }
+    let shard = MmapShard::open(&qpath)
+        .with_context(|| format!("Failed opening {}", qpath.display()))?;
+    let (meta, bytes) = shard.get_bytes("global_rotation")?;
+    if meta.shape != [hidden_size, hidden_size] || meta.dtype != "F32" {
+        bail!("Unexpected quarot global_rotation: {:?} {}", meta.shape, meta.dtype);
+    }
+    let n_blocks = hidden_size / 32;
+    let f32s: &[f32] = unsafe {
+        std::slice::from_raw_parts(bytes.as_ptr() as *const f32, hidden_size * hidden_size)
+    };
+    let mut blocks = vec![0.0f32; n_blocks * 32 * 32];
+    for b in 0..n_blocks {
+        let r0 = b * 32;
+        for i in 0..32 {
+            let src_row = (r0 + i) * hidden_size + r0;
+            let dst_row = b * 1024 + i * 32;
+            blocks[dst_row..dst_row + 32].copy_from_slice(&f32s[src_row..src_row + 32]);
+        }
+    }
+    // Check if all 160 diagonal 32x32 blocks are identical (common QuaRot Hadamard block)
+    let first = &blocks[0..1024];
+    let uniform = (1..n_blocks).all(|b| &blocks[b * 1024..(b + 1) * 1024] == first);
+    if uniform {
+        Ok((first.to_vec(), true))
+    } else {
+        Ok((blocks, false))
+    }
+}

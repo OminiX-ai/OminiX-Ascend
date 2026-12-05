@@ -1,0 +1,1248 @@
+use crate::chat::{Detok, ThinkSplit, Tokens};
+use crate::dspark::DsparkProposeBatch;
+use crate::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
+use crate::model::{DeepSeekV41Engine, StepBatch};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+#[derive(Clone, Debug)]
+pub struct SamplingParams {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+    pub top_logprobs: usize,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 1024,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: None,
+            stop: Vec::new(),
+            top_logprobs: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum StreamEvent {
+    Token {
+        token_id: i32,
+        reasoning_delta: String,
+        content_delta: String,
+        top_logprobs: Option<Vec<(i32, f32)>>,
+    },
+    Done {
+        finish_reason: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        reasoning_tokens: usize,
+        cached_prompt_tokens: usize,
+    },
+    Error(String),
+}
+
+pub struct GenerateRequest {
+    pub prompt_ids: Vec<i32>,
+    pub thinking: bool,
+    pub sampling: SamplingParams,
+    pub tx: mpsc::UnboundedSender<StreamEvent>,
+}
+
+/// Prometheus-compatible live metrics (zero-lock atomics).
+#[derive(Default)]
+pub struct EngineMetrics {
+    pub requests_running: AtomicUsize,
+    pub requests_waiting: AtomicUsize,
+    pub prefix_cache_queries: AtomicU64,
+    pub prefix_cache_hits: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
+    pub generation_tokens_total: AtomicU64,
+    pub steps_total: AtomicU64,
+    pub last_step_us: AtomicU64,
+    pub spec_verify_steps_total: AtomicU64,
+    pub spec_accepted_tokens_total: AtomicU64,
+    pub spec_draft_tokens_total: AtomicU64,
+}
+
+impl EngineMetrics {
+    pub fn render_prometheus(&self, model_name: &str) -> String {
+        let running = self.requests_running.load(Ordering::Relaxed);
+        let waiting = self.requests_waiting.load(Ordering::Relaxed);
+        let queries = self.prefix_cache_queries.load(Ordering::Relaxed);
+        let hits = self.prefix_cache_hits.load(Ordering::Relaxed);
+        let prompt = self.prompt_tokens_total.load(Ordering::Relaxed);
+        let gen = self.generation_tokens_total.load(Ordering::Relaxed);
+        let steps = self.steps_total.load(Ordering::Relaxed);
+        let step_us = self.last_step_us.load(Ordering::Relaxed);
+        let spec_steps = self.spec_verify_steps_total.load(Ordering::Relaxed);
+        let spec_acc = self.spec_accepted_tokens_total.load(Ordering::Relaxed);
+        let spec_draft = self.spec_draft_tokens_total.load(Ordering::Relaxed);
+        let avg_acc = if spec_steps > 0 {
+            spec_acc as f64 / spec_steps as f64
+        } else {
+            0.0
+        };
+        format!(
+            "# TYPE vllm:num_requests_running gauge\n\
+             vllm:num_requests_running{{model_name=\"{model_name}\"}} {running}\n\
+             # TYPE vllm:num_requests_waiting gauge\n\
+             vllm:num_requests_waiting{{model_name=\"{model_name}\"}} {waiting}\n\
+             # TYPE vllm:prefix_cache_queries_total counter\n\
+             vllm:prefix_cache_queries_total{{model_name=\"{model_name}\"}} {queries}\n\
+             # TYPE vllm:prefix_cache_hits_total counter\n\
+             vllm:prefix_cache_hits_total{{model_name=\"{model_name}\"}} {hits}\n\
+             # TYPE vllm:prompt_tokens_total counter\n\
+             vllm:prompt_tokens_total{{model_name=\"{model_name}\"}} {prompt}\n\
+             # TYPE vllm:generation_tokens_total counter\n\
+             vllm:generation_tokens_total{{model_name=\"{model_name}\"}} {gen}\n\
+             # TYPE ominix:steps_total counter\n\
+             ominix:steps_total{{model_name=\"{model_name}\"}} {steps}\n\
+             # TYPE ominix:last_step_latency_us gauge\n\
+             ominix:last_step_latency_us{{model_name=\"{model_name}\"}} {step_us}\n\
+             # TYPE ominix:spec_verify_steps_total counter\n\
+             ominix:spec_verify_steps_total{{model_name=\"{model_name}\"}} {spec_steps}\n\
+             # TYPE ominix:spec_accepted_tokens_total counter\n\
+             ominix:spec_accepted_tokens_total{{model_name=\"{model_name}\"}} {spec_acc}\n\
+             # TYPE ominix:spec_draft_tokens_total counter\n\
+             ominix:spec_draft_tokens_total{{model_name=\"{model_name}\"}} {spec_draft}\n\
+             # TYPE ominix:spec_avg_accept_tokens gauge\n\
+             ominix:spec_avg_accept_tokens{{model_name=\"{model_name}\"}} {avg_acc:.3}\n"
+        )
+    }
+}
+
+/// Fast deterministic SplitMix64 PRNG for pure-Rust top-p/top-k/temperature sampling.
+struct Rng64(u64);
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e3779b97f4a7c15)
+    }
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+fn sample_from_logits(logits: &[f32], params: &SamplingParams, rng: &mut Rng64) -> i32 {
+    verify_or_sample_from_logits(logits, None, params, rng).0
+}
+
+/// Exact lossless speculative verification + sampling for both greedy (`temperature == 0`)
+/// and stochastic (`temperature > 0`, `top_p`, `top_k`) decoding!
+/// For a deterministic draft token `d`: accepts `d` with exact probability `p_target(d)`,
+/// otherwise resamples from residual `p_target(x) / (1 - p_target(d))` over `x != d`
+/// -> marginal output distribution equals `p_target(x)` identically!
+fn verify_or_sample_from_logits(
+    logits: &[f32],
+    draft_tok: Option<i32>,
+    params: &SamplingParams,
+    rng: &mut Rng64,
+) -> (i32, bool) {
+    if params.temperature <= 1e-6 {
+        let mut best_id = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_id = i;
+            }
+        }
+        let tok = best_id as i32;
+        return (tok, draft_tok == Some(tok));
+    }
+    let inv_t = 1.0 / params.temperature;
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut cands: Vec<(usize, f32)> = Vec::with_capacity(256);
+    let cutoff = max_v - 18.0 * params.temperature;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= cutoff {
+            cands.push((i, ((v - max_v) * inv_t).exp()));
+        }
+    }
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    if params.top_k > 0 && cands.len() > params.top_k {
+        cands.truncate(params.top_k);
+    }
+    let sum_all: f32 = cands.iter().map(|&(_, p)| p).sum();
+    if params.top_p < 1.0 && cands.len() > 1 {
+        let mut cum = 0.0f32;
+        let mut keep = 1usize;
+        for (idx, &(_, p)) in cands.iter().enumerate() {
+            cum += p / sum_all;
+            keep = idx + 1;
+            if cum >= params.top_p {
+                break;
+            }
+        }
+        cands.truncate(keep);
+    }
+    let total: f32 = cands.iter().map(|&(_, p)| p).sum();
+    if let Some(d) = draft_tok {
+        let p_d = cands
+            .iter()
+            .find(|&&(id, _)| id as i32 == d)
+            .map_or(0.0, |&(_, w)| w / total.max(1e-30));
+        if rng.next_f32() < p_d {
+            return (d, true);
+        }
+        // Rejected: exact residual sample from `p_target(x)` with `d` removed
+        let rem_total: f32 = cands
+            .iter()
+            .filter(|&&(id, _)| id as i32 != d)
+            .map(|&(_, w)| w)
+            .sum();
+        if rem_total > 0.0 {
+            let mut r = rng.next_f32() * rem_total;
+            for &(id, w) in &cands {
+                if id as i32 == d {
+                    continue;
+                }
+                if r <= w {
+                    return (id as i32, false);
+                }
+                r -= w;
+            }
+        }
+        let fallback = cands
+            .iter()
+            .find(|&&(id, _)| id as i32 != d)
+            .or_else(|| cands.first())
+            .map_or(0, |&(id, _)| id as i32);
+        return (fallback, false);
+    }
+
+    let mut r = rng.next_f32() * total;
+    for &(id, p) in &cands {
+        if r <= p {
+            return (id as i32, false);
+        }
+        r -= p;
+    }
+    (cands.first().map_or(0, |&(id, _)| id as i32), false)
+}
+
+/// Choose optimal DSpark speculation length `K` based on max active decode batch per DP replica:
+/// `K=5` through `b_dp <= 16` (`C <= 32` DP2 -> 1,128 tok/s) and `K=3` at `b_dp = 32` (`C = 64` DP2 -> 1,303 tok/s!).
+#[inline]
+fn adaptive_spec_k(max_b_dp: usize, max_spec_k: usize) -> usize {
+    if max_spec_k == 0 {
+        return 0;
+    }
+    let cap = if max_b_dp <= 32 { 5 } else { 3 };
+    max_spec_k.min(cap)
+}
+
+struct ActiveSeq {
+    seq_slot: usize,
+    all_ids: Vec<i32>,
+    prompt_len: usize,
+    cached_prompt_tokens: usize,
+    /// Number of tokens whose KV cache has already been computed (starts at `cached_prompt_tokens`).
+    computed_len: usize,
+    /// Number of 256-token APC chunks already sealed.
+    sealed_chunks: usize,
+    last_apc_hash: u64,
+    swa_blocks: Vec<i32>,
+    c2_blocks: Vec<i32>,
+    sampling: SamplingParams,
+    rng: Rng64,
+    detok: Detok,
+    split: ThinkSplit,
+    generated_tokens: usize,
+    reasoning_tokens: usize,
+    emitted_tail: String,
+    /// Pending DSpark speculative draft tokens (`len == k_draft` when verify-ready, empty otherwise).
+    draft_tokens: Vec<i32>,
+    tx: mpsc::UnboundedSender<StreamEvent>,
+}
+
+/// Emit one verified/sampled token to the client SSE stream. Returns `true` if sequence is now finished.
+fn emit_token_to_seq(
+    seq: &mut ActiveSeq,
+    next_tok: i32,
+    lp_opt: Option<Vec<(i32, f32)>>,
+    tokens: &Tokens,
+    metrics: &EngineMetrics,
+) -> bool {
+    seq.generated_tokens += 1;
+    metrics.generation_tokens_total.fetch_add(1, Ordering::Relaxed);
+
+    if next_tok == tokens.eos {
+        let (r_tail, c_tail) = seq.split.finish();
+        if !r_tail.is_empty() || !c_tail.is_empty() {
+            let _ = seq.tx.send(StreamEvent::Token {
+                token_id: next_tok,
+                reasoning_delta: r_tail,
+                content_delta: c_tail,
+                top_logprobs: lp_opt,
+            });
+        }
+        let _ = seq.tx.send(StreamEvent::Done {
+            finish_reason: "stop".to_string(),
+            prompt_tokens: seq.prompt_len,
+            completion_tokens: seq.generated_tokens,
+            reasoning_tokens: seq.reasoning_tokens,
+            cached_prompt_tokens: seq.cached_prompt_tokens,
+        });
+        return true;
+    }
+
+    seq.all_ids.push(next_tok);
+    let piece = seq.detok.push(tokens, next_tok);
+    let was_in_content = seq.split.in_content();
+    let (r_delta, c_delta) = seq.split.push(&piece);
+    if !was_in_content && (!r_delta.is_empty() || !seq.split.in_content()) {
+        seq.reasoning_tokens += 1;
+    }
+
+    let mut hit_stop = false;
+    if !seq.sampling.stop.is_empty() && !c_delta.is_empty() {
+        seq.emitted_tail.push_str(&c_delta);
+        if seq.emitted_tail.len() > 256 {
+            let keep = seq.emitted_tail.len() - 128;
+            if seq.emitted_tail.is_char_boundary(keep) {
+                seq.emitted_tail.drain(..keep);
+            }
+        }
+        for st in &seq.sampling.stop {
+            if !st.is_empty() && seq.emitted_tail.ends_with(st) {
+                hit_stop = true;
+                break;
+            }
+        }
+    }
+
+    let send_ok = seq
+        .tx
+        .send(StreamEvent::Token {
+            token_id: next_tok,
+            reasoning_delta: r_delta,
+            content_delta: c_delta,
+            top_logprobs: lp_opt,
+        })
+        .is_ok();
+
+    if !send_ok {
+        return true;
+    }
+    if hit_stop || seq.generated_tokens >= seq.sampling.max_tokens {
+        let (r_tail, c_tail) = seq.split.finish();
+        if !r_tail.is_empty() || !c_tail.is_empty() {
+            let _ = seq.tx.send(StreamEvent::Token {
+                token_id: -1,
+                reasoning_delta: r_tail,
+                content_delta: c_tail,
+                top_logprobs: None,
+            });
+        }
+        let _ = seq.tx.send(StreamEvent::Done {
+            finish_reason: if hit_stop { "stop" } else { "length" }.to_string(),
+            prompt_tokens: seq.prompt_len,
+            completion_tokens: seq.generated_tokens,
+            reasoning_tokens: seq.reasoning_tokens,
+            cached_prompt_tokens: seq.cached_prompt_tokens,
+        });
+        return true;
+    }
+    false
+}
+
+enum SchedBatch {
+    Normal(Vec<(usize, bool, usize)>),
+    Verify {
+        k_ver: usize,
+        entries: Vec<(usize, usize)>, // (seq_idx, start_pos)
+    },
+}
+
+struct DpReplicaState {
+    blk_mgr: PrefixBlockManager,
+    free_seq_slots: VecDeque<usize>,
+    waiting: VecDeque<GenerateRequest>,
+    active: Vec<ActiveSeq>,
+    /// Tracks recent first-256-token prefix hashes cached on this DP replica for affinity routing.
+    known_prefix_hashes: HashMap<u64, u64>,
+    tick: u64,
+}
+
+impl DpReplicaState {
+    fn new(num_blocks: usize, max_seqs: usize) -> Self {
+        let mut free_seq_slots = VecDeque::with_capacity(max_seqs);
+        for s in 0..max_seqs {
+            free_seq_slots.push_back(s);
+        }
+        Self {
+            blk_mgr: PrefixBlockManager::new(num_blocks),
+            free_seq_slots,
+            waiting: VecDeque::new(),
+            active: Vec::new(),
+            known_prefix_hashes: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn admit_waiting(&mut self, max_seqs_per_dp: usize) {
+        while self.active.len() < max_seqs_per_dp && !self.waiting.is_empty() {
+            // Check minimal free blocks before popping
+            let need_min = 4usize;
+            if self.blk_mgr.free_swa_blocks() < need_min || self.blk_mgr.free_c2_blocks() < need_min {
+                break;
+            }
+            let Some(req) = self.waiting.pop_front() else { break };
+            let Some(seq_slot) = self.free_seq_slots.pop_front() else {
+                self.waiting.push_front(req);
+                break;
+            };
+            let prompt_len = req.prompt_ids.len();
+            let (mut swa_blocks, mut c2_blocks, matched_tokens, last_hash) =
+                self.blk_mgr.match_prefix(&req.prompt_ids);
+            let need_swa = (prompt_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            let need_c2 = ((prompt_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+
+            let mut alloc_ok = true;
+            while swa_blocks.len() < need_swa {
+                match self.blk_mgr.alloc_swa_block() {
+                    Ok(b) => swa_blocks.push(b),
+                    Err(_) => { alloc_ok = false; break; }
+                }
+            }
+            while alloc_ok && c2_blocks.len() < need_c2 {
+                match self.blk_mgr.alloc_c2_block() {
+                    Ok(b) => c2_blocks.push(b),
+                    Err(_) => { alloc_ok = false; break; }
+                }
+            }
+            if !alloc_ok {
+                self.blk_mgr.free_sequence_blocks(&swa_blocks, &c2_blocks);
+                self.free_seq_slots.push_front(seq_slot);
+                self.waiting.push_front(req);
+                break;
+            }
+
+            if prompt_len >= 256 {
+                let h0 = PrefixBlockManager::hash_256(0, &req.prompt_ids[..256]);
+                self.tick += 1;
+                self.known_prefix_hashes.insert(h0, self.tick);
+            }
+
+            let seed = req.sampling.seed.unwrap_or(0x5eed_cafe_1234_5678);
+            self.active.push(ActiveSeq {
+                seq_slot,
+                all_ids: req.prompt_ids,
+                prompt_len,
+                cached_prompt_tokens: matched_tokens,
+                computed_len: matched_tokens,
+                sealed_chunks: matched_tokens / 256,
+                last_apc_hash: last_hash,
+                swa_blocks,
+                c2_blocks,
+                sampling: req.sampling,
+                rng: Rng64::new(seed),
+                detok: Detok::default(),
+                split: ThinkSplit::new(req.thinking),
+                generated_tokens: 0,
+                reasoning_tokens: 0,
+                emitted_tail: String::new(),
+                draft_tokens: Vec::new(),
+                tx: req.tx,
+            });
+        }
+    }
+
+    fn verify_ready_k(&self) -> Option<usize> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let mut k_opt: Option<usize> = None;
+        for seq in &self.active {
+            if seq.computed_len + 1 != seq.all_ids.len() {
+                return None;
+            }
+            if seq.draft_tokens.is_empty() {
+                return None;
+            }
+            let k = seq.draft_tokens.len();
+            if let Some(prev) = k_opt {
+                if prev != k {
+                    return None;
+                }
+            } else {
+                k_opt = Some(k);
+            }
+        }
+        k_opt
+    }
+
+    fn build_verify_batch(&mut self, k_ver: usize) -> (StepBatch, SchedBatch) {
+        if self.active.is_empty() {
+            return (StepBatch::dummy(), SchedBatch::Verify { k_ver, entries: Vec::new() });
+        }
+        let q_len = 1 + k_ver;
+        let b = self.active.len();
+        let mut token_ids = Vec::with_capacity(b * q_len);
+        let mut positions = Vec::with_capacity(b * q_len);
+        let mut lookbacks = Vec::with_capacity(b * q_len);
+        let mut seq_slots = Vec::with_capacity(b);
+        let mut cu_seqlens_q = Vec::with_capacity(b + 1);
+        cu_seqlens_q.push(0);
+        let mut seq_lens = Vec::with_capacity(b);
+        let mut swa_block_tables = Vec::with_capacity(b);
+        let mut c2_block_tables = Vec::with_capacity(b);
+        let mut need_top_lp = 0usize;
+        let mut need_full_logits = false;
+        let mut entries = Vec::with_capacity(b);
+
+        for (idx, seq) in self.active.iter_mut().enumerate() {
+            let start_pos = seq.computed_len;
+            let end_pos = start_pos + q_len;
+            let need_swa = (end_pos + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            let need_c2 = ((end_pos / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+            let mut oom = false;
+            while seq.swa_blocks.len() < need_swa {
+                match self.blk_mgr.alloc_swa_block() {
+                    Ok(blk) => seq.swa_blocks.push(blk),
+                    Err(_) => { oom = true; break; }
+                }
+            }
+            while !oom && seq.c2_blocks.len() < need_c2 {
+                match self.blk_mgr.alloc_c2_block() {
+                    Ok(blk) => seq.c2_blocks.push(blk),
+                    Err(_) => { oom = true; break; }
+                }
+            }
+            if oom {
+                continue;
+            }
+            let anchor = seq.all_ids[start_pos];
+            let mut cand = Vec::with_capacity(q_len);
+            cand.push(anchor);
+            cand.extend_from_slice(&seq.draft_tokens[..k_ver]);
+
+            for j in 0..q_len {
+                let pos = start_pos + j;
+                token_ids.push(cand[j]);
+                positions.push(pos as i32);
+                let get_tok = |p: isize| -> i32 {
+                    if p < 0 {
+                        -1
+                    } else if (p as usize) < start_pos {
+                        seq.all_ids[p as usize]
+                    } else {
+                        cand[(p as usize) - start_pos]
+                    }
+                };
+                lookbacks.push([
+                    get_tok(pos as isize - 3),
+                    get_tok(pos as isize - 2),
+                    get_tok(pos as isize - 1),
+                ]);
+            }
+            seq_slots.push(seq.seq_slot);
+            cu_seqlens_q.push(token_ids.len() as i32);
+            seq_lens.push(end_pos as i32);
+            swa_block_tables.push(seq.swa_blocks.clone());
+            c2_block_tables.push(seq.c2_blocks.clone());
+            if seq.sampling.top_logprobs > need_top_lp {
+                need_top_lp = seq.sampling.top_logprobs;
+            }
+            if seq.sampling.temperature > 1e-6 {
+                need_full_logits = true;
+            }
+            entries.push((idx, start_pos));
+        }
+
+        if entries.is_empty() {
+            return (StepBatch::dummy(), SchedBatch::Verify { k_ver, entries });
+        }
+        let t_tot = token_ids.len();
+        let batch = StepBatch {
+            token_ids,
+            positions,
+            lookbacks,
+            seq_slots,
+            cu_seqlens_q,
+            seq_lens,
+            swa_block_tables,
+            c2_block_tables,
+            logit_token_indices: (0..t_tot).collect(),
+            return_top_logprobs: need_top_lp,
+            return_full_logits: need_full_logits,
+            is_dummy: false,
+        };
+        (batch, SchedBatch::Verify { k_ver, entries })
+    }
+
+    fn build_step_batch(
+        &mut self,
+        max_batched_tokens: usize,
+    ) -> (StepBatch, Vec<(usize, bool, usize)>) {
+        if self.active.is_empty() {
+            return (StepBatch::dummy(), Vec::new());
+        }
+        // Build continuous batch: include ALL decode-ready sequences (1 token each) first,
+        // then fill remaining token budget with chunked prefills!
+        let mut token_ids = Vec::new();
+        let mut positions = Vec::new();
+        let mut lookbacks = Vec::new();
+        let mut seq_slots = Vec::new();
+        let mut cu_seqlens_q = vec![0i32];
+        let mut seq_lens = Vec::new();
+        let mut swa_block_tables = Vec::new();
+        let mut c2_block_tables = Vec::new();
+        let mut logit_token_indices = Vec::new();
+        let mut need_top_lp = 0usize;
+        let mut need_full_logits = false;
+        // `(active_idx, produces_next_token, new_computed_len)`
+        let mut scheduled = Vec::new();
+
+        // Reserve 1 token per decode sequence first so decode latency never stalls behind long prefill!
+        let decode_count = self
+            .active
+            .iter()
+            .filter(|s| s.computed_len + 1 >= s.all_ids.len())
+            .count();
+        let mut prefill_budget = max_batched_tokens.saturating_sub(decode_count);
+
+        for (idx, seq) in self.active.iter_mut().enumerate() {
+            let remaining = seq.all_ids.len().saturating_sub(seq.computed_len);
+            if remaining == 0 {
+                continue;
+            }
+            let chunk = if remaining == 1 {
+                1
+            } else {
+                let take = remaining.min(prefill_budget);
+                if take == 0 {
+                    continue;
+                }
+                prefill_budget -= take;
+                take
+            };
+
+            let start = seq.computed_len;
+            let end = start + chunk;
+            // Ensure enough KV blocks allocated for `end`
+            let need_swa = (end + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            let need_c2 = ((end / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+            let mut oom = false;
+            while seq.swa_blocks.len() < need_swa {
+                match self.blk_mgr.alloc_swa_block() {
+                    Ok(b) => seq.swa_blocks.push(b),
+                    Err(_) => { oom = true; break; }
+                }
+            }
+            while !oom && seq.c2_blocks.len() < need_c2 {
+                match self.blk_mgr.alloc_c2_block() {
+                    Ok(b) => seq.c2_blocks.push(b),
+                    Err(_) => { oom = true; break; }
+                }
+            }
+            if oom {
+                continue;
+            }
+
+            for pos in start..end {
+                token_ids.push(seq.all_ids[pos]);
+                positions.push(pos as i32);
+                lookbacks.push([
+                    if pos >= 3 { seq.all_ids[pos - 3] } else { -1 },
+                    if pos >= 2 { seq.all_ids[pos - 2] } else { -1 },
+                    if pos >= 1 { seq.all_ids[pos - 1] } else { -1 },
+                ]);
+            }
+            seq_slots.push(seq.seq_slot);
+            cu_seqlens_q.push(token_ids.len() as i32);
+            seq_lens.push(end as i32);
+            swa_block_tables.push(seq.swa_blocks.clone());
+            c2_block_tables.push(seq.c2_blocks.clone());
+
+            let produces_token = end == seq.all_ids.len();
+            if produces_token {
+                logit_token_indices.push(token_ids.len() - 1);
+                if seq.sampling.top_logprobs > need_top_lp {
+                    need_top_lp = seq.sampling.top_logprobs;
+                }
+                if seq.sampling.temperature > 1e-6 {
+                    need_full_logits = true;
+                }
+            }
+            scheduled.push((idx, produces_token, end));
+        }
+
+        if scheduled.is_empty() {
+            return (StepBatch::dummy(), Vec::new());
+        }
+        if logit_token_indices.is_empty() {
+            // Pure chunked-prefill step: compute dummy logit for last token to keep LM head non-empty
+            logit_token_indices.push(token_ids.len() - 1);
+        }
+
+        let batch = StepBatch {
+            token_ids,
+            positions,
+            lookbacks,
+            seq_slots,
+            cu_seqlens_q,
+            seq_lens,
+            swa_block_tables,
+            c2_block_tables,
+            logit_token_indices,
+            return_top_logprobs: need_top_lp,
+            return_full_logits: need_full_logits,
+            is_dummy: false,
+        };
+        (batch, scheduled)
+    }
+}
+
+/// Asynchronous continuous-batching Scheduler driving `DeepSeekV41Engine` on a dedicated engine thread.
+pub struct ContinuousScheduler {
+    pub metrics: Arc<EngineMetrics>,
+    pub tokens: Arc<Tokens>,
+    pub dp_size: usize,
+    inbox: Arc<(Mutex<(Vec<GenerateRequest>, bool)>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ContinuousScheduler {
+    pub fn start(
+        engine: Arc<DeepSeekV41Engine>,
+        tokens: Arc<Tokens>,
+        max_seqs_per_dp: usize,
+        max_batched_tokens_per_dp: usize,
+        max_spec_k: usize,
+    ) -> Self {
+        let dp_size = engine.mode.dp_size();
+        let metrics = Arc::new(EngineMetrics::default());
+        let inbox = Arc::new((Mutex::new((Vec::<GenerateRequest>::new(), false)), Condvar::new()));
+
+        let m_c = Arc::clone(&metrics);
+        let t_c = Arc::clone(&tokens);
+        let in_c = Arc::clone(&inbox);
+        let eng_c = Arc::clone(&engine);
+
+        let handle = std::thread::Builder::new()
+            .name("dsv41-scheduler".to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                scheduler_loop(
+                    eng_c,
+                    t_c,
+                    m_c,
+                    in_c,
+                    max_seqs_per_dp,
+                    max_batched_tokens_per_dp,
+                    max_spec_k,
+                );
+            })
+            .expect("spawn scheduler thread");
+
+        Self {
+            metrics,
+            tokens,
+            dp_size,
+            inbox,
+            thread: Some(handle),
+        }
+    }
+
+    pub fn submit(&self, req: GenerateRequest) {
+        let mut g = self.inbox.0.lock().unwrap();
+        g.0.push(req);
+        self.inbox.1.notify_one();
+    }
+}
+
+impl Drop for ContinuousScheduler {
+    fn drop(&mut self) {
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.1 = true;
+            self.inbox.1.notify_all();
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn scheduler_loop(
+    engine: Arc<DeepSeekV41Engine>,
+    tokens: Arc<Tokens>,
+    metrics: Arc<EngineMetrics>,
+    inbox: Arc<(Mutex<(Vec<GenerateRequest>, bool)>, Condvar)>,
+    max_seqs_per_dp: usize,
+    max_batched_tokens_per_dp: usize,
+    max_spec_k: usize,
+) {
+    let dp_size = engine.mode.dp_size();
+    let use_dspark = engine.load_mtp && max_spec_k > 0;
+    let mut replicas: Vec<DpReplicaState> = (0..dp_size)
+        .map(|_| DpReplicaState::new(engine.num_kv_blocks, engine.max_seqs))
+        .collect();
+
+    loop {
+        // 1. Drain incoming requests (block only when ALL replicas are completely idle!)
+        let any_busy = replicas
+            .iter()
+            .any(|r| !r.active.is_empty() || !r.waiting.is_empty());
+        let new_reqs = {
+            let mut g = inbox.0.lock().unwrap();
+            if !any_busy {
+                metrics.requests_running.store(0, Ordering::Relaxed);
+                metrics.requests_waiting.store(0, Ordering::Relaxed);
+                while g.0.is_empty() && !g.1 {
+                    g = inbox.1.wait(g).unwrap();
+                }
+            }
+            if g.1 && g.0.is_empty() && !any_busy {
+                break;
+            }
+            std::mem::take(&mut g.0)
+        };
+
+        // Strictly balanced DP routing (tie-break by prefix cache affinity so DP0/DP1 NEVER skew!)
+        for req in new_reqs {
+            let target_dp = if dp_size == 1 {
+                0
+            } else {
+                let h0 = if req.prompt_ids.len() >= 256 {
+                    Some(PrefixBlockManager::hash_256(0, &req.prompt_ids[..256]))
+                } else {
+                    None
+                };
+                let loads: Vec<usize> = replicas
+                    .iter()
+                    .map(|r| r.active.len() + r.waiting.len())
+                    .collect();
+                let min_load = *loads.iter().min().unwrap();
+                let mut best = loads.iter().position(|&l| l == min_load).unwrap();
+                if let Some(h) = h0 {
+                    for (d, rep) in replicas.iter().enumerate() {
+                        if rep.known_prefix_hashes.contains_key(&h) && loads[d] == min_load {
+                            best = d;
+                            break;
+                        }
+                    }
+                }
+                best
+            };
+            replicas[target_dp].waiting.push_back(req);
+        }
+
+        // 2. Admit waiting requests on each DP replica
+        let mut total_running = 0usize;
+        let mut total_waiting = 0usize;
+        let mut total_apc_q = 0u64;
+        let mut total_apc_h = 0u64;
+        for rep in &mut replicas {
+            rep.admit_waiting(max_seqs_per_dp);
+            total_running += rep.active.len();
+            total_waiting += rep.waiting.len();
+            total_apc_q += rep.blk_mgr.prefix_cache_queries;
+            total_apc_h += rep.blk_mgr.prefix_cache_hits;
+        }
+        metrics.requests_running.store(total_running, Ordering::Relaxed);
+        metrics.requests_waiting.store(total_waiting, Ordering::Relaxed);
+        metrics.prefix_cache_queries.store(total_apc_q, Ordering::Relaxed);
+        metrics.prefix_cache_hits.store(total_apc_h, Ordering::Relaxed);
+
+        if total_running == 0 {
+            continue;
+        }
+
+        // 3. Decide between synchronized Speculative Verify step (AclGraph q_len=K+1) vs Normal step
+        let uniform_verify_k = if use_dspark {
+            let mut k_all: Option<usize> = None;
+            let mut ok = true;
+            for rep in &replicas {
+                if rep.active.is_empty() {
+                    continue;
+                }
+                if let Some(k) = rep.verify_ready_k() {
+                    if let Some(prev) = k_all {
+                        if prev != k {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        k_all = Some(k);
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok { k_all } else { None }
+        } else {
+            None
+        };
+
+        let mut dp_batches = Vec::with_capacity(dp_size);
+        let mut dp_scheds = Vec::with_capacity(dp_size);
+        let mut dp_step_positions: Vec<Vec<i32>> = Vec::with_capacity(dp_size);
+
+        if let Some(k_ver) = uniform_verify_k {
+            for rep in &mut replicas {
+                let (b, s) = rep.build_verify_batch(k_ver);
+                dp_step_positions.push(b.positions.clone());
+                dp_batches.push(b);
+                dp_scheds.push(s);
+            }
+        } else {
+            for rep in &mut replicas {
+                for seq in &mut rep.active {
+                    seq.draft_tokens.clear();
+                }
+                let (b, s) = rep.build_step_batch(max_batched_tokens_per_dp);
+                dp_step_positions.push(b.positions.clone());
+                dp_batches.push(b);
+                dp_scheds.push(SchedBatch::Normal(s));
+            }
+        }
+
+        // 4. Execute forward step across all 8× Ascend 910B1 NPUs!
+        let t_step = Instant::now();
+        let step_res = engine.forward_step(dp_batches);
+        let step_us = t_step.elapsed().as_micros() as u64;
+        metrics.steps_total.fetch_add(1, Ordering::Relaxed);
+        metrics.last_step_us.store(step_us, Ordering::Relaxed);
+
+        let outputs = match step_res {
+            Ok(o) => o,
+            Err(e) => {
+                let msg = format!("Engine step error: {e:#}");
+                tracing::error!("{msg}");
+                for rep in &mut replicas {
+                    for seq in rep.active.drain(..) {
+                        let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                        rep.blk_mgr.free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                        rep.free_seq_slots.push_back(seq.seq_slot);
+                    }
+                }
+                continue;
+            }
+        };
+
+        // 5. Verify/sample tokens, seal APC chunks, prepare DSpark context commits, & retire finished seqs
+        let mut dp_ctx_commit: Vec<(bool, Vec<i32>, Vec<i32>, Vec<(i32, i32)>)> =
+            Vec::with_capacity(dp_size);
+
+        for (dp, (rep, sched)) in replicas.iter_mut().zip(dp_scheds.into_iter()).enumerate() {
+            let out = &outputs[dp];
+            let mut finished_indices = Vec::new();
+            let mut ctx_swa_slots = vec![0i32; dp_step_positions[dp].len()];
+            let mut c2_carry_commits: Vec<(i32, i32)> = Vec::new();
+            let mut need_ctx_commit = false;
+
+            match sched {
+                SchedBatch::Normal(entries) => {
+                    let mut logit_cursor = 0usize;
+                    for (e_idx, (seq_idx, produces_token, new_computed_len)) in
+                        entries.into_iter().enumerate()
+                    {
+                        let seq = &mut rep.active[seq_idx];
+                        let newly_computed = new_computed_len.saturating_sub(seq.computed_len);
+                        if seq.generated_tokens == 0 {
+                            metrics
+                                .prompt_tokens_total
+                                .fetch_add(newly_computed as u64, Ordering::Relaxed);
+                        }
+                        seq.computed_len = new_computed_len;
+
+                        while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
+                            let c = seq.sealed_chunks;
+                            let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
+                            let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
+                            let b0 = seq.swa_blocks[c * 2];
+                            let b1 = seq.swa_blocks[c * 2 + 1];
+                            let c2 = seq.c2_blocks[c];
+                            rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
+                            seq.last_apc_hash = h;
+                            seq.sealed_chunks += 1;
+                        }
+
+                        if out.ran_graphed && e_idx < ctx_swa_slots.len() && new_computed_len > 0 {
+                            let pos = new_computed_len - 1;
+                            let bid = seq.swa_blocks[pos / KV_BLOCK_SIZE];
+                            ctx_swa_slots[e_idx] =
+                                bid * (KV_BLOCK_SIZE as i32) + (pos % KV_BLOCK_SIZE) as i32;
+                            need_ctx_commit = true;
+                        }
+
+                        if !produces_token {
+                            continue;
+                        }
+
+                        let row_i = logit_cursor;
+                        logit_cursor += 1;
+
+                        let next_tok = if let Some(ref fl) = out.full_logits {
+                            sample_from_logits(&fl[row_i], &seq.sampling, &mut seq.rng)
+                        } else {
+                            out.greedy_tokens[row_i]
+                        };
+                        let lp_opt =
+                            if seq.sampling.top_logprobs > 0 && row_i < out.top_logprobs.len() {
+                                Some(out.top_logprobs[row_i].clone())
+                            } else {
+                                None
+                            };
+
+                        if emit_token_to_seq(seq, next_tok, lp_opt, &tokens, &metrics) {
+                            finished_indices.push(seq_idx);
+                        }
+                    }
+                }
+                SchedBatch::Verify { k_ver, entries } => {
+                    let q_len = 1 + k_ver;
+                    for (e_idx, (seq_idx, start_pos)) in entries.into_iter().enumerate() {
+                        let seq = &mut rep.active[seq_idx];
+                        let drafts = std::mem::take(&mut seq.draft_tokens);
+                        let row_base = e_idx * q_len;
+                        let mut accepted = 0usize;
+                        let mut done = false;
+
+                        for j in 0..k_ver {
+                            let row_i = row_base + j;
+                            let lp_opt = if seq.sampling.top_logprobs > 0
+                                && row_i < out.top_logprobs.len()
+                            {
+                                Some(out.top_logprobs[row_i].clone())
+                            } else {
+                                None
+                            };
+                            let (tok, matched) = if let Some(ref fl) = out.full_logits {
+                                verify_or_sample_from_logits(
+                                    &fl[row_i],
+                                    Some(drafts[j]),
+                                    &seq.sampling,
+                                    &mut seq.rng,
+                                )
+                            } else {
+                                let g = out.greedy_tokens[row_i];
+                                (g, g == drafts[j])
+                            };
+                            accepted += 1;
+                            if emit_token_to_seq(seq, tok, lp_opt, &tokens, &metrics) {
+                                done = true;
+                                break;
+                            }
+                            if !matched {
+                                break;
+                            }
+                            if j + 1 == k_ver {
+                                // All K drafts accepted -> emit bonus token from `row_base + k_ver`!
+                                let bonus_row = row_base + k_ver;
+                                let blp = if seq.sampling.top_logprobs > 0
+                                    && bonus_row < out.top_logprobs.len()
+                                {
+                                    Some(out.top_logprobs[bonus_row].clone())
+                                } else {
+                                    None
+                                };
+                                let bonus_tok = if let Some(ref fl) = out.full_logits {
+                                    sample_from_logits(&fl[bonus_row], &seq.sampling, &mut seq.rng)
+                                } else {
+                                    out.greedy_tokens[bonus_row]
+                                };
+                                accepted += 1;
+                                if emit_token_to_seq(seq, bonus_tok, blp, &tokens, &metrics) {
+                                    done = true;
+                                }
+                            }
+                        }
+
+                        metrics.spec_verify_steps_total.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .spec_accepted_tokens_total
+                            .fetch_add(accepted as u64, Ordering::Relaxed);
+                        metrics
+                            .spec_draft_tokens_total
+                            .fetch_add(k_ver as u64, Ordering::Relaxed);
+
+                        seq.computed_len = start_pos + accepted;
+
+                        while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
+                            let c = seq.sealed_chunks;
+                            let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
+                            let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
+                            let b0 = seq.swa_blocks[c * 2];
+                            let b1 = seq.swa_blocks[c * 2 + 1];
+                            let c2 = seq.c2_blocks[c];
+                            rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
+                            seq.last_apc_hash = h;
+                            seq.sealed_chunks += 1;
+                        }
+
+                        if !done {
+                            if out.ran_graphed {
+                                for j in 0..accepted {
+                                    let pos = start_pos + j;
+                                    let bid = seq.swa_blocks[pos / KV_BLOCK_SIZE];
+                                    ctx_swa_slots[row_base + j] =
+                                        bid * (KV_BLOCK_SIZE as i32) + (pos % KV_BLOCK_SIZE) as i32;
+                                }
+                                need_ctx_commit = true;
+                                let last_valid_pos = start_pos + accepted - 1;
+                                if last_valid_pos % 2 == 0 {
+                                    c2_carry_commits.push((
+                                        (row_base + accepted - 1) as i32,
+                                        seq.seq_slot as i32,
+                                    ));
+                                }
+                            }
+                        } else {
+                            finished_indices.push(seq_idx);
+                        }
+                    }
+                }
+            }
+
+            // Retire finished sequences in reverse order so indices stay valid
+            finished_indices.sort_unstable();
+            finished_indices.dedup();
+            for idx in finished_indices.into_iter().rev() {
+                let seq = rep.active.swap_remove(idx);
+                rep.blk_mgr
+                    .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                rep.free_seq_slots.push_back(seq.seq_slot);
+            }
+
+            dp_ctx_commit.push((
+                need_ctx_commit,
+                std::mem::take(&mut dp_step_positions[dp]),
+                ctx_swa_slots,
+                c2_carry_commits,
+            ));
+        }
+
+        // 6. DSpark 3-layer parallel block MTP commit + draft proposal!
+        if use_dspark {
+            let max_dec_b = replicas
+                .iter()
+                .map(|r| {
+                    r.active
+                        .iter()
+                        .filter(|s| s.computed_len + 1 == s.all_ids.len())
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            let any_commit = dp_ctx_commit
+                .iter()
+                .any(|(c, _, _, cc)| *c || !cc.is_empty());
+
+            if max_dec_b > 0 || any_commit {
+                let k_next = adaptive_spec_k(max_dec_b.max(1), max_spec_k);
+                let mut dp_props = Vec::with_capacity(dp_size);
+                let mut dp_target_idxs: Vec<Vec<usize>> = Vec::with_capacity(dp_size);
+
+                for (dp, rep) in replicas.iter_mut().enumerate() {
+                    let (commit_ctx, ctx_positions, ctx_swa_slots, c2_carry_commits) =
+                        std::mem::replace(
+                            &mut dp_ctx_commit[dp],
+                            (false, Vec::new(), Vec::new(), Vec::new()),
+                        );
+
+                    // Only draft if ALL active seqs on this replica are decode-ready (so next step is uniform verify!)
+                    let all_decode = !rep.active.is_empty()
+                        && rep
+                            .active
+                            .iter()
+                            .all(|s| s.computed_len + 1 == s.all_ids.len());
+
+                    if all_decode {
+                        let mut anchors = Vec::with_capacity(rep.active.len());
+                        let mut anchor_pos = Vec::with_capacity(rep.active.len());
+                        let mut swa_bts = Vec::with_capacity(rep.active.len());
+                        let mut target_idxs = Vec::with_capacity(rep.active.len());
+
+                        for (idx, seq) in rep.active.iter_mut().enumerate() {
+                            let ap = seq.computed_len;
+                            let need_swa = (ap + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                            while seq.swa_blocks.len() < need_swa {
+                                if let Ok(blk) = rep.blk_mgr.alloc_swa_block() {
+                                    seq.swa_blocks.push(blk);
+                                } else {
+                                    break;
+                                }
+                            }
+                            anchors.push(seq.all_ids[ap]);
+                            anchor_pos.push(ap as i32);
+                            swa_bts.push(seq.swa_blocks.clone());
+                            target_idxs.push(idx);
+                        }
+                        dp_props.push(DsparkProposeBatch {
+                            commit_ctx,
+                            ctx_positions,
+                            ctx_swa_slots,
+                            c2_carry_commits,
+                            k_draft: k_next,
+                            anchor_tokens: anchors,
+                            anchor_positions: anchor_pos,
+                            swa_block_tables: swa_bts,
+                            is_dummy: false,
+                        });
+                        dp_target_idxs.push(target_idxs);
+                    } else if commit_ctx || !c2_carry_commits.is_empty() {
+                        // Commit context KV / C2 carry even if this DP has no decode-ready batch
+                        dp_props.push(DsparkProposeBatch {
+                            commit_ctx,
+                            ctx_positions,
+                            ctx_swa_slots,
+                            c2_carry_commits,
+                            k_draft: k_next,
+                            anchor_tokens: vec![1],
+                            anchor_positions: vec![0],
+                            swa_block_tables: vec![vec![0]],
+                            is_dummy: false,
+                        });
+                        dp_target_idxs.push(Vec::new());
+                    } else {
+                        dp_props.push(DsparkProposeBatch::dummy(k_next));
+                        dp_target_idxs.push(Vec::new());
+                    }
+                }
+
+                match engine.dspark_propose(dp_props) {
+                    Ok(dp_drafts) => {
+                        for (dp, rep) in replicas.iter_mut().enumerate() {
+                            for (slot_i, &seq_idx) in dp_target_idxs[dp].iter().enumerate() {
+                                if slot_i < dp_drafts[dp].len() {
+                                    rep.active[seq_idx].draft_tokens = dp_drafts[dp][slot_i].clone();
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("DSpark propose error (falling back to non-spec): {e:#}");
+                        for rep in &mut replicas {
+                            for seq in &mut rep.active {
+                                seq.draft_tokens.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

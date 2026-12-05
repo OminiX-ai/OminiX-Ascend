@@ -1,0 +1,3271 @@
+pub mod ffi;
+
+use anyhow::{bail, Result};
+use ffi::*;
+use std::ffi::{c_void, CStr, CString};
+use std::ptr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I8,
+    U8,
+    I32,
+    I64,
+    I4,
+    Bool,
+}
+
+impl DType {
+    pub fn to_acl(self) -> i32 {
+        match self {
+            DType::F32 => ACL_FLOAT,
+            DType::F16 => ACL_FLOAT16,
+            DType::BF16 => ACL_BF16,
+            DType::I8 => ACL_INT8,
+            DType::U8 => ACL_UINT8,
+            DType::I32 => ACL_INT32,
+            DType::I64 => ACL_INT64,
+            DType::I4 => ACL_INT4,
+            DType::Bool => ACL_BOOL,
+        }
+    }
+
+    pub fn to_hccl(self) -> i32 {
+        match self {
+            DType::F32 => HCCL_DATA_TYPE_FP32,
+            DType::F16 => HCCL_DATA_TYPE_FP16,
+            DType::BF16 => HCCL_DATA_TYPE_BFP16,
+            DType::I8 | DType::I4 => HCCL_DATA_TYPE_INT8,
+            DType::U8 => HCCL_DATA_TYPE_UINT8,
+            DType::I32 => HCCL_DATA_TYPE_INT32,
+            DType::I64 => HCCL_DATA_TYPE_INT64,
+            DType::Bool => HCCL_DATA_TYPE_INT8,
+        }
+    }
+
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            DType::F32 | DType::I32 => 4,
+            DType::F16 | DType::BF16 => 2,
+            DType::I8 | DType::U8 | DType::I4 | DType::Bool => 1,
+            DType::I64 => 8,
+        }
+    }
+}
+
+pub fn last_acl_err() -> String {
+    unsafe {
+        let p = aclGetRecentErrMsg();
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}
+
+#[inline]
+pub fn check_acl(code: AclError, ctx: &str) -> Result<()> {
+    if code == ACL_SUCCESS {
+        Ok(())
+    } else {
+        let msg = last_acl_err();
+        bail!("ACL error {code} in {ctx}: {msg}")
+    }
+}
+
+#[inline]
+pub fn check_aclnn(code: AclnnStatus, ctx: &str) -> Result<()> {
+    if code == ACLNN_SUCCESS {
+        Ok(())
+    } else {
+        let msg = last_acl_err();
+        bail!("ACLNN error {code} in {ctx}: {msg}")
+    }
+}
+
+#[inline]
+pub fn check_hccl(code: HcclResult, ctx: &str) -> Result<()> {
+    if code == HCCL_SUCCESS {
+        Ok(())
+    } else {
+        let s = unsafe {
+            let p = HcclGetErrorString(code);
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        };
+        let msg = last_acl_err();
+        bail!("HCCL error {code} ({s}) in {ctx}: {msg}")
+    }
+}
+
+/// Set CANN runtime environment variables before `aclInit` (zero Python needed).
+pub fn init_cann_env() {
+    let cann_home = std::env::var("ASCEND_HOME_PATH")
+        .unwrap_or_else(|_| "/data/cann/cann-9.3.0.P257".to_string());
+    let pairs = [
+        ("ASCEND_HOME_PATH", cann_home.clone()),
+        ("ASCEND_TOOLKIT_HOME", cann_home.clone()),
+        ("ASCEND_OPP_PATH", format!("{cann_home}/opp")),
+        ("ASCEND_AICPU_PATH", cann_home.clone()),
+        ("HCCL_OP_EXPANSION_MODE", "AIV".to_string()),
+        ("HCCL_INTRA_ROCE_ENABLE", "1".to_string()),
+        ("TASK_QUEUE_ENABLE", "1".to_string()),
+        ("ACLNN_CACHE_LIMIT", "100000".to_string()),
+    ];
+    for (k, v) in pairs {
+        if std::env::var_os(k).is_none() {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
+/// Process-global ACL runtime guard.
+pub struct AclRuntime;
+
+impl AclRuntime {
+    pub fn init() -> Result<Self> {
+        init_cann_env();
+        let rc = unsafe { aclInit(ptr::null()) };
+        // ACL_ERROR_REPEAT_INITIALIZE = 100002 is harmless
+        if rc != ACL_SUCCESS && rc != 100002 {
+            check_acl(rc, "aclInit")?;
+        }
+        Ok(Self)
+    }
+
+    pub fn device_count() -> Result<u32> {
+        let mut count = 0u32;
+        check_acl(unsafe { aclrtGetDeviceCount(&mut count) }, "aclrtGetDeviceCount")?;
+        Ok(count)
+    }
+}
+
+impl Drop for AclRuntime {
+    fn drop(&mut self) {
+        let _ = unsafe { aclFinalize() };
+    }
+}
+
+/// Per-device execution context + main/aux streams + dedicated workspaces + bump HBM arenas (eager + graph).
+pub struct DeviceCtx {
+    pub device_id: i32,
+    pub stream: AclrtStream,
+    pub aux_stream: AclrtStream,
+    pub ev_fork: AclrtEvent,
+    pub ev_join: AclrtEvent,
+    pub workspace_ptr: *mut c_void,
+    pub workspace_cap: usize,
+    pub aux_workspace_ptr: *mut c_void,
+    pub aux_workspace_cap: usize,
+    pub workspace_gen: u64,
+    pub arena_ptr: *mut c_void,
+    pub arena_cap: usize,
+    pub arena_off: usize,
+    /// Persistent scratch arena exclusively for AclGraph-captured decode intermediates
+    /// (disjoint from eager `arena` and shared safely across all decode buckets).
+    pub graph_arena_ptr: *mut c_void,
+    pub graph_arena_cap: usize,
+    pub graph_arena_off: usize,
+    pub use_graph_arena: bool,
+    /// Persistent 0-element BF16 tensor required by QLI V3 / QSLI (`sparseValuesOut`), never freed mid-stream.
+    pub empty_bf16_0: Option<Tensor>,
+}
+
+unsafe impl Send for DeviceCtx {}
+
+impl DeviceCtx {
+    pub fn new(device_id: i32, workspace_bytes: usize) -> Result<Self> {
+        check_acl(unsafe { aclrtSetDevice(device_id) }, "aclrtSetDevice")?;
+        let mut stream: AclrtStream = ptr::null_mut();
+        check_acl(unsafe { aclrtCreateStream(&mut stream) }, "aclrtCreateStream")?;
+        let mut aux_stream: AclrtStream = ptr::null_mut();
+        check_acl(unsafe { aclrtCreateStream(&mut aux_stream) }, "aclrtCreateStream(aux)")?;
+        let mut ev_fork: AclrtEvent = ptr::null_mut();
+        let mut ev_join: AclrtEvent = ptr::null_mut();
+        // ACL_EVENT_SYNC (0x1) with CreateEventExWithFlag enables natural multi-layer reuse inside AclGraph!
+        check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_fork, 0x0000_0001) }, "aclrtCreateEventExWithFlag(fork)")?;
+        check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_join, 0x0000_0001) }, "aclrtCreateEventExWithFlag(join)")?;
+        let mut ws: *mut c_void = ptr::null_mut();
+        if workspace_bytes > 0 {
+            check_acl(
+                unsafe { aclrtMalloc(&mut ws, workspace_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
+                "aclrtMalloc(workspace)",
+            )?;
+        }
+        let aux_ws_bytes = 32 * 1024 * 1024;
+        let mut aux_ws: *mut c_void = ptr::null_mut();
+        check_acl(
+            unsafe { aclrtMalloc(&mut aux_ws, aux_ws_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
+            "aclrtMalloc(aux_workspace)",
+        )?;
+        let empty_bf16_0 = Tensor::empty(device_id, &[0], DType::BF16)?;
+        Ok(Self {
+            device_id,
+            stream,
+            aux_stream,
+            ev_fork,
+            ev_join,
+            workspace_ptr: ws,
+            workspace_cap: workspace_bytes,
+            aux_workspace_ptr: aux_ws,
+            aux_workspace_cap: aux_ws_bytes,
+            workspace_gen: 0,
+            arena_ptr: ptr::null_mut(),
+            arena_cap: 0,
+            arena_off: 0,
+            graph_arena_ptr: ptr::null_mut(),
+            graph_arena_cap: 0,
+            graph_arena_off: 0,
+            use_graph_arena: false,
+            empty_bf16_0: Some(empty_bf16_0),
+        })
+    }
+
+    /// Fork `aux_stream` to wait on current point of `main_stream` (capturable in `AclGraph`).
+    #[inline]
+    pub fn fork_aux(&self) -> Result<()> {
+        check_acl(unsafe { aclrtRecordEvent(self.ev_fork, self.stream) }, "aclrtRecordEvent(fork)")?;
+        check_acl(
+            unsafe { aclrtStreamWaitEvent(self.aux_stream, self.ev_fork) },
+            "aclrtStreamWaitEvent(fork)",
+        )
+    }
+
+    /// Join `aux_stream` back into `main_stream` (capturable in `AclGraph`).
+    #[inline]
+    pub fn join_aux(&self) -> Result<()> {
+        check_acl(
+            unsafe { aclrtRecordEvent(self.ev_join, self.aux_stream) },
+            "aclrtRecordEvent(join)",
+        )?;
+        check_acl(
+            unsafe { aclrtStreamWaitEvent(self.stream, self.ev_join) },
+            "aclrtStreamWaitEvent(join)",
+        )
+    }
+
+    /// Temporarily redirect `self.stream` & `self.workspace` to `aux_stream` & `aux_workspace`
+    /// so independent kernels (e.g. W8A8 `shared_experts`) overlap concurrently with HCCL on `main_stream`.
+    #[inline]
+    pub fn with_aux_stream<F, R>(&mut self, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Self) -> Result<R>,
+    {
+        std::mem::swap(&mut self.stream, &mut self.aux_stream);
+        std::mem::swap(&mut self.workspace_ptr, &mut self.aux_workspace_ptr);
+        std::mem::swap(&mut self.workspace_cap, &mut self.aux_workspace_cap);
+        let res = f(self);
+        std::mem::swap(&mut self.stream, &mut self.aux_stream);
+        std::mem::swap(&mut self.workspace_ptr, &mut self.aux_workspace_ptr);
+        std::mem::swap(&mut self.workspace_cap, &mut self.aux_workspace_cap);
+        res
+    }
+
+    /// Pre-allocate a persistent HBM bump arena exclusively for `AclGraph` decode intermediates.
+    pub fn init_graph_arena(&mut self, bytes: usize) -> Result<()> {
+        if !self.graph_arena_ptr.is_null() {
+            self.sync()?;
+            check_acl(unsafe { aclrtFree(self.graph_arena_ptr) }, "aclrtFree(graph_arena)")?;
+            self.graph_arena_ptr = ptr::null_mut();
+            self.graph_arena_cap = 0;
+            self.graph_arena_off = 0;
+        }
+        if bytes > 0 {
+            check_acl(
+                unsafe { aclrtMalloc(&mut self.graph_arena_ptr, bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
+                "aclrtMalloc(graph_arena)",
+            )?;
+            self.graph_arena_cap = bytes;
+            self.graph_arena_off = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn set_use_graph_arena(&mut self, enable: bool) {
+        self.use_graph_arena = enable;
+        if enable {
+            self.graph_arena_off = 0;
+        }
+    }
+
+    /// Pre-allocate a persistent HBM bump arena used for all step/layer activation buffers
+    /// (zero `aclrtMalloc`/`aclrtFree` during forward steps, zero async memory-reuse races!).
+    pub fn init_arena(&mut self, bytes: usize) -> Result<()> {
+        if !self.arena_ptr.is_null() {
+            self.sync()?;
+            check_acl(unsafe { aclrtFree(self.arena_ptr) }, "aclrtFree(arena)")?;
+            self.arena_ptr = ptr::null_mut();
+            self.arena_cap = 0;
+            self.arena_off = 0;
+        }
+        if bytes > 0 {
+            check_acl(
+                unsafe { aclrtMalloc(&mut self.arena_ptr, bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
+                "aclrtMalloc(arena)",
+            )?;
+            self.arena_cap = bytes;
+            self.arena_off = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn arena_mark(&self) -> usize {
+        if self.use_graph_arena {
+            self.graph_arena_off
+        } else {
+            self.arena_off
+        }
+    }
+
+    /// Reset active arena bump pointer back to `mark`.
+    /// Safe when either (a) `self.sync()` completed after ops using `>= mark`, or
+    /// (b) all ops between marks are strictly device-to-device on `self.stream` (zero host H2D writes to `>= mark`).
+    #[inline]
+    pub fn arena_reset_to(&mut self, mark: usize) {
+        if self.use_graph_arena {
+            debug_assert!(mark <= self.graph_arena_cap);
+            self.graph_arena_off = mark;
+        } else {
+            debug_assert!(mark <= self.arena_cap);
+            self.arena_off = mark;
+        }
+    }
+
+    /// Allocate a 512-byte aligned, non-owning `Tensor` slice from the active bump arena (O(1), zero driver calls).
+    pub fn arena_alloc(&mut self, shape: &[i64], dtype: DType) -> Result<Tensor> {
+        let numel: i64 = shape.iter().product::<i64>().max(1);
+        let raw_bytes = (numel as usize) * dtype.elem_bytes();
+        let alloc_bytes = ((raw_bytes.max(64) + 511) / 512) * 512;
+        let (base_ptr, cap, off_ref, name) = if self.use_graph_arena {
+            (self.graph_arena_ptr, self.graph_arena_cap, &mut self.graph_arena_off, "graph_arena")
+        } else {
+            (self.arena_ptr, self.arena_cap, &mut self.arena_off, "arena")
+        };
+        if base_ptr.is_null() {
+            return Tensor::empty(self.device_id, shape, dtype);
+        }
+        let off = (*off_ref + 511) & !511;
+        if off + alloc_bytes > cap {
+            bail!(
+                "Device {} {name} OOM: need {} + {} > cap {} MiB (shape={:?}, dtype={:?})",
+                self.device_id,
+                off,
+                alloc_bytes,
+                cap / (1024 * 1024),
+                shape,
+                dtype
+            );
+        }
+        *off_ref = off + alloc_bytes;
+        let ptr = unsafe { (base_ptr as *mut u8).add(off) as *mut c_void };
+        let strides = contiguous_strides(shape);
+        Ok(Tensor {
+            buf: DeviceBuf {
+                ptr,
+                bytes: alloc_bytes,
+                device_id: self.device_id,
+                owned: false,
+            },
+            shape: shape.to_vec(),
+            strides,
+            storage_shape: shape.to_vec(),
+            dtype,
+            format: ACL_FORMAT_ND,
+        })
+    }
+
+    pub fn arena_zeros(&mut self, shape: &[i64], dtype: DType) -> Result<Tensor> {
+        let t = self.arena_alloc(shape, dtype)?;
+        check_acl(
+            unsafe { aclrtMemsetAsync(t.buf.ptr, t.buf.bytes, 0, t.buf.bytes, self.stream) },
+            "aclrtMemsetAsync(arena)",
+        )?;
+        Ok(t)
+    }
+
+    /// Allocate a fresh bump slice (guaranteed unused by any in-flight kernel since last sync!)
+    /// and copy `data` from host into it.
+    pub fn arena_from_slice<T>(&mut self, shape: &[i64], dtype: DType, data: &[T]) -> Result<Tensor> {
+        let t = self.arena_alloc(shape, dtype)?;
+        t.buf.copy_from_host(data)?;
+        Ok(t)
+    }
+
+    pub fn set_current(&self) -> Result<()> {
+        check_acl(unsafe { aclrtSetDevice(self.device_id) }, "aclrtSetDevice")
+    }
+
+    pub fn ensure_workspace(&mut self, needed: u64) -> Result<(*mut c_void, u64)> {
+        let n = needed as usize;
+        if n == 0 {
+            return Ok((ptr::null_mut(), 0));
+        }
+        if n > self.workspace_cap {
+            if !self.workspace_ptr.is_null() {
+                self.sync()?;
+                check_acl(unsafe { aclrtFree(self.workspace_ptr) }, "aclrtFree(ws)")?;
+                self.workspace_ptr = ptr::null_mut();
+                self.workspace_cap = 0;
+            }
+            let alloc = n.next_power_of_two().max(16 * 1024 * 1024);
+            check_acl(
+                unsafe { aclrtMalloc(&mut self.workspace_ptr, alloc, ACL_MEM_MALLOC_HUGE_FIRST) },
+                "aclrtMalloc(grow workspace)",
+            )?;
+            self.workspace_cap = alloc;
+            self.workspace_gen += 1;
+        }
+        Ok((self.workspace_ptr, needed))
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        check_acl(
+            unsafe { aclrtSynchronizeStream(self.stream) },
+            "aclrtSynchronizeStream",
+        )
+    }
+
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // ACL_HBM_MEM = 1
+        check_acl(
+            unsafe { aclrtGetMemInfo(1, &mut free, &mut total) },
+            "aclrtGetMemInfo",
+        )?;
+        Ok((free, total))
+    }
+}
+
+impl Drop for DeviceCtx {
+    fn drop(&mut self) {
+        let _ = unsafe { aclrtSetDevice(self.device_id) };
+        self.empty_bf16_0 = None;
+        if !self.graph_arena_ptr.is_null() {
+            let _ = unsafe { aclrtFree(self.graph_arena_ptr) };
+        }
+        if !self.arena_ptr.is_null() {
+            let _ = unsafe { aclrtFree(self.arena_ptr) };
+        }
+        if !self.aux_workspace_ptr.is_null() {
+            let _ = unsafe { aclrtFree(self.aux_workspace_ptr) };
+        }
+        if !self.workspace_ptr.is_null() {
+            let _ = unsafe { aclrtFree(self.workspace_ptr) };
+        }
+        if !self.ev_fork.is_null() {
+            let _ = unsafe { aclrtDestroyEvent(self.ev_fork) };
+        }
+        if !self.ev_join.is_null() {
+            let _ = unsafe { aclrtDestroyEvent(self.ev_join) };
+        }
+        if !self.aux_stream.is_null() {
+            let _ = unsafe { aclrtDestroyStream(self.aux_stream) };
+        }
+        if !self.stream.is_null() {
+            let _ = unsafe { aclrtDestroyStream(self.stream) };
+        }
+    }
+}
+
+/// NPU HBM allocation (owned or borrowed view / arena slice).
+pub struct DeviceBuf {
+    pub ptr: *mut c_void,
+    pub bytes: usize,
+    pub device_id: i32,
+    pub owned: bool,
+}
+
+unsafe impl Send for DeviceBuf {}
+unsafe impl Sync for DeviceBuf {}
+
+impl DeviceBuf {
+    pub fn alloc(device_id: i32, bytes: usize) -> Result<Self> {
+        let alloc_bytes = bytes.max(64);
+        let mut ptr: *mut c_void = ptr::null_mut();
+        check_acl(
+            unsafe { aclrtMalloc(&mut ptr, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
+            "aclrtMalloc",
+        )?;
+        Ok(Self {
+            ptr,
+            bytes: alloc_bytes,
+            device_id,
+            owned: true,
+        })
+    }
+
+    #[inline]
+    pub fn borrow(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            bytes: self.bytes,
+            device_id: self.device_id,
+            owned: false,
+        }
+    }
+
+    pub fn alloc_zeroed(ctx: &DeviceCtx, bytes: usize) -> Result<Self> {
+        let buf = Self::alloc(ctx.device_id, bytes)?;
+        check_acl(
+            unsafe { aclrtMemsetAsync(buf.ptr, buf.bytes, 0, buf.bytes, ctx.stream) },
+            "aclrtMemsetAsync",
+        )?;
+        Ok(buf)
+    }
+
+    pub fn copy_from_host<T>(&self, data: &[T]) -> Result<()> {
+        let nbytes = std::mem::size_of_val(data);
+        if nbytes > self.bytes {
+            bail!("copy_from_host overflow: {nbytes} > {}", self.bytes);
+        }
+        check_acl(
+            unsafe {
+                aclrtMemcpy(
+                    self.ptr,
+                    self.bytes,
+                    data.as_ptr() as *const c_void,
+                    nbytes,
+                    ACL_MEMCPY_HOST_TO_DEVICE,
+                )
+            },
+            "aclrtMemcpy(H2D)",
+        )
+    }
+
+    pub fn copy_to_host<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
+        let nbytes = std::mem::size_of_val(dst);
+        if nbytes > self.bytes {
+            bail!("copy_to_host overflow: {nbytes} > {}", self.bytes);
+        }
+        check_acl(
+            unsafe {
+                aclrtMemcpy(
+                    dst.as_mut_ptr() as *mut c_void,
+                    nbytes,
+                    self.ptr,
+                    nbytes,
+                    ACL_MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "aclrtMemcpy(D2H)",
+        )
+    }
+}
+
+impl Drop for DeviceBuf {
+    fn drop(&mut self) {
+        if self.owned && !self.ptr.is_null() {
+            let _ = unsafe { aclrtFree(self.ptr) };
+        }
+    }
+}
+
+pub fn contiguous_strides(shape: &[i64]) -> Vec<i64> {
+    let mut strides = vec![1i64; shape.len()];
+    let mut acc = 1i64;
+    for i in (0..shape.len()).rev() {
+        strides[i] = acc;
+        acc *= shape[i].max(1);
+    }
+    strides
+}
+
+/// Owned NPU tensor carrying both HBM storage and view/storage metadata (ND or FRACTAL_NZ).
+pub struct Tensor {
+    pub buf: DeviceBuf,
+    pub shape: Vec<i64>,
+    pub strides: Vec<i64>,
+    pub storage_shape: Vec<i64>,
+    pub dtype: DType,
+    pub format: i32,
+}
+
+impl Tensor {
+    pub fn empty(device_id: i32, shape: &[i64], dtype: DType) -> Result<Self> {
+        let numel: i64 = shape.iter().product::<i64>().max(1);
+        let bytes = (numel as usize) * dtype.elem_bytes();
+        let buf = DeviceBuf::alloc(device_id, bytes)?;
+        let strides = contiguous_strides(shape);
+        Ok(Self {
+            buf,
+            shape: shape.to_vec(),
+            strides,
+            storage_shape: shape.to_vec(),
+            dtype,
+            format: ACL_FORMAT_ND,
+        })
+    }
+
+    pub fn zeros(ctx: &DeviceCtx, shape: &[i64], dtype: DType) -> Result<Self> {
+        let numel: i64 = shape.iter().product::<i64>().max(1);
+        let bytes = (numel as usize) * dtype.elem_bytes();
+        let buf = DeviceBuf::alloc_zeroed(ctx, bytes)?;
+        let strides = contiguous_strides(shape);
+        Ok(Self {
+            buf,
+            shape: shape.to_vec(),
+            strides,
+            storage_shape: shape.to_vec(),
+            dtype,
+            format: ACL_FORMAT_ND,
+        })
+    }
+
+    pub fn from_slice<T>(device_id: i32, shape: &[i64], dtype: DType, data: &[T]) -> Result<Self> {
+        let t = Self::empty(device_id, shape, dtype)?;
+        t.buf.copy_from_host(data)?;
+        Ok(t)
+    }
+
+    /// Zero-copy non-owning reshaped view over the same HBM buffer.
+    pub fn borrowed_view(&self, new_shape: &[i64]) -> Self {
+        Self {
+            buf: self.buf.borrow(),
+            shape: new_shape.to_vec(),
+            strides: contiguous_strides(new_shape),
+            storage_shape: new_shape.to_vec(),
+            dtype: self.dtype,
+            format: self.format,
+        }
+    }
+
+    /// Zero-copy non-owning reshaped + dtype-reinterpreted view over the same HBM buffer.
+    pub fn borrowed_view_dtype(&self, new_shape: &[i64], new_dtype: DType) -> Self {
+        Self {
+            buf: self.buf.borrow(),
+            shape: new_shape.to_vec(),
+            strides: contiguous_strides(new_shape),
+            storage_shape: new_shape.to_vec(),
+            dtype: new_dtype,
+            format: self.format,
+        }
+    }
+
+    /// Create an `aclTensor*` descriptor pointing at this tensor's HBM buffer.
+    pub fn to_acl(&self) -> Result<AclTensorGuard> {
+        let raw = unsafe {
+            aclCreateTensor(
+                self.shape.as_ptr(),
+                self.shape.len() as u64,
+                self.dtype.to_acl(),
+                self.strides.as_ptr(),
+                0,
+                self.format,
+                self.storage_shape.as_ptr(),
+                self.storage_shape.len() as u64,
+                self.buf.ptr,
+            )
+        };
+        if raw.is_null() {
+            bail!("aclCreateTensor returned null: {}", last_acl_err());
+        }
+        Ok(AclTensorGuard(raw))
+    }
+
+    /// Create an `aclTensor*` view with custom logical shape/dtype/format over the same HBM buffer
+    /// (e.g. viewing packed INT8 NZ weight as INT32 for W4A8 GroupedMatmul!).
+    pub fn view_acl(
+        &self,
+        shape: &[i64],
+        strides: &[i64],
+        storage_shape: &[i64],
+        dtype: DType,
+        format: i32,
+    ) -> Result<AclTensorGuard> {
+        let raw = unsafe {
+            aclCreateTensor(
+                shape.as_ptr(),
+                shape.len() as u64,
+                dtype.to_acl(),
+                strides.as_ptr(),
+                0,
+                format,
+                storage_shape.as_ptr(),
+                storage_shape.len() as u64,
+                self.buf.ptr,
+            )
+        };
+        if raw.is_null() {
+            bail!("aclCreateTensor(view) returned null: {}", last_acl_err());
+        }
+        Ok(AclTensorGuard(raw))
+    }
+
+    /// Create an `aclTensor*` view at a custom element offset with custom logical shape/strides/storage_shape.
+    pub fn view_acl_offset(
+        &self,
+        shape: &[i64],
+        strides: &[i64],
+        offset_elems: i64,
+        storage_shape: &[i64],
+        dtype: DType,
+        format: i32,
+    ) -> Result<AclTensorGuard> {
+        let raw = unsafe {
+            aclCreateTensor(
+                shape.as_ptr(),
+                shape.len() as u64,
+                dtype.to_acl(),
+                strides.as_ptr(),
+                offset_elems,
+                format,
+                storage_shape.as_ptr(),
+                storage_shape.len() as u64,
+                self.buf.ptr,
+            )
+        };
+        if raw.is_null() {
+            bail!("aclCreateTensor(view_offset) returned null: {}", last_acl_err());
+        }
+        Ok(AclTensorGuard(raw))
+    }
+
+    /// Zero-copy contiguous reshape view over the same HBM buffer.
+    pub fn reshape_acl(&self, new_shape: &[i64]) -> Result<AclTensorGuard> {
+        let strides = contiguous_strides(new_shape);
+        self.view_acl(new_shape, &strides, new_shape, self.dtype, self.format)
+    }
+
+    /// Zero-copy non-contiguous slice of the last dimension `[.., start..start+len]` (for in-place partial RoPE!).
+    pub fn slice_last_dim_acl(&self, start: i64, len: i64) -> Result<AclTensorGuard> {
+        let mut new_shape = self.shape.clone();
+        *new_shape.last_mut().expect("empty shape") = len;
+        let total_elems: i64 = self.storage_shape.iter().product::<i64>().max(1);
+        self.view_acl_offset(
+            &new_shape,
+            &self.strides,
+            start,
+            &[total_elems],
+            self.dtype,
+            ACL_FORMAT_ND,
+        )
+    }
+
+    /// Zero-copy prefix slice along dim 0 `[0..rows, ...]` (for static graph / arena buffers!).
+    pub fn slice_rows_acl(&self, rows: i64) -> Result<AclTensorGuard> {
+        let mut new_shape = self.shape.clone();
+        new_shape[0] = rows;
+        let strides = contiguous_strides(&new_shape);
+        self.view_acl(&new_shape, &strides, &new_shape, self.dtype, self.format)
+    }
+
+    /// Convert ND weight tensor on NPU into `ACL_FORMAT_FRACTAL_NZ` via `aclnnNpuFormatCast`.
+    pub fn to_fractal_nz(&self, ctx: &mut DeviceCtx, additional_dtype: DType) -> Result<Tensor> {
+        let src_acl = self.to_acl()?;
+        let mut dst_shape_ptr: *mut i64 = ptr::null_mut();
+        let mut dst_shape_len: u64 = 0;
+        let mut actual_format: i32 = ACL_FORMAT_FRACTAL_NZ;
+        check_aclnn(
+            unsafe {
+                aclnnNpuFormatCastCalculateSizeAndFormat(
+                    src_acl.0,
+                    ACL_FORMAT_FRACTAL_NZ,
+                    additional_dtype.to_acl(),
+                    &mut dst_shape_ptr,
+                    &mut dst_shape_len,
+                    &mut actual_format,
+                )
+            },
+            "aclnnNpuFormatCastCalculateSizeAndFormat",
+        )?;
+        let storage_shape = unsafe {
+            let slice = std::slice::from_raw_parts(dst_shape_ptr, dst_shape_len as usize);
+            let v = slice.to_vec();
+            libc::free(dst_shape_ptr as *mut c_void);
+            v
+        };
+        let storage_numel: i64 = storage_shape.iter().product::<i64>().max(1);
+        let bytes = (storage_numel as usize) * self.dtype.elem_bytes();
+        let buf = DeviceBuf::alloc(ctx.device_id, bytes)?;
+        let dst = Tensor {
+            buf,
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            storage_shape,
+            dtype: self.dtype,
+            format: actual_format,
+        };
+        let dst_acl = dst.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec: *mut AclOpExecutor = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnNpuFormatCastGetWorkspaceSize(src_acl.0, dst_acl.0, &mut ws_size, &mut exec)
+            },
+            "aclnnNpuFormatCastGetWorkspaceSize",
+        )?;
+        let (ws_ptr, ws_len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnNpuFormatCast(ws_ptr, ws_len, exec, ctx.stream) },
+            "aclnnNpuFormatCast",
+        )?;
+        Ok(dst)
+    }
+}
+
+pub struct AclTensorGuard(pub *mut AclTensor);
+impl Drop for AclTensorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { aclDestroyTensor(self.0) };
+        }
+    }
+}
+
+/// Owning `aclTensorList*` guard.
+/// IMPORTANT: In CANN, `aclDestroyTensorList` ALSO destroys every `aclTensor*` element
+/// inside the list, so this guard takes ownership of `AclTensorGuard`s via `into_raw()`!
+pub struct AclTensorListGuard(pub *mut AclTensorList);
+impl AclTensorListGuard {
+    pub fn from_owned(tensors: Vec<AclTensorGuard>) -> Result<Self> {
+        let ptrs: Vec<*const AclTensor> = tensors
+            .into_iter()
+            .map(|mut t| {
+                let p = t.0 as *const AclTensor;
+                t.0 = ptr::null_mut(); // ownership transferred to aclTensorList!
+                p
+            })
+            .collect();
+        let raw = unsafe {
+            if ptrs.is_empty() {
+                aclCreateTensorList(ptr::null(), 0)
+            } else {
+                aclCreateTensorList(ptrs.as_ptr(), ptrs.len() as u64)
+            }
+        };
+        if raw.is_null() {
+            bail!("aclCreateTensorList returned null");
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn empty() -> Result<Self> {
+        Self::from_owned(Vec::new())
+    }
+}
+impl Drop for AclTensorListGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { aclDestroyTensorList(self.0) };
+        }
+    }
+}
+
+pub struct AclScalarGuard(pub *mut AclScalar);
+impl AclScalarGuard {
+    pub fn f32(mut v: f32) -> Result<Self> {
+        let raw = unsafe { aclCreateScalar(&mut v as *mut f32 as *mut c_void, ACL_FLOAT) };
+        if raw.is_null() {
+            bail!("aclCreateScalar(f32) returned null");
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn i32(mut v: i32) -> Result<Self> {
+        let raw = unsafe { aclCreateScalar(&mut v as *mut i32 as *mut c_void, ACL_INT32) };
+        if raw.is_null() {
+            bail!("aclCreateScalar(i32) returned null");
+        }
+        Ok(Self(raw))
+    }
+
+    pub fn i64(mut v: i64) -> Result<Self> {
+        let raw = unsafe { aclCreateScalar(&mut v as *mut i64 as *mut c_void, ACL_INT64) };
+        if raw.is_null() {
+            bail!("aclCreateScalar(i64) returned null");
+        }
+        Ok(Self(raw))
+    }
+}
+impl Drop for AclScalarGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { aclDestroyScalar(self.0) };
+        }
+    }
+}
+
+pub struct AclIntArrayGuard(pub *mut AclIntArray);
+impl AclIntArrayGuard {
+    pub fn from_slice(vals: &[i64]) -> Result<Self> {
+        let raw = unsafe { aclCreateIntArray(vals.as_ptr(), vals.len() as u64) };
+        if raw.is_null() {
+            bail!("aclCreateIntArray returned null");
+        }
+        Ok(Self(raw))
+    }
+}
+impl Drop for AclIntArrayGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { aclDestroyIntArray(self.0) };
+        }
+    }
+}
+
+/// Safe wrapper around an HCCL communicator handle.
+pub struct HcclHandle {
+    pub comm: HcclComm,
+    pub rank: usize,
+    pub world_size: usize,
+    pub name: String,
+}
+
+unsafe impl Send for HcclHandle {}
+unsafe impl Sync for HcclHandle {}
+
+impl HcclHandle {
+    pub fn get_root_info() -> Result<HcclRootInfo> {
+        let mut info = HcclRootInfo::default();
+        check_hccl(unsafe { HcclGetRootInfo(&mut info) }, "HcclGetRootInfo")?;
+        Ok(info)
+    }
+
+    pub fn init_root_info(world_size: usize, root_info: &HcclRootInfo, rank: usize) -> Result<Self> {
+        let mut comm: HcclComm = ptr::null_mut();
+        check_hccl(
+            unsafe { HcclCommInitRootInfo(world_size as u32, root_info, rank as u32, &mut comm) },
+            "HcclCommInitRootInfo",
+        )?;
+        let mut buf = [0u8; 128];
+        let rc = unsafe { HcclGetCommName(comm, buf.as_mut_ptr() as *mut std::ffi::c_char) };
+        let name = if rc == HCCL_SUCCESS {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..end]).into_owned()
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            comm,
+            rank,
+            world_size,
+            name,
+        })
+    }
+
+    pub fn init_all(devices: &[i32]) -> Result<Vec<Self>> {
+        for &d in devices {
+            check_acl(unsafe { aclrtSetDevice(d) }, "aclrtSetDevice(init_all)")?;
+        }
+        check_acl(unsafe { aclrtSetDevice(devices[0]) }, "aclrtSetDevice(0)")?;
+        let n = devices.len();
+        let mut dev_ids = devices.to_vec();
+        let mut comms = vec![ptr::null_mut(); n];
+        check_hccl(
+            unsafe { HcclCommInitAll(n as u32, dev_ids.as_mut_ptr(), comms.as_mut_ptr()) },
+            "HcclCommInitAll",
+        )?;
+        let mut out = Vec::with_capacity(n);
+        for (rank, comm) in comms.into_iter().enumerate() {
+            let mut buf = [0u8; 128];
+            let rc = unsafe { HcclGetCommName(comm, buf.as_mut_ptr() as *mut std::ffi::c_char) };
+            let name = if rc == HCCL_SUCCESS {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..end]).into_owned()
+            } else {
+                String::new()
+            };
+            out.push(Self {
+                comm,
+                rank,
+                world_size: n,
+                name,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn all_reduce_sum(
+        &self,
+        send_buf: *mut c_void,
+        recv_buf: *mut c_void,
+        count: u64,
+        dtype: DType,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe {
+                HcclAllReduce(
+                    send_buf,
+                    recv_buf,
+                    count,
+                    dtype.to_hccl(),
+                    HCCL_REDUCE_SUM,
+                    self.comm,
+                    stream,
+                )
+            },
+            "HcclAllReduce",
+        )
+    }
+
+    pub fn all_gather(
+        &self,
+        send_buf: *mut c_void,
+        recv_buf: *mut c_void,
+        send_count: u64,
+        dtype: DType,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe { HcclAllGather(send_buf, recv_buf, send_count, dtype.to_hccl(), self.comm, stream) },
+            "HcclAllGather",
+        )
+    }
+
+    pub fn reduce_scatter_sum(
+        &self,
+        send_buf: *mut c_void,
+        recv_buf: *mut c_void,
+        recv_count: u64,
+        dtype: DType,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe {
+                HcclReduceScatter(
+                    send_buf,
+                    recv_buf,
+                    recv_count,
+                    dtype.to_hccl(),
+                    HCCL_REDUCE_SUM,
+                    self.comm,
+                    stream,
+                )
+            },
+            "HcclReduceScatter",
+        )
+    }
+
+    pub fn broadcast(
+        &self,
+        buf: *mut c_void,
+        count: u64,
+        dtype: DType,
+        root: u32,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe { HcclBroadcast(buf, count, dtype.to_hccl(), root, self.comm, stream) },
+            "HcclBroadcast",
+        )
+    }
+
+    pub fn all_to_all_v(
+        &self,
+        send_buf: *const c_void,
+        send_counts: &[u64],
+        sdispls: &[u64],
+        recv_buf: *const c_void,
+        recv_counts: &[u64],
+        rdispls: &[u64],
+        dtype: DType,
+        stream: AclrtStream,
+    ) -> Result<()> {
+        check_hccl(
+            unsafe {
+                HcclAlltoAllV(
+                    send_buf,
+                    send_counts.as_ptr() as *const c_void,
+                    sdispls.as_ptr() as *const c_void,
+                    dtype.to_hccl(),
+                    recv_buf,
+                    recv_counts.as_ptr() as *const c_void,
+                    rdispls.as_ptr() as *const c_void,
+                    dtype.to_hccl(),
+                    self.comm,
+                    stream,
+                )
+            },
+            "HcclAlltoAllV",
+        )
+    }
+}
+
+impl Drop for HcclHandle {
+    fn drop(&mut self) {
+        if !self.comm.is_null() {
+            let _ = unsafe { HcclCommDestroy(self.comm) };
+        }
+    }
+}
+
+/// Captured ACL Graph (ModelRI) for zero-overhead NPU decode replay.
+pub struct AclGraph {
+    pub handle: AclmdlRI,
+}
+
+unsafe impl Send for AclGraph {}
+
+impl AclGraph {
+    pub fn capture<F>(ctx: &mut DeviceCtx, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut DeviceCtx) -> Result<()>,
+    {
+        check_acl(
+            unsafe { aclmdlRICaptureBegin(ctx.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) },
+            "aclmdlRICaptureBegin",
+        )?;
+        let res = f(ctx);
+        let mut handle: AclmdlRI = ptr::null_mut();
+        let end_rc = unsafe { aclmdlRICaptureEnd(ctx.stream, &mut handle) };
+        res?;
+        check_acl(end_rc, "aclmdlRICaptureEnd")?;
+        Ok(Self { handle })
+    }
+
+    pub fn replay(&self, ctx: &DeviceCtx) -> Result<()> {
+        check_acl(
+            unsafe { aclmdlRIExecuteAsync(self.handle, ctx.stream) },
+            "aclmdlRIExecuteAsync",
+        )
+    }
+}
+
+impl Drop for AclGraph {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            let _ = unsafe { aclmdlRIDestroy(self.handle) };
+        }
+    }
+}
+
+/// High-level CANN 9.3 ACLNN op dispatchers.
+pub mod ops {
+    use super::*;
+
+    pub fn matmul(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        if b.format == ACL_FORMAT_FRACTAL_NZ || b.format == ACL_FORMAT_FRACTAL_NZ_C0_16 || b.format == ACL_FORMAT_FRACTAL_NZ_C0_32 {
+            check_aclnn(
+                unsafe { aclnnMatmulWeightNzGetWorkspaceSize(ta.0, tb.0, to.0, 0, &mut ws_size, &mut exec) },
+                "aclnnMatmulWeightNzGetWorkspaceSize",
+            )?;
+            let (ws, len) = ctx.ensure_workspace(ws_size)?;
+            check_aclnn(
+                unsafe { aclnnMatmulWeightNz(ws, len, exec, ctx.stream) },
+                "aclnnMatmulWeightNz",
+            )
+        } else {
+            check_aclnn(
+                unsafe { aclnnMatmulGetWorkspaceSize(ta.0, tb.0, to.0, 0, &mut ws_size, &mut exec) },
+                "aclnnMatmulGetWorkspaceSize",
+            )?;
+            let (ws, len) = ctx.ensure_workspace(ws_size)?;
+            check_aclnn(unsafe { aclnnMatmul(ws, len, exec, ctx.stream) }, "aclnnMatmul")
+        }
+    }
+
+    pub fn dynamic_quant(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        y_int8: &mut Tensor,
+        scale_f32: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let ty = y_int8.to_acl()?;
+        let ts = scale_f32.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnDynamicQuantGetWorkspaceSize(tx.0, ptr::null(), ty.0, ts.0, &mut ws_size, &mut exec)
+            },
+            "aclnnDynamicQuantGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnDynamicQuant(ws, len, exec, ctx.stream) },
+            "aclnnDynamicQuant",
+        )
+    }
+
+    pub fn quant_matmul_w8a8(
+        ctx: &mut DeviceCtx,
+        x_int8: &Tensor,
+        w_int8: &Tensor,
+        x_scale: &Tensor,
+        w_scale: &Tensor,
+        out_bf16: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x_int8.to_acl()?;
+        let tw = w_int8.to_acl()?;
+        let txs = x_scale.to_acl()?;
+        let tws = w_scale.to_acl()?;
+        let to = out_bf16.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        let is_nz = w_int8.format != ACL_FORMAT_ND;
+        if is_nz {
+            check_aclnn(
+                unsafe {
+                    aclnnQuantMatmulWeightNzGetWorkspaceSize(
+                        tx.0,
+                        tw.0,
+                        txs.0,
+                        tws.0,
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        false,
+                        false,
+                        0,
+                        to.0,
+                        &mut ws_size,
+                        &mut exec,
+                    )
+                },
+                "aclnnQuantMatmulWeightNzGetWorkspaceSize",
+            )?;
+            let (ws, len) = ctx.ensure_workspace(ws_size)?;
+            check_aclnn(
+                unsafe { aclnnQuantMatmulWeightNz(ws, len, exec, ctx.stream) },
+                "aclnnQuantMatmulWeightNz",
+            )
+        } else {
+            check_aclnn(
+                unsafe {
+                    aclnnQuantMatmulV5GetWorkspaceSize(
+                        tx.0,
+                        tw.0,
+                        txs.0,
+                        tws.0,
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null(),
+                        false,
+                        false,
+                        0,
+                        to.0,
+                        &mut ws_size,
+                        &mut exec,
+                    )
+                },
+                "aclnnQuantMatmulV5GetWorkspaceSize",
+            )?;
+            let (ws, len) = ctx.ensure_workspace(ws_size)?;
+            check_aclnn(
+                unsafe { aclnnQuantMatmulV5(ws, len, exec, ctx.stream) },
+                "aclnnQuantMatmulV5",
+            )
+        }
+    }
+
+    /// Helper: create a fresh `ACL_INT4` view over an INT8 `FRACTAL_NZ` packed W4A8 weight `[E, K, N/2]`.
+    pub fn make_w4_nz_acl(w_i8_nz: &Tensor) -> Result<AclTensorGuard> {
+        let mut shape = w_i8_nz.shape.clone();
+        if let Some(last) = shape.last_mut() {
+            *last *= 2;
+        }
+        let strides = contiguous_strides(&shape);
+        let mut storage_shape = w_i8_nz.storage_shape.clone();
+        if let Some(last) = storage_shape.last_mut() {
+            *last *= 2;
+        }
+        w_i8_nz.view_acl(&shape, &strides, &storage_shape, DType::I4, w_i8_nz.format)
+    }
+
+    /// W4A8 NZ GroupedMatmul (matches vllm-ascend `AscendW4A8DynamicFusedMoEMethod.apply_gmm1/gmm2`).
+    /// `w_i8_nz`: FRACTAL_NZ weight `[E, K, N/2]` INT8 (each byte = 2 INT4), viewed internally as `ACL_INT4 [E, K, N]`.
+    /// `scale_i64`: `[E, 1, N]` INT64 holding FP32 bits in low 32 bits.
+    /// `scale_bias_f32`: `[E, N]` FP32.
+    pub fn grouped_matmul_w4a8_nz(
+        ctx: &mut DeviceCtx,
+        x_int8: &Tensor,
+        w_i8_nz: &Tensor,
+        scale_i64: &Tensor,
+        scale_bias_f32: &Tensor,
+        x_scale_f32: &Tensor,
+        group_list_i64: &Tensor,
+        group_list_type: i64,
+        out_bf16: &mut Tensor,
+    ) -> Result<()> {
+        let lx = AclTensorListGuard::from_owned(vec![x_int8.to_acl()?])?;
+        let lw = AclTensorListGuard::from_owned(vec![make_w4_nz_acl(w_i8_nz)?])?;
+        let lb = AclTensorListGuard::from_owned(vec![scale_bias_f32.to_acl()?])?;
+        let ls = AclTensorListGuard::from_owned(vec![scale_i64.to_acl()?])?;
+        let lxs = AclTensorListGuard::from_owned(vec![x_scale_f32.to_acl()?])?;
+        let lo = AclTensorListGuard::from_owned(vec![out_bf16.to_acl()?])?;
+        let gl = group_list_i64.to_acl()?;
+        let empty1 = AclTensorListGuard::empty()?;
+        let empty2 = AclTensorListGuard::empty()?;
+        let empty3 = AclTensorListGuard::empty()?;
+        let empty4 = AclTensorListGuard::empty()?;
+        let empty5 = AclTensorListGuard::empty()?;
+        let empty6 = AclTensorListGuard::empty()?;
+        let empty7 = AclTensorListGuard::empty()?;
+        let empty8 = AclTensorListGuard::empty()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnGroupedMatmulWeightNzGetWorkspaceSize(
+                    lx.0,
+                    lw.0,
+                    lb.0,
+                    ls.0,
+                    empty1.0,
+                    empty2.0,
+                    empty3.0,
+                    lxs.0,
+                    gl.0,
+                    empty4.0,
+                    empty5.0,
+                    empty6.0,
+                    2, // split_item = 2 (single output tensor)
+                    0, // group_type = 0 (M-axis grouped)
+                    group_list_type,
+                    0, // act_type = 0 (none)
+                    ptr::null_mut(),
+                    0, // quant_group_size = 0 (per-channel)
+                    lo.0,
+                    empty7.0,
+                    empty8.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnGroupedMatmulWeightNzGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnGroupedMatmulWeightNz(ws, len, exec, ctx.stream) },
+            "aclnnGroupedMatmulWeightNz",
+        )
+    }
+
+    /// BF16 ND × BF16 FRACTAL_NZ GroupedMatmul (for DSpark 16-expert BF16 routed MoE).
+    pub fn grouped_matmul_bf16_nz(
+        ctx: &mut DeviceCtx,
+        x_bf16: &Tensor,
+        w_bf16_nz: &Tensor,
+        group_list_i64: &Tensor,
+        group_list_type: i64,
+        out_bf16: &mut Tensor,
+    ) -> Result<()> {
+        let lx = AclTensorListGuard::from_owned(vec![x_bf16.to_acl()?])?;
+        let lw = AclTensorListGuard::from_owned(vec![w_bf16_nz.to_acl()?])?;
+        let lo = AclTensorListGuard::from_owned(vec![out_bf16.to_acl()?])?;
+        let gl = group_list_i64.to_acl()?;
+        let empty1 = AclTensorListGuard::empty()?;
+        let empty2 = AclTensorListGuard::empty()?;
+        let empty3 = AclTensorListGuard::empty()?;
+        let empty4 = AclTensorListGuard::empty()?;
+        let empty5 = AclTensorListGuard::empty()?;
+        let empty6 = AclTensorListGuard::empty()?;
+        let empty7 = AclTensorListGuard::empty()?;
+        let empty8 = AclTensorListGuard::empty()?;
+        let empty9 = AclTensorListGuard::empty()?;
+        let empty10 = AclTensorListGuard::empty()?;
+        let empty11 = AclTensorListGuard::empty()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnGroupedMatmulWeightNzGetWorkspaceSize(
+                    lx.0,
+                    lw.0,
+                    empty1.0, // biasOptional
+                    empty2.0, // scaleOptional
+                    empty3.0, // offsetOptional
+                    empty4.0, // antiquantScaleOptional
+                    empty5.0, // antiquantOffsetOptional
+                    empty6.0, // perTokenScaleOptional
+                    gl.0,
+                    empty7.0,
+                    empty8.0,
+                    empty9.0,
+                    2, // split_item = 2 (single output tensor)
+                    0, // group_type = 0 (M-axis grouped)
+                    group_list_type,
+                    0, // act_type = 0 (none)
+                    ptr::null_mut(),
+                    0, // quant_group_size = 0
+                    lo.0,
+                    empty10.0,
+                    empty11.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnGroupedMatmulWeightNzGetWorkspaceSize(bf16)",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnGroupedMatmulWeightNz(ws, len, exec, ctx.stream) },
+            "aclnnGroupedMatmulWeightNz(bf16)",
+        )
+    }
+
+    /// Fused W4A8 NZ GMM1 + SwiGLU + INT8 Quant (`aclnnGroupedMatmulSwigluQuantWeightNzV2`).
+    pub fn grouped_matmul_swiglu_quant_w4a8_nz(
+        ctx: &mut DeviceCtx,
+        x_int8: &Tensor,
+        w_i8_nz: &Tensor,
+        scale_i64: &Tensor,
+        scale_bias_f32: &Tensor,
+        x_scale_f32: &Tensor,
+        group_list_i64: &Tensor,
+        group_list_type: i64,
+        out_int8: &mut Tensor,
+        out_scale_f32: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x_int8.to_acl()?;
+        let txs = x_scale_f32.to_acl()?;
+        let tgl = group_list_i64.to_acl()?;
+        let to = out_int8.to_acl()?;
+        let tos = out_scale_f32.to_acl()?;
+        let lw = AclTensorListGuard::from_owned(vec![make_w4_nz_acl(w_i8_nz)?])?;
+        let ls = AclTensorListGuard::from_owned(vec![scale_i64.to_acl()?])?;
+        let lb = AclTensorListGuard::from_owned(vec![scale_bias_f32.to_acl()?])?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize(
+                    tx.0,
+                    lw.0,
+                    ls.0,
+                    lb.0,
+                    ptr::null(),
+                    txs.0,
+                    ptr::null(),
+                    tgl.0,
+                    0, // dequantMode
+                    0, // dequantDtype
+                    0, // quantMode
+                    group_list_type,
+                    ptr::null(),
+                    to.0,
+                    tos.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnGroupedMatmulSwigluQuantWeightNzV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnGroupedMatmulSwigluQuantWeightNzV2(ws, len, exec, ctx.stream) },
+            "aclnnGroupedMatmulSwigluQuantWeightNzV2",
+        )
+    }
+
+    pub fn rms_norm(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        gamma: &Tensor,
+        eps: f64,
+        y_out: &mut Tensor,
+        rstd_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let tg = gamma.to_acl()?;
+        let ty = y_out.to_acl()?;
+        let tr = rstd_out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnRmsNormGetWorkspaceSize(tx.0, tg.0, eps, ty.0, tr.0, &mut ws_size, &mut exec) },
+            "aclnnRmsNormGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnRmsNorm(ws, len, exec, ctx.stream) },
+            "aclnnRmsNorm",
+        )
+    }
+
+    /// Fused `RMSNorm + DynamicQuant(INT8)` in one single NPU kernel (`aclnnRmsNormDynamicQuant`).
+    pub fn rms_norm_dynamic_quant(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        gamma: &Tensor,
+        eps: f64,
+        y_int8: &mut Tensor,
+        scale_f32: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let tg = gamma.to_acl()?;
+        let ty = y_int8.to_acl()?;
+        let ts = scale_f32.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnRmsNormDynamicQuantGetWorkspaceSize(
+                    tx.0,
+                    tg.0,
+                    ptr::null(),
+                    ptr::null(),
+                    eps,
+                    ACL_INT8 as i64,
+                    ty.0,
+                    ts.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnRmsNormDynamicQuantGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnRmsNormDynamicQuant(ws, len, exec, ctx.stream) },
+            "aclnnRmsNormDynamicQuant",
+        )
+    }
+
+    pub fn clipped_swiglu(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        limit: f64,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnClippedSwigluGetWorkspaceSize(
+                    tx.0,
+                    ptr::null(),
+                    -1,
+                    1.0,
+                    limit,
+                    0.0,
+                    false,
+                    to.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnClippedSwigluGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnClippedSwiglu(ws, len, exec, ctx.stream) },
+            "aclnnClippedSwiglu",
+        )
+    }
+
+    /// Test MC2 fused dispatch (`aclnnMoeDistributeDispatchV2`) using HCCL comm name.
+    pub fn moe_distribute_dispatch_v2(
+        ctx: &mut DeviceCtx,
+        x_bf16: &Tensor,
+        expert_ids_i32: &Tensor,
+        ep_comm_name: &str,
+        ep_world_size: i64,
+        ep_rank_id: i64,
+        moe_expert_num: i64,
+        quant_mode: i64,
+        global_bs: i64,
+        expand_x_out: &mut Tensor,
+        dynamic_scales_out: &mut Tensor,
+        assist_info_out: &mut Tensor,
+        expert_token_nums_out: &mut Tensor,
+        ep_recv_counts_out: &mut Tensor,
+        tp_recv_counts_out: &mut Tensor,
+        expand_scales_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x_bf16.to_acl()?;
+        let te = expert_ids_i32.to_acl()?;
+        let o_x = expand_x_out.to_acl()?;
+        let o_ds = dynamic_scales_out.to_acl()?;
+        let o_ai = assist_info_out.to_acl()?;
+        let o_etn = expert_token_nums_out.to_acl()?;
+        let o_ep = ep_recv_counts_out.to_acl()?;
+        let o_tp = tp_recv_counts_out.to_acl()?;
+        let o_es = expand_scales_out.to_acl()?;
+        let c_ep = CString::new(ep_comm_name)?;
+        let c_empty = CString::new("")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeDistributeDispatchV2GetWorkspaceSize(
+                    tx.0,
+                    te.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    c_ep.as_ptr(),
+                    ep_world_size,
+                    ep_rank_id,
+                    moe_expert_num,
+                    c_empty.as_ptr(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    quant_mode,
+                    global_bs,
+                    1, // expert_token_nums_type = 1 (count per expert)
+                    c_empty.as_ptr(),
+                    o_x.0,
+                    o_ds.0,
+                    o_ai.0,
+                    o_etn.0,
+                    o_ep.0,
+                    o_tp.0,
+                    o_es.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeDistributeDispatchV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeDistributeDispatchV2(ws, len, exec, ctx.stream) },
+            "aclnnMoeDistributeDispatchV2",
+        )
+    }
+
+    pub fn moe_distribute_combine_v2(
+        ctx: &mut DeviceCtx,
+        expand_x: &Tensor,
+        expert_ids: &Tensor,
+        assist_info: &Tensor,
+        ep_send_counts: &Tensor,
+        expert_scales: &Tensor,
+        expand_scales: Option<&Tensor>,
+        shared_expert_x: Option<&Tensor>,
+        ep_comm_name: &str,
+        ep_world_size: i64,
+        ep_rank_id: i64,
+        moe_expert_num: i64,
+        global_bs: i64,
+        x_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = expand_x.to_acl()?;
+        let te = expert_ids.to_acl()?;
+        let ta = assist_info.to_acl()?;
+        let tc = ep_send_counts.to_acl()?;
+        let ts = expert_scales.to_acl()?;
+        let tes = match expand_scales {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let tsh = match shared_expert_x {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let to = x_out.to_acl()?;
+        let c_ep = CString::new(ep_comm_name)?;
+        let c_empty = CString::new("")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeDistributeCombineV2GetWorkspaceSize(
+                    tx.0,
+                    te.0,
+                    ta.0,
+                    tc.0,
+                    ts.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    tes.as_ref().map_or(ptr::null(), |g| g.0),
+                    tsh.as_ref().map_or(ptr::null(), |g| g.0),
+                    c_ep.as_ptr(),
+                    ep_world_size,
+                    ep_rank_id,
+                    moe_expert_num,
+                    c_empty.as_ptr(),
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    global_bs,
+                    0,
+                    0,
+                    0,
+                    c_empty.as_ptr(),
+                    to.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeDistributeCombineV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeDistributeCombineV2(ws, len, exec, ctx.stream) },
+            "aclnnMoeDistributeCombineV2",
+        )
+    }
+
+    pub fn moe_init_routing_v2(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        expert_idx: &Tensor,
+        active_num: i64,
+        expert_num: i64,
+        count_or_cumsum_flag: i64,
+        expanded_x_out: &mut Tensor,
+        expanded_row_idx_out: &mut Tensor,
+        expert_tokens_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let te = expert_idx.to_acl()?;
+        let ox = expanded_x_out.to_acl()?;
+        let or = expanded_row_idx_out.to_acl()?;
+        let ot = expert_tokens_out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeInitRoutingV2GetWorkspaceSize(
+                    tx.0,
+                    te.0,
+                    active_num,
+                    -1,
+                    expert_num,
+                    0,
+                    count_or_cumsum_flag,
+                    false,
+                    ox.0,
+                    or.0,
+                    ot.0,
+                    ptr::null(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeInitRoutingV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeInitRoutingV2(ws, len, exec, ctx.stream) },
+            "aclnnMoeInitRoutingV2",
+        )
+    }
+
+    pub fn moe_token_permute(
+        ctx: &mut DeviceCtx,
+        tokens: &Tensor,
+        indices: &Tensor,
+        num_out_tokens: i64,
+        permute_out: &mut Tensor,
+        sorted_indices_out: &mut Tensor,
+    ) -> Result<()> {
+        let tt = tokens.to_acl()?;
+        let ti = indices.to_acl()?;
+        let op = permute_out.to_acl()?;
+        let os = sorted_indices_out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeTokenPermuteGetWorkspaceSize(
+                    tt.0,
+                    ti.0,
+                    num_out_tokens,
+                    false,
+                    op.0,
+                    os.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeTokenPermuteGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeTokenPermute(ws, len, exec, ctx.stream) },
+            "aclnnMoeTokenPermute",
+        )
+    }
+
+    pub fn moe_token_unpermute(
+        ctx: &mut DeviceCtx,
+        permuted: &Tensor,
+        sorted_indices: &Tensor,
+        probs: Option<&Tensor>,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let tp = permuted.to_acl()?;
+        let ti = sorted_indices.to_acl()?;
+        let tpr = match probs {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeTokenUnpermuteGetWorkspaceSize(
+                    tp.0,
+                    ti.0,
+                    tpr.as_ref().map_or(ptr::null(), |g| g.0),
+                    false,
+                    ptr::null(),
+                    to.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeTokenUnpermuteGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeTokenUnpermute(ws, len, exec, ctx.stream) },
+            "aclnnMoeTokenUnpermute",
+        )
+    }
+
+    /// Zero-sync on-device MoE routing (`aclnnMoeInitRoutingV3`):
+    /// Filters `expert_idx` to `[first_expert, last_expert)`, computes `expert_tokens_out` (`[E_local]` I64 counts)
+    /// ON DEVICE, and optionally fuses dynamic INT8 quantization (`quant_mode = 1`)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_init_routing_v3(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        expert_idx_i32: &Tensor,
+        scale_optional: Option<&Tensor>,
+        active_num: i64,
+        expert_num: i64,
+        expert_tokens_num_type: i64, // 1 = count, 0 = cumsum
+        quant_mode: i64,             // 1 = dynamic INT8 quant, -1 = no quant
+        active_expert_range: [i64; 2],
+        expanded_x_out: &mut Tensor,
+        expanded_row_idx_out: &mut Tensor,
+        expert_tokens_out: &mut Tensor,
+        expanded_scale_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let te = expert_idx_i32.to_acl()?;
+        let ts = match scale_optional {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let range_arr = AclIntArrayGuard::from_slice(&active_expert_range)?;
+        let ox = expanded_x_out.to_acl()?;
+        let ori = expanded_row_idx_out.to_acl()?;
+        let oet = expert_tokens_out.to_acl()?;
+        let os = match expanded_scale_out {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMoeInitRoutingV3GetWorkspaceSize(
+                    tx.0,
+                    te.0,
+                    ts.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    active_num,
+                    0, // expert_capacity
+                    expert_num,
+                    0, // drop_pad_mode = 0
+                    expert_tokens_num_type,
+                    true, // expert_tokens_num_flag
+                    quant_mode,
+                    range_arr.0,
+                    0, // row_idx_type = 0 (gather-style, matches aclnnMoeTokenUnpermute!)
+                    ox.0,
+                    ori.0,
+                    oet.0,
+                    os.as_ref().map_or(ptr::null(), |g| g.0),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMoeInitRoutingV3GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMoeInitRoutingV3(ws, len, exec, ctx.stream) },
+            "aclnnMoeInitRoutingV3",
+        )
+    }
+
+    pub fn ge_scalar_i32(ctx: &mut DeviceCtx, x: &Tensor, val: i32, out_bool: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let sc = AclScalarGuard::i32(val)?;
+        let to = out_bool.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnGeScalarGetWorkspaceSize(tx.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnGeScalarGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnGeScalar(ws, len, exec, ctx.stream) }, "aclnnGeScalar")
+    }
+
+    pub fn lt_scalar_i32(ctx: &mut DeviceCtx, x: &Tensor, val: i32, out_bool: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let sc = AclScalarGuard::i32(val)?;
+        let to = out_bool.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnLtScalarGetWorkspaceSize(tx.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnLtScalarGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnLtScalar(ws, len, exec, ctx.stream) }, "aclnnLtScalar")
+    }
+
+    pub fn bitwise_and(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnBitwiseAndTensorGetWorkspaceSize(ta.0, tb.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnBitwiseAndTensorGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnBitwiseAndTensor(ws, len, exec, ctx.stream) },
+            "aclnnBitwiseAndTensor",
+        )
+    }
+
+    pub fn mhc_pre_sinkhorn_v2(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        phi: &Tensor,
+        alpha: &Tensor,
+        bias: &Tensor,
+        premix: Option<&Tensor>,
+        hc_mult: i64,
+        num_iters: i64,
+        hc_eps: f64,
+        norm_eps: f64,
+        hin: &mut Tensor,
+        h_post: &mut Tensor,
+        h_res_flat: &mut Tensor,
+        h_pre: &mut Tensor,
+        hc_before_norm: &mut Tensor,
+        inv_rms: &mut Tensor,
+        sum_out: &mut Tensor,
+        norm_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let tp = phi.to_acl()?;
+        let ta = alpha.to_acl()?;
+        let tb = bias.to_acl()?;
+        let tpm = match premix {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let ohin = hin.to_acl()?;
+        let ohpost = h_post.to_acl()?;
+        let ohres = h_res_flat.to_acl()?;
+        let ohpre = h_pre.to_acl()?;
+        let obn = hc_before_norm.to_acl()?;
+        let oir = inv_rms.to_acl()?;
+        let osum = sum_out.to_acl()?;
+        let onrm = norm_out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMhcPreSinkhornV2GetWorkspaceSize(
+                    tx.0,
+                    tp.0,
+                    ta.0,
+                    tb.0,
+                    tpm.as_ref().map_or(ptr::null(), |g| g.0),
+                    hc_mult,
+                    num_iters,
+                    hc_eps,
+                    norm_eps,
+                    false,
+                    false,
+                    ohin.0,
+                    ohpost.0,
+                    ohres.0,
+                    ohpre.0,
+                    obn.0,
+                    oir.0,
+                    osum.0,
+                    onrm.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMhcPreSinkhornV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMhcPreSinkhornV2(ws, len, exec, ctx.stream) },
+            "aclnnMhcPreSinkhornV2",
+        )
+    }
+
+    pub fn mhc_post(
+        ctx: &mut DeviceCtx,
+        residual: &Tensor,
+        h_res: &Tensor,
+        h_out: &Tensor,
+        h_post: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = residual.to_acl()?;
+        let tr = h_res.to_acl()?;
+        let tho = h_out.to_acl()?;
+        let thp = h_post.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMhcPostGetWorkspaceSize(tx.0, tr.0, tho.0, thp.0, to.0, &mut ws_size, &mut exec)
+            },
+            "aclnnMhcPostGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMhcPost(ws, len, exec, ctx.stream) },
+            "aclnnMhcPost",
+        )
+    }
+
+    /// Interleaved RoPE directly on `AclTensorGuard` views (supports non-contiguous partial last-64 slice in-place!).
+    pub fn interleave_rope_acl(
+        ctx: &mut DeviceCtx,
+        x: &AclTensorGuard,
+        cos: &AclTensorGuard,
+        sin: &AclTensorGuard,
+        out: &AclTensorGuard,
+    ) -> Result<()> {
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnInterleaveRopeGetWorkspaceSize(x.0, cos.0, sin.0, out.0, &mut ws_size, &mut exec)
+            },
+            "aclnnInterleaveRopeGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnInterleaveRope(ws, len, exec, ctx.stream) },
+            "aclnnInterleaveRope",
+        )
+    }
+
+    /// Fused in-place partial interleaved RoPE (`aclnnInplacePartialRotaryMul`, mode=1 = interleave).
+    /// `x_4d`: `[T, 1, H, D]` BF16, `cos`/`sin`: `[T, 1, 1, rope_dim]` BF16, `slice`: `[start, end]`.
+    pub fn inplace_partial_rotary_mul(
+        ctx: &mut DeviceCtx,
+        x_4d: &AclTensorGuard,
+        cos_4d: &AclTensorGuard,
+        sin_4d: &AclTensorGuard,
+        start: i64,
+        end: i64,
+    ) -> Result<()> {
+        let slice_arr = AclIntArrayGuard::from_slice(&[start, end])?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnInplacePartialRotaryMulGetWorkspaceSize(
+                    x_4d.0,
+                    cos_4d.0,
+                    sin_4d.0,
+                    1, // interleave
+                    slice_arr.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnInplacePartialRotaryMulGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnInplacePartialRotaryMul(ws, len, exec, ctx.stream) },
+            "aclnnInplacePartialRotaryMul",
+        )
+    }
+
+    /// Standard RotaryPositionEmbedding (`mode = 2` for interleave).
+    pub fn rotary_position_embedding(
+        ctx: &mut DeviceCtx,
+        x: &AclTensorGuard,
+        cos: &AclTensorGuard,
+        sin: &AclTensorGuard,
+        mode: i64,
+        out: &AclTensorGuard,
+    ) -> Result<()> {
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnRotaryPositionEmbeddingGetWorkspaceSize(
+                    x.0,
+                    cos.0,
+                    sin.0,
+                    mode,
+                    out.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnRotaryPositionEmbeddingGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnRotaryPositionEmbedding(ws, len, exec, ctx.stream) },
+            "aclnnRotaryPositionEmbedding",
+        )
+    }
+
+    pub fn transpose_batch_matmul(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2: &Tensor,
+        perm_x1: &[i64],
+        perm_x2: &[i64],
+        perm_y: &[i64],
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let tx1 = x1.to_acl()?;
+        let tx2 = x2.to_acl()?;
+        let to = out.to_acl()?;
+        let px1 = AclIntArrayGuard::from_slice(perm_x1)?;
+        let px2 = AclIntArrayGuard::from_slice(perm_x2)?;
+        let py = AclIntArrayGuard::from_slice(perm_y)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnTransposeBatchMatMulGetWorkspaceSize(
+                    tx1.0,
+                    tx2.0,
+                    ptr::null(),
+                    ptr::null(),
+                    px1.0,
+                    px2.0,
+                    py.0,
+                    0,
+                    1,
+                    to.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnTransposeBatchMatMulGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnTransposeBatchMatMul(ws, len, exec, ctx.stream) },
+            "aclnnTransposeBatchMatMul",
+        )
+    }
+
+    pub fn batch_matmul(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnBatchMatMulGetWorkspaceSize(ta.0, tb.0, to.0, 0, &mut ws_size, &mut exec) },
+            "aclnnBatchMatMulGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnBatchMatMul(ws, len, exec, ctx.stream) },
+            "aclnnBatchMatMul",
+        )
+    }
+
+    pub fn sparse_flash_mla_metadata(
+        ctx: &mut DeviceCtx,
+        cu_seqlens_q: &Tensor,
+        seqused_ori_kv: &Tensor,
+        seqused_cmp_kv: Option<&Tensor>,
+        cmp_residual_kv: Option<&Tensor>,
+        num_heads_q: i64,
+        head_dim: i64,
+        batch_size: i64,
+        max_seqlen_q: i64,
+        max_seqlen_ori_kv: i64,
+        max_seqlen_cmp_kv: i64,
+        cmp_topk: i64,
+        cmp_ratio: i64,
+        ori_mask_mode: i64,
+        cmp_mask_mode: i64,
+        ori_win_left: i64,
+        ori_win_right: i64,
+        has_cmp_kv: bool,
+        meta_out: &mut Tensor,
+    ) -> Result<()> {
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tso = seqused_ori_kv.to_acl()?;
+        let tsc = match seqused_cmp_kv {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let tcr = match cmp_residual_kv {
+            Some(t) => Some(t.to_acl()?),
+            None => None,
+        };
+        let tm = meta_out.to_acl()?;
+        let lq = CString::new("TND")?;
+        let lkv = CString::new("PA_BBND")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    tso.0,
+                    tsc.as_ref().map_or(ptr::null(), |g| g.0),
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    ptr::null(),
+                    num_heads_q,
+                    1,
+                    head_dim,
+                    batch_size,
+                    max_seqlen_q,
+                    max_seqlen_ori_kv,
+                    max_seqlen_cmp_kv,
+                    0,
+                    cmp_topk,
+                    cmp_ratio,
+                    ori_mask_mode,
+                    cmp_mask_mode,
+                    ori_win_left,
+                    ori_win_right,
+                    lq.as_ptr(),
+                    lkv.as_ptr(),
+                    true,
+                    has_cmp_kv,
+                    tm.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnSparseFlashMlaMetadataGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnSparseFlashMlaMetadata(ws, len, exec, ctx.stream) },
+            "aclnnSparseFlashMlaMetadata",
+        )
+    }
+
+    pub fn sparse_flash_mla(
+        ctx: &mut DeviceCtx,
+        q: &Tensor,
+        ori_kv: &Tensor,
+        cmp_kv: Option<&Tensor>,
+        cmp_sparse_indices: Option<&Tensor>,
+        ori_block_table: &Tensor,
+        cmp_block_table: Option<&Tensor>,
+        cu_seqlens_q: &Tensor,
+        seqused_ori_kv: &Tensor,
+        seqused_cmp_kv: Option<&Tensor>,
+        cmp_residual_kv: Option<&Tensor>,
+        sinks: &Tensor,
+        metadata: &Tensor,
+        softmax_scale: f64,
+        cmp_ratio: i64,
+        ori_mask_mode: i64,
+        cmp_mask_mode: i64,
+        ori_win_left: i64,
+        ori_win_right: i64,
+        attn_out: &mut Tensor,
+    ) -> Result<()> {
+        let tq = q.to_acl()?;
+        let tokv = ori_kv.to_acl()?;
+        let tckv = match cmp_kv { Some(t) => Some(t.to_acl()?), None => None };
+        let tci = match cmp_sparse_indices { Some(t) => Some(t.to_acl()?), None => None };
+        let tobt = ori_block_table.to_acl()?;
+        let tcbt = match cmp_block_table { Some(t) => Some(t.to_acl()?), None => None };
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tso = seqused_ori_kv.to_acl()?;
+        let tsc = match seqused_cmp_kv { Some(t) => Some(t.to_acl()?), None => None };
+        let tcr = match cmp_residual_kv { Some(t) => Some(t.to_acl()?), None => None };
+        let tsnk = sinks.to_acl()?;
+        let tm = metadata.to_acl()?;
+        let to = attn_out.to_acl()?;
+        let mut lq = b"TND\0".to_vec();
+        let mut lkv = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnSparseFlashMlaGetWorkspaceSize(
+                    tq.0,
+                    tokv.0,
+                    tckv.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    tci.as_ref().map_or(ptr::null(), |g| g.0),
+                    tobt.0,
+                    tcbt.as_ref().map_or(ptr::null(), |g| g.0),
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    tso.0,
+                    tsc.as_ref().map_or(ptr::null(), |g| g.0),
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    ptr::null(),
+                    tsnk.0,
+                    tm.0,
+                    softmax_scale,
+                    cmp_ratio,
+                    ori_mask_mode,
+                    cmp_mask_mode,
+                    ori_win_left,
+                    ori_win_right,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lkv.as_mut_ptr() as *mut std::ffi::c_char,
+                    1,
+                    false,
+                    to.0,
+                    ptr::null(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnSparseFlashMlaGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnSparseFlashMla(ws, len, exec, ctx.stream) },
+            "aclnnSparseFlashMla",
+        )
+    }
+
+    /// DSpark non-causal bidirectional SWA metadata (`ori_topk = 256`, `ori_topk_length`, `ori_mask_mode = 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_flash_mla_metadata_dspark(
+        ctx: &mut DeviceCtx,
+        cu_seqlens_q: &Tensor,
+        seqused_ori_kv: &Tensor,
+        ori_topk_length: &Tensor,
+        num_heads_q: i64,
+        head_dim: i64,
+        batch_size: i64,
+        max_seqlen_q: i64,
+        max_seqlen_ori_kv: i64,
+        ori_topk: i64,
+        ori_win_left: i64,
+        meta_out: &mut Tensor,
+    ) -> Result<()> {
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tso = seqused_ori_kv.to_acl()?;
+        let totl = ori_topk_length.to_acl()?;
+        let tm = meta_out.to_acl()?;
+        let lq = CString::new("TND")?;
+        let lkv = CString::new("PA_BBND")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    tso.0,
+                    ptr::null(),
+                    ptr::null(),
+                    totl.0, // oriTopkLengthOptional
+                    ptr::null(),
+                    num_heads_q,
+                    1,
+                    head_dim,
+                    batch_size,
+                    max_seqlen_q,
+                    max_seqlen_ori_kv,
+                    0,
+                    ori_topk,
+                    0,
+                    0, // cmp_ratio = 0 (SWA only)
+                    0, // ori_mask_mode = 0 (non-causal explicit ori_sparse_indices)
+                    0, // cmp_mask_mode = 0
+                    ori_win_left,
+                    0,
+                    lq.as_ptr(),
+                    lkv.as_ptr(),
+                    true,
+                    false,
+                    tm.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnSparseFlashMlaMetadataGetWorkspaceSize(dspark)",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnSparseFlashMlaMetadata(ws, len, exec, ctx.stream) },
+            "aclnnSparseFlashMlaMetadata(dspark)",
+        )
+    }
+
+    /// DSpark non-causal bidirectional SWA attention using logical `ori_sparse_indices` + `ori_topk_length`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_flash_mla_dspark(
+        ctx: &mut DeviceCtx,
+        q: &Tensor,
+        ori_kv: &Tensor,
+        ori_sparse_indices: &Tensor,
+        ori_block_table: &Tensor,
+        cu_seqlens_q: &Tensor,
+        seqused_ori_kv: &Tensor,
+        ori_topk_length: &Tensor,
+        sinks: &Tensor,
+        metadata: &Tensor,
+        softmax_scale: f64,
+        ori_win_left: i64,
+        attn_out: &mut Tensor,
+    ) -> Result<()> {
+        let tq = q.to_acl()?;
+        let tokv = ori_kv.to_acl()?;
+        let toi = ori_sparse_indices.to_acl()?;
+        let tobt = ori_block_table.to_acl()?;
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tso = seqused_ori_kv.to_acl()?;
+        let totl = ori_topk_length.to_acl()?;
+        let tsnk = sinks.to_acl()?;
+        let tm = metadata.to_acl()?;
+        let to = attn_out.to_acl()?;
+        let mut lq = b"TND\0".to_vec();
+        let mut lkv = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnSparseFlashMlaGetWorkspaceSize(
+                    tq.0,
+                    tokv.0,
+                    ptr::null(),
+                    toi.0, // ori_sparse_indices_opt (logical positions [T, 1, 256])
+                    ptr::null(),
+                    tobt.0,
+                    ptr::null(),
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    tso.0,
+                    ptr::null(),
+                    ptr::null(),
+                    totl.0, // ori_topk_length_opt ([T, 1] I32)
+                    ptr::null(),
+                    tsnk.0,
+                    tm.0,
+                    softmax_scale,
+                    0, // cmp_ratio = 0
+                    0, // ori_mask_mode = 0 (non-causal)
+                    0, // cmp_mask_mode = 0
+                    ori_win_left,
+                    0,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lkv.as_mut_ptr() as *mut std::ffi::c_char,
+                    1, // topk_value_mode = 1 (logical token positions via ori_block_table)
+                    false,
+                    to.0,
+                    ptr::null(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnSparseFlashMlaGetWorkspaceSize(dspark)",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnSparseFlashMla(ws, len, exec, ctx.stream) },
+            "aclnnSparseFlashMla(dspark)",
+        )
+    }
+
+    /// Serialize ONLY the very first custom AICPU `.so` load per device (with `ctx.sync()`),
+    /// after which all 8 NPUs execute QLI/QSLI metadata kernels 100% concurrently and lock-free!
+    static QLI_META_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static QLI_V3_INIT_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static QSLI_INIT_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    pub fn quant_lightning_indexer_v3_metadata(
+        ctx: &mut DeviceCtx,
+        cu_seqlens_q: &Tensor,
+        seqused_k: &Tensor,
+        cmp_residual_k: Option<&Tensor>,
+        num_heads_q: i64,
+        head_dim: i64,
+        topk: i64,
+        batch_size: i64,
+        max_seqlen_q: i64,
+        max_seqlen_k: i64,
+        cmp_ratio: i64,
+        candidate_topk_blocks: i64,
+        candidate_block_size: i64,
+        meta_out: &mut Tensor,
+    ) -> Result<()> {
+        let dev_bit = 1u32 << ((ctx.device_id as u32) & 31);
+        let first_init = (QLI_V3_INIT_MASK.load(std::sync::atomic::Ordering::Acquire) & dev_bit) == 0;
+        let _guard = if first_init { Some(QLI_META_LOCK.lock().unwrap()) } else { None };
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tsk = seqused_k.to_acl()?;
+        let tcr = match cmp_residual_k { Some(t) => Some(t.to_acl()?), None => None };
+        let tm = meta_out.to_acl()?;
+        let mut lq = b"TND\0".to_vec();
+        let mut lk = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnQuantLightningIndexerV3MetadataGetWorkspaceSize(
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    tsk.0,
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    num_heads_q,
+                    1,
+                    head_dim,
+                    topk,
+                    2, // quant_mode = 2 (INT8)
+                    batch_size,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lk.as_mut_ptr() as *mut std::ffi::c_char,
+                    3, // rightDownCausal
+                    cmp_ratio,
+                    candidate_topk_blocks,
+                    candidate_block_size,
+                    ptr::null(),
+                    tm.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnQuantLightningIndexerV3MetadataGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnQuantLightningIndexerV3Metadata(ws, len, exec, ctx.stream) },
+            "aclnnQuantLightningIndexerV3Metadata",
+        )?;
+        if first_init {
+            ctx.sync()?;
+            QLI_V3_INIT_MASK.fetch_or(dev_bit, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn quant_lightning_indexer_v3(
+        ctx: &mut DeviceCtx,
+        q_i8: &Tensor,
+        k_cache_i8: &Tensor,
+        w_f16: &Tensor,
+        q_descale_f16: &Tensor,
+        k_descale_f16: &Tensor,
+        cu_seqlens_q: &Tensor,
+        seqused_k: &Tensor,
+        cmp_residual_k: Option<&Tensor>,
+        block_table: &Tensor,
+        metadata: &Tensor,
+        topk: i64,
+        max_seqlen_q: i64,
+        cmp_ratio: i64,
+        candidate_topk_blocks: i64,
+        candidate_block_size: i64,
+        sparse_indices_out: &mut Tensor,
+        candidate_blocks_out: Option<&mut Tensor>,
+        candidate_len_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let tq = q_i8.to_acl()?;
+        let tk = k_cache_i8.to_acl()?;
+        let tw = w_f16.to_acl()?;
+        let tqs = q_descale_f16.to_acl()?;
+        let tks = k_descale_f16.to_acl()?;
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tsk = seqused_k.to_acl()?;
+        let tcr = match cmp_residual_k { Some(t) => Some(t.to_acl()?), None => None };
+        let tbt = block_table.to_acl()?;
+        let tm = metadata.to_acl()?;
+        let osi = sparse_indices_out.to_acl()?;
+        let osv = ctx.empty_bf16_0.as_ref().unwrap().to_acl()?;
+        let oc = match candidate_blocks_out { Some(t) => Some(t.to_acl()?), None => None };
+        let ocl = match candidate_len_out { Some(t) => Some(t.to_acl()?), None => None };
+        let mut lq = b"TND\0".to_vec();
+        let mut lk = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnQuantLightningIndexerV3GetWorkspaceSize(
+                    tq.0,
+                    tk.0,
+                    tw.0,
+                    tqs.0,
+                    tks.0,
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    tsk.0,
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    tbt.0,
+                    ptr::null(),
+                    tm.0,
+                    ptr::null(),
+                    topk,
+                    2,
+                    max_seqlen_q,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lk.as_mut_ptr() as *mut std::ffi::c_char,
+                    3,
+                    cmp_ratio,
+                    0,
+                    candidate_topk_blocks,
+                    candidate_block_size,
+                    ptr::null(),
+                    osi.0,
+                    osv.0,
+                    oc.as_ref().map_or(ptr::null(), |g| g.0),
+                    ocl.as_ref().map_or(ptr::null(), |g| g.0),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnQuantLightningIndexerV3GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnQuantLightningIndexerV3(ws, len, exec, ctx.stream) },
+            "aclnnQuantLightningIndexerV3",
+        )
+    }
+
+    pub fn quant_sparse_lightning_indexer_metadata(
+        ctx: &mut DeviceCtx,
+        cu_seqlens_q: &Tensor,
+        seqused_k: &Tensor,
+        cmp_residual_k: Option<&Tensor>,
+        num_heads_q: i64,
+        head_dim: i64,
+        topk: i64,
+        batch_size: i64,
+        max_seqlen_q: i64,
+        max_seqlen_k: i64,
+        cmp_ratio: i64,
+        candidate_block_size: i64,
+        meta_out: &mut Tensor,
+    ) -> Result<()> {
+        let dev_bit = 1u32 << ((ctx.device_id as u32) & 31);
+        let first_init = (QSLI_INIT_MASK.load(std::sync::atomic::Ordering::Acquire) & dev_bit) == 0;
+        let _guard = if first_init { Some(QLI_META_LOCK.lock().unwrap()) } else { None };
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tsk = seqused_k.to_acl()?;
+        let tcr = match cmp_residual_k { Some(t) => Some(t.to_acl()?), None => None };
+        let tm = meta_out.to_acl()?;
+        let mut lq = b"TND\0".to_vec();
+        let mut lk = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnQuantSparseLightningIndexerMetadataGetWorkspaceSize(
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    tsk.0,
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    ptr::null(),
+                    num_heads_q,
+                    1,
+                    head_dim,
+                    topk,
+                    2,
+                    batch_size,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lk.as_mut_ptr() as *mut std::ffi::c_char,
+                    3,
+                    cmp_ratio,
+                    candidate_block_size,
+                    tm.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnQuantSparseLightningIndexerMetadataGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnQuantSparseLightningIndexerMetadata(ws, len, exec, ctx.stream) },
+            "aclnnQuantSparseLightningIndexerMetadata",
+        )?;
+        if first_init {
+            ctx.sync()?;
+            QSLI_INIT_MASK.fetch_or(dev_bit, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn quant_sparse_lightning_indexer(
+        ctx: &mut DeviceCtx,
+        q_i8: &Tensor,
+        k_cache_i8: &Tensor,
+        w_f16: &Tensor,
+        q_descale_f16: &Tensor,
+        k_descale_f16: &Tensor,
+        cu_seqlens_q: &Tensor,
+        seqused_k: &Tensor,
+        cmp_residual_k: Option<&Tensor>,
+        block_table: &Tensor,
+        metadata: &Tensor,
+        candidate_block_indices: &Tensor,
+        candidate_block_len: Option<&Tensor>,
+        topk: i64,
+        max_seqlen_q: i64,
+        cmp_ratio: i64,
+        candidate_block_size: i64,
+        sparse_indices_out: &mut Tensor,
+    ) -> Result<()> {
+        let tq = q_i8.to_acl()?;
+        let tk = k_cache_i8.to_acl()?;
+        let tw = w_f16.to_acl()?;
+        let tqs = q_descale_f16.to_acl()?;
+        let tks = k_descale_f16.to_acl()?;
+        let tcq = cu_seqlens_q.to_acl()?;
+        let tsk = seqused_k.to_acl()?;
+        let tcr = match cmp_residual_k { Some(t) => Some(t.to_acl()?), None => None };
+        let tbt = block_table.to_acl()?;
+        let tm = metadata.to_acl()?;
+        let tcbi = candidate_block_indices.to_acl()?;
+        let tcbl = match candidate_block_len { Some(t) => Some(t.to_acl()?), None => None };
+        let osi = sparse_indices_out.to_acl()?;
+        let osv = ctx.empty_bf16_0.as_ref().unwrap().to_acl()?;
+        let mut lq = b"TND\0".to_vec();
+        let mut lk = b"PA_BBND\0".to_vec();
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnQuantSparseLightningIndexerGetWorkspaceSize(
+                    tq.0,
+                    tk.0,
+                    tw.0,
+                    tqs.0,
+                    tks.0,
+                    tcq.0,
+                    ptr::null(),
+                    ptr::null(),
+                    tsk.0,
+                    tcr.as_ref().map_or(ptr::null(), |g| g.0),
+                    tbt.0,
+                    ptr::null(),
+                    tm.0,
+                    tcbi.0,
+                    tcbl.as_ref().map_or(ptr::null(), |g| g.0),
+                    topk,
+                    2,
+                    max_seqlen_q,
+                    lq.as_mut_ptr() as *mut std::ffi::c_char,
+                    lk.as_mut_ptr() as *mut std::ffi::c_char,
+                    3,
+                    cmp_ratio,
+                    0,
+                    candidate_block_size,
+                    osi.0,
+                    osv.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnQuantSparseLightningIndexerGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnQuantSparseLightningIndexer(ws, len, exec, ctx.stream) },
+            "aclnnQuantSparseLightningIndexer",
+        )
+    }
+
+    pub fn embedding(ctx: &mut DeviceCtx, weight: &Tensor, indices: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tw = weight.to_acl()?;
+        let ti = indices.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnEmbeddingGetWorkspaceSize(tw.0, ti.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnEmbeddingGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnEmbedding(ws, len, exec, ctx.stream) }, "aclnnEmbedding")
+    }
+
+    pub fn cast(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnCastGetWorkspaceSize(tx.0, out.dtype.to_acl(), to.0, &mut ws_size, &mut exec) },
+            "aclnnCastGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnCast(ws, len, exec, ctx.stream) }, "aclnnCast")
+    }
+
+    pub fn add(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, alpha: f32, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let sc = AclScalarGuard::f32(alpha)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnAddGetWorkspaceSize(ta.0, tb.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnAddGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnAdd(ws, len, exec, ctx.stream) }, "aclnnAdd")
+    }
+
+    pub fn add_i32(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let sc = AclScalarGuard::i32(1)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnAddGetWorkspaceSize(ta.0, tb.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnAddGetWorkspaceSize(i32)",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnAdd(ws, len, exec, ctx.stream) }, "aclnnAdd(i32)")
+    }
+
+    pub fn inplace_add(ctx: &mut DeviceCtx, a: &mut Tensor, b: &Tensor, alpha: f32) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let sc = AclScalarGuard::f32(alpha)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnInplaceAddGetWorkspaceSize(ta.0, tb.0, sc.0, &mut ws_size, &mut exec) },
+            "aclnnInplaceAddGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnInplaceAdd(ws, len, exec, ctx.stream) }, "aclnnInplaceAdd")
+    }
+
+    pub fn adds(ctx: &mut DeviceCtx, a: &Tensor, s: f32, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let sc = AclScalarGuard::f32(s)?;
+        let one = AclScalarGuard::f32(1.0)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnAddsGetWorkspaceSize(ta.0, sc.0, one.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnAddsGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnAdds(ws, len, exec, ctx.stream) }, "aclnnAdds")
+    }
+
+    pub fn sub(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let one = AclScalarGuard::f32(1.0)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSubGetWorkspaceSize(ta.0, tb.0, one.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSubGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSub(ws, len, exec, ctx.stream) }, "aclnnSub")
+    }
+
+    pub fn mul(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnMulGetWorkspaceSize(ta.0, tb.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnMulGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnMul(ws, len, exec, ctx.stream) }, "aclnnMul")
+    }
+
+    pub fn muls(ctx: &mut DeviceCtx, a: &Tensor, s: f32, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let sc = AclScalarGuard::f32(s)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnMulsGetWorkspaceSize(ta.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnMulsGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnMuls(ws, len, exec, ctx.stream) }, "aclnnMuls")
+    }
+
+    pub fn inplace_muls(ctx: &mut DeviceCtx, a: &mut Tensor, s: f32) -> Result<()> {
+        let ta = a.to_acl()?;
+        let sc = AclScalarGuard::f32(s)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnInplaceMulsGetWorkspaceSize(ta.0, sc.0, &mut ws_size, &mut exec) },
+            "aclnnInplaceMulsGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnInplaceMuls(ws, len, exec, ctx.stream) }, "aclnnInplaceMuls")
+    }
+
+    pub fn div(ctx: &mut DeviceCtx, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Result<()> {
+        let ta = a.to_acl()?;
+        let tb = b.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnDivGetWorkspaceSize(ta.0, tb.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnDivGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnDiv(ws, len, exec, ctx.stream) }, "aclnnDiv")
+    }
+
+    pub fn sigmoid(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSigmoidGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSigmoidGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSigmoid(ws, len, exec, ctx.stream) }, "aclnnSigmoid")
+    }
+
+    pub fn softplus(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let beta = AclScalarGuard::f32(1.0)?;
+        let thresh = AclScalarGuard::f32(20.0)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSoftplusGetWorkspaceSize(tx.0, beta.0, thresh.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSoftplusGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSoftplus(ws, len, exec, ctx.stream) }, "aclnnSoftplus")
+    }
+
+    pub fn sqrt(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSqrtGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSqrtGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSqrt(ws, len, exec, ctx.stream) }, "aclnnSqrt")
+    }
+
+    pub fn rsqrt(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnRsqrtGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnRsqrtGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnRsqrt(ws, len, exec, ctx.stream) }, "aclnnRsqrt")
+    }
+
+    pub fn abs(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnAbsGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnAbsGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnAbs(ws, len, exec, ctx.stream) }, "aclnnAbs")
+    }
+
+    pub fn neg(ctx: &mut DeviceCtx, x: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnNegGetWorkspaceSize(tx.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnNegGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnNeg(ws, len, exec, ctx.stream) }, "aclnnNeg")
+    }
+
+    pub fn clamp_min(ctx: &mut DeviceCtx, x: &Tensor, min_val: f32, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let sc = AclScalarGuard::f32(min_val)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnClampMinGetWorkspaceSize(tx.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnClampMinGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnClampMin(ws, len, exec, ctx.stream) }, "aclnnClampMin")
+    }
+
+    pub fn lt_scalar(ctx: &mut DeviceCtx, x: &Tensor, val: f32, out_bool: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let sc = AclScalarGuard::f32(val)?;
+        let to = out_bool.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnLtScalarGetWorkspaceSize(tx.0, sc.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnLtScalarGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnLtScalar(ws, len, exec, ctx.stream) }, "aclnnLtScalar")
+    }
+
+    pub fn s_where(ctx: &mut DeviceCtx, cond: &Tensor, x: &Tensor, y: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tc = cond.to_acl()?;
+        let tx = x.to_acl()?;
+        let ty = y.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnSWhereGetWorkspaceSize(tc.0, tx.0, ty.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnSWhereGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnSWhere(ws, len, exec, ctx.stream) }, "aclnnSWhere")
+    }
+
+    pub fn reduce_sum(ctx: &mut DeviceCtx, x: &Tensor, dims: &[i64], keep_dims: bool, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let td = AclIntArrayGuard::from_slice(dims)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnReduceSumGetWorkspaceSize(tx.0, td.0, keep_dims, out.dtype.to_acl(), to.0, &mut ws_size, &mut exec)
+            },
+            "aclnnReduceSumGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnReduceSum(ws, len, exec, ctx.stream) }, "aclnnReduceSum")
+    }
+
+    pub fn mean(ctx: &mut DeviceCtx, x: &Tensor, dims: &[i64], keep_dims: bool, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let td = AclIntArrayGuard::from_slice(dims)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMeanGetWorkspaceSize(tx.0, td.0, keep_dims, out.dtype.to_acl(), to.0, &mut ws_size, &mut exec)
+            },
+            "aclnnMeanGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnMean(ws, len, exec, ctx.stream) }, "aclnnMean")
+    }
+
+    pub fn topk(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        k: i64,
+        dim: i64,
+        largest: bool,
+        sorted: bool,
+        vals_out: &mut Tensor,
+        idx_out: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x.to_acl()?;
+        let tv = vals_out.to_acl()?;
+        let ti = idx_out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnTopkGetWorkspaceSize(tx.0, k, dim, largest, sorted, tv.0, ti.0, &mut ws_size, &mut exec)
+            },
+            "aclnnTopkGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnTopk(ws, len, exec, ctx.stream) }, "aclnnTopk")
+    }
+
+    pub fn gather(ctx: &mut DeviceCtx, x: &Tensor, dim: i64, index: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let ti = index.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnGatherGetWorkspaceSize(tx.0, dim, ti.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnGatherGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnGather(ws, len, exec, ctx.stream) }, "aclnnGather")
+    }
+
+    pub fn index_select(ctx: &mut DeviceCtx, x: &Tensor, dim: i64, index: &Tensor, out: &mut Tensor) -> Result<()> {
+        let tx = x.to_acl()?;
+        let ti = index.to_acl()?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnIndexSelectGetWorkspaceSize(tx.0, dim, ti.0, to.0, &mut ws_size, &mut exec) },
+            "aclnnIndexSelectGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnIndexSelect(ws, len, exec, ctx.stream) }, "aclnnIndexSelect")
+    }
+
+    pub fn scatter_nd_update(
+        ctx: &mut DeviceCtx,
+        var_ref: &mut Tensor,
+        indices: &Tensor,
+        updates: &Tensor,
+    ) -> Result<()> {
+        let tv = var_ref.to_acl()?;
+        let ti = indices.to_acl()?;
+        let tu = updates.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnScatterNdUpdateGetWorkspaceSize(tv.0, ti.0, tu.0, &mut ws_size, &mut exec) },
+            "aclnnScatterNdUpdateGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnScatterNdUpdate(ws, len, exec, ctx.stream) },
+            "aclnnScatterNdUpdate",
+        )
+    }
+
+    pub fn inplace_copy_acl(ctx: &mut DeviceCtx, dst: &AclTensorGuard, src: &AclTensorGuard) -> Result<()> {
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnInplaceCopyGetWorkspaceSize(dst.0, src.0, &mut ws_size, &mut exec) },
+            "aclnnInplaceCopyGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnInplaceCopy(ws, len, exec, ctx.stream) }, "aclnnInplaceCopy")
+    }
+
+    pub fn inplace_fill_i32(ctx: &mut DeviceCtx, dst: &mut Tensor, val: i32) -> Result<()> {
+        let td = dst.to_acl()?;
+        let sc = AclScalarGuard::i32(val)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnInplaceFillScalarGetWorkspaceSize(td.0, sc.0, &mut ws_size, &mut exec) },
+            "aclnnInplaceFillScalarGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnInplaceFillScalar(ws, len, exec, ctx.stream) },
+            "aclnnInplaceFillScalar",
+        )
+    }
+
+    pub fn inplace_fill_f32(ctx: &mut DeviceCtx, dst: &mut Tensor, val: f32) -> Result<()> {
+        let td = dst.to_acl()?;
+        let sc = AclScalarGuard::f32(val)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnInplaceFillScalarGetWorkspaceSize(td.0, sc.0, &mut ws_size, &mut exec) },
+            "aclnnInplaceFillScalarGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnInplaceFillScalar(ws, len, exec, ctx.stream) },
+            "aclnnInplaceFillScalar",
+        )
+    }
+
+    /// Async zero-fill on `ctx.stream` (100% `AclGraph`-capturable).
+    pub fn zero_tensor(ctx: &DeviceCtx, dst: &mut Tensor) -> Result<()> {
+        check_acl(
+            unsafe { aclrtMemsetAsync(dst.buf.ptr, dst.buf.bytes, 0, dst.buf.bytes, ctx.stream) },
+            "aclrtMemsetAsync(zero_tensor)",
+        )
+    }
+
+    pub fn cat(ctx: &mut DeviceCtx, inputs: Vec<AclTensorGuard>, dim: i64, out: &mut Tensor) -> Result<()> {
+        let list = AclTensorListGuard::from_owned(inputs)?;
+        let to = out.to_acl()?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe { aclnnCatGetWorkspaceSize(list.0, dim, to.0, &mut ws_size, &mut exec) },
+            "aclnnCatGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(unsafe { aclnnCat(ws, len, exec, ctx.stream) }, "aclnnCat")
+    }
+}
