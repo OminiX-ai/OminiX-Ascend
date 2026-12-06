@@ -127,6 +127,7 @@ impl KvCachePool {
 struct BlockMeta {
     ref_count: usize,
     hash: Option<u64>,
+    in_free_queue: bool,
 }
 
 pub struct PrefixBlockManager {
@@ -134,8 +135,10 @@ pub struct PrefixBlockManager {
     pub total_blocks: usize,
     swa_blocks: Vec<BlockMeta>,
     swa_free: VecDeque<i32>,
+    free_swa_count: usize,
     c2_blocks: Vec<BlockMeta>,
     c2_free: VecDeque<i32>,
+    free_c2_count: usize,
     /// Content hash of a 256-token APC chunk -> `(swa_b0, swa_b1, c2_b)`
     apc_map: HashMap<u64, (i32, i32, i32)>,
     pub prefix_cache_queries: u64,
@@ -146,13 +149,14 @@ impl PrefixBlockManager {
     pub fn new(total_blocks: usize) -> Self {
         let mut swa_blocks = Vec::with_capacity(total_blocks);
         let mut c2_blocks = Vec::with_capacity(total_blocks);
-        swa_blocks.push(BlockMeta { ref_count: 1, hash: None }); // block 0 reserved
-        c2_blocks.push(BlockMeta { ref_count: 1, hash: None });  // block 0 reserved
-        let mut swa_free = VecDeque::with_capacity(total_blocks.saturating_sub(1));
-        let mut c2_free = VecDeque::with_capacity(total_blocks.saturating_sub(1));
+        swa_blocks.push(BlockMeta { ref_count: 1, hash: None, in_free_queue: false }); // block 0 reserved
+        c2_blocks.push(BlockMeta { ref_count: 1, hash: None, in_free_queue: false });  // block 0 reserved
+        let usable = total_blocks.saturating_sub(1);
+        let mut swa_free = VecDeque::with_capacity(usable);
+        let mut c2_free = VecDeque::with_capacity(usable);
         for id in 1..total_blocks {
-            swa_blocks.push(BlockMeta { ref_count: 0, hash: None });
-            c2_blocks.push(BlockMeta { ref_count: 0, hash: None });
+            swa_blocks.push(BlockMeta { ref_count: 0, hash: None, in_free_queue: true });
+            c2_blocks.push(BlockMeta { ref_count: 0, hash: None, in_free_queue: true });
             swa_free.push_back(id as i32);
             c2_free.push_back(id as i32);
         }
@@ -161,20 +165,26 @@ impl PrefixBlockManager {
             total_blocks,
             swa_blocks,
             swa_free,
+            free_swa_count: usable,
             c2_blocks,
             c2_free,
+            free_c2_count: usable,
             apc_map: HashMap::new(),
             prefix_cache_queries: 0,
             prefix_cache_hits: 0,
         }
     }
 
+    pub fn usable_blocks(&self) -> usize {
+        self.total_blocks.saturating_sub(1)
+    }
+
     pub fn free_swa_blocks(&self) -> usize {
-        self.swa_free.len()
+        self.free_swa_count
     }
 
     pub fn free_c2_blocks(&self) -> usize {
-        self.c2_free.len()
+        self.free_c2_count
     }
 
     #[inline]
@@ -206,13 +216,17 @@ impl PrefixBlockManager {
 
     pub fn alloc_swa_block(&mut self) -> Result<i32> {
         while let Some(bid) = self.swa_free.pop_front() {
-            if self.swa_blocks[bid as usize].ref_count > 0 {
+            let m = &mut self.swa_blocks[bid as usize];
+            m.in_free_queue = false;
+            if m.ref_count > 0 {
                 continue;
             }
-            if let Some(old_h) = self.swa_blocks[bid as usize].hash.take() {
-                self.evict_apc_entry(old_h);
+            let old_h = m.hash.take();
+            m.ref_count = 1;
+            self.free_swa_count = self.free_swa_count.saturating_sub(1);
+            if let Some(h) = old_h {
+                self.evict_apc_entry(h);
             }
-            self.swa_blocks[bid as usize].ref_count = 1;
             return Ok(bid);
         }
         bail!("SWA KV cache OOM: no free blocks (total={})", self.total_blocks)
@@ -220,13 +234,17 @@ impl PrefixBlockManager {
 
     pub fn alloc_c2_block(&mut self) -> Result<i32> {
         while let Some(bid) = self.c2_free.pop_front() {
-            if self.c2_blocks[bid as usize].ref_count > 0 {
+            let m = &mut self.c2_blocks[bid as usize];
+            m.in_free_queue = false;
+            if m.ref_count > 0 {
                 continue;
             }
-            if let Some(old_h) = self.c2_blocks[bid as usize].hash.take() {
-                self.evict_apc_entry(old_h);
+            let old_h = m.hash.take();
+            m.ref_count = 1;
+            self.free_c2_count = self.free_c2_count.saturating_sub(1);
+            if let Some(h) = old_h {
+                self.evict_apc_entry(h);
             }
-            self.c2_blocks[bid as usize].ref_count = 1;
             return Ok(bid);
         }
         bail!("C2 KV cache OOM: no free blocks (total={})", self.total_blocks)
@@ -248,8 +266,17 @@ impl PrefixBlockManager {
             let h = Self::hash_256(parent, chunk);
             self.prefix_cache_queries += 256;
             if let Some(&(b0, b1, c2)) = self.apc_map.get(&h) {
+                if self.swa_blocks[b0 as usize].ref_count == 0 {
+                    self.free_swa_count = self.free_swa_count.saturating_sub(1);
+                }
                 self.swa_blocks[b0 as usize].ref_count += 1;
+                if self.swa_blocks[b1 as usize].ref_count == 0 {
+                    self.free_swa_count = self.free_swa_count.saturating_sub(1);
+                }
                 self.swa_blocks[b1 as usize].ref_count += 1;
+                if self.c2_blocks[c2 as usize].ref_count == 0 {
+                    self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                }
                 self.c2_blocks[c2 as usize].ref_count += 1;
                 swa_out.push(b0);
                 swa_out.push(b1);
@@ -287,7 +314,11 @@ impl PrefixBlockManager {
             if m.ref_count > 0 {
                 m.ref_count -= 1;
                 if m.ref_count == 0 {
-                    self.swa_free.push_back(bid);
+                    self.free_swa_count += 1;
+                    if !m.in_free_queue {
+                        m.in_free_queue = true;
+                        self.swa_free.push_back(bid);
+                    }
                 }
             }
         }
@@ -297,9 +328,70 @@ impl PrefixBlockManager {
             if m.ref_count > 0 {
                 m.ref_count -= 1;
                 if m.ref_count == 0 {
-                    self.c2_free.push_back(bid);
+                    self.free_c2_count += 1;
+                    if !m.in_free_queue {
+                        m.in_free_queue = true;
+                        self.c2_free.push_back(bid);
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_block_manager_exact_free_counts_and_no_queue_dups() {
+        let mut mgr = PrefixBlockManager::new(9); // block 0 reserved, 8 usable
+        assert_eq!(mgr.usable_blocks(), 8);
+        assert_eq!(mgr.free_swa_blocks(), 8);
+        assert_eq!(mgr.free_c2_blocks(), 8);
+
+        let b0 = mgr.alloc_swa_block().unwrap();
+        let b1 = mgr.alloc_swa_block().unwrap();
+        let c2 = mgr.alloc_c2_block().unwrap();
+        assert_eq!(mgr.free_swa_blocks(), 6);
+        assert_eq!(mgr.free_c2_blocks(), 7);
+
+        let toks: Vec<i32> = (0..300).collect();
+        let h = PrefixBlockManager::hash_256(0, &toks[..256]);
+        mgr.seal_256_chunk(b0, b1, c2, h);
+
+        // Release blocks -> ref_count=0, still cached in APC!
+        mgr.free_sequence_blocks(&[b0, b1], &[c2]);
+        assert_eq!(mgr.free_swa_blocks(), 8);
+        assert_eq!(mgr.free_c2_blocks(), 8);
+
+        // Repeatedly match_prefix & release 20 times -> free_queue must NOT accumulate duplicates!
+        for _ in 0..20 {
+            let (ms, mc, matched, _) = mgr.match_prefix(&toks);
+            assert_eq!(matched, 256);
+            assert_eq!(ms, vec![b0, b1]);
+            assert_eq!(mc, vec![c2]);
+            assert_eq!(mgr.free_swa_blocks(), 6);
+            assert_eq!(mgr.free_c2_blocks(), 7);
+            mgr.free_sequence_blocks(&ms, &mc);
+            assert_eq!(mgr.free_swa_blocks(), 8);
+            assert_eq!(mgr.free_c2_blocks(), 8);
+            assert!(mgr.swa_free.len() <= 8);
+            assert!(mgr.c2_free.len() <= 8);
+        }
+
+        // Exhaust all 8 SWA blocks (evicting APC) -> 9th must fail cleanly with OOM,
+        // then freeing 1 block allows immediate re-allocation.
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(mgr.alloc_swa_block().unwrap());
+        }
+        assert_eq!(mgr.free_swa_blocks(), 0);
+        assert!(mgr.alloc_swa_block().is_err());
+
+        mgr.free_sequence_blocks(&[held.pop().unwrap()], &[]);
+        assert_eq!(mgr.free_swa_blocks(), 1);
+        assert!(mgr.alloc_swa_block().is_ok());
+        assert_eq!(mgr.free_swa_blocks(), 0);
     }
 }

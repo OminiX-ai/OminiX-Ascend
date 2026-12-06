@@ -356,7 +356,15 @@ fn async_stream_sse(
         let mut first = true;
         let mut tc_filter = ToolCallStreamFilter::default();
 
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = out_tx.closed() => break,
+                maybe = rx.recv() => match maybe {
+                    Some(ev) => ev,
+                    None => break,
+                },
+            };
             match ev {
                 StreamEvent::Token {
                     reasoning_delta,
@@ -393,7 +401,9 @@ fn async_stream_sse(
                             "finish_reason": Value::Null,
                         }]
                     });
-                    let _ = out_tx.send(Ok(Event::default().data(chunk.to_string())));
+                    if out_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                        break;
+                    }
                 }
                 StreamEvent::Done {
                     mut finish_reason,

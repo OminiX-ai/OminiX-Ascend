@@ -593,6 +593,7 @@ impl DeviceCtx {
             return Ok((ptr::null_mut(), 0));
         }
         if n > self.workspace_cap {
+            let prev_cap = self.workspace_cap;
             if !self.workspace_ptr.is_null() {
                 self.sync()?;
                 check_acl(unsafe { aclrtFree(self.workspace_ptr) }, "aclrtFree(ws)")?;
@@ -606,6 +607,15 @@ impl DeviceCtx {
             )?;
             self.workspace_cap = alloc;
             self.workspace_gen += 1;
+            if self.device_id == 0 {
+                tracing::info!(
+                    "NPU 0 grew workspace {} -> {} MiB (needed={} MiB, workspace_gen={})",
+                    prev_cap / (1024 * 1024),
+                    alloc / (1024 * 1024),
+                    n / (1024 * 1024),
+                    self.workspace_gen
+                );
+            }
         }
         Ok((self.workspace_ptr, needed))
     }

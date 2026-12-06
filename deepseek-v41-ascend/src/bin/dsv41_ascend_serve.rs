@@ -1,6 +1,7 @@
 use anyhow::Result;
 use deepseek_v41_ascend::chat::{Template, Tokens};
 use deepseek_v41_ascend::config::ParallelMode;
+use deepseek_v41_ascend::kv_cache::KV_BLOCK_SIZE;
 use deepseek_v41_ascend::model::DeepSeekV41Engine;
 use deepseek_v41_ascend::scheduler::ContinuousScheduler;
 use deepseek_v41_ascend::server::{build_router, ServerState};
@@ -83,6 +84,8 @@ async fn main() -> Result<()> {
             engine.warmup_dspark_graphs(&pairs)?;
         }
     }
+    let physical_max_len = engine.num_kv_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
+    let max_model_len = max_model_len.min(physical_max_len).max(KV_BLOCK_SIZE);
     let scheduler = ContinuousScheduler::start(
         engine,
         Arc::clone(&tokens),
@@ -102,7 +105,9 @@ async fn main() -> Result<()> {
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Listening on http://{addr} (endpoints: /health, /v1/models, /v1/chat/completions, /metrics)");
+    tracing::info!(
+        "Listening on http://{addr} (max_model_len={max_model_len}, endpoints: /health, /v1/models, /v1/chat/completions, /metrics)"
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }

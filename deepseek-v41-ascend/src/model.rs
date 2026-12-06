@@ -513,8 +513,9 @@ impl DeepSeekV41Engine {
                     pin_thread_to_numa_node(rank);
                     let init_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, KvCachePool)> {
                         let t_r0 = Instant::now();
-                        // 256 MiB persistent workspace prevents workspace reallocation during AclGraph capture!
-                        let mut ctx = DeviceCtx::new(rank as i32, 256 * 1024 * 1024)?;
+                        // 512 MiB persistent workspace prevents mid-serving workspace reallocation
+                        // during chunked prefill (which would otherwise invalidate all pre-captured AclGraphs!).
+                        let mut ctx = DeviceCtx::new(rank as i32, 512 * 1024 * 1024)?;
                         let weights = load_rank_weights(
                             &store_c,
                             &cfg_c,
@@ -589,10 +590,10 @@ impl DeepSeekV41Engine {
                         let (free_b, _) = ctx.mem_info()?;
                         let (rec_swa, rec_long) = KvCachePool::recommend_blocks(
                             free_b,
-                            if load_mtp { 4 * 1024 * 1024 * 1024 } else { 3 * 1024 * 1024 * 1024 },
+                            if load_mtp { 3840 * 1024 * 1024 } else { 2816 * 1024 * 1024 },
                             load_mtp,
                         );
-                        let n_blocks = max_kv_blocks_override.unwrap_or((rec_swa.min(rec_long) / 64) * 64);
+                        let n_blocks = max_kv_blocks_override.unwrap_or((rec_swa.min(rec_long) / 16) * 16);
                         let kv = KvCachePool::allocate(
                             &ctx,
                             &cfg_c.text_config,

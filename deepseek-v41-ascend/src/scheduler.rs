@@ -72,6 +72,7 @@ pub struct EngineMetrics {
     pub spec_verify_steps_total: AtomicU64,
     pub spec_accepted_tokens_total: AtomicU64,
     pub spec_draft_tokens_total: AtomicU64,
+    pub kv_preemptions_total: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -87,6 +88,7 @@ impl EngineMetrics {
         let spec_steps = self.spec_verify_steps_total.load(Ordering::Relaxed);
         let spec_acc = self.spec_accepted_tokens_total.load(Ordering::Relaxed);
         let spec_draft = self.spec_draft_tokens_total.load(Ordering::Relaxed);
+        let kv_preempts = self.kv_preemptions_total.load(Ordering::Relaxed);
         let avg_acc = if spec_steps > 0 {
             spec_acc as f64 / spec_steps as f64
         } else {
@@ -116,7 +118,9 @@ impl EngineMetrics {
              # TYPE ominix:spec_draft_tokens_total counter\n\
              ominix:spec_draft_tokens_total{{model_name=\"{model_name}\"}} {spec_draft}\n\
              # TYPE ominix:spec_avg_accept_tokens gauge\n\
-             ominix:spec_avg_accept_tokens{{model_name=\"{model_name}\"}} {avg_acc:.3}\n"
+             ominix:spec_avg_accept_tokens{{model_name=\"{model_name}\"}} {avg_acc:.3}\n\
+             # TYPE ominix:kv_preemptions_total counter\n\
+             ominix:kv_preemptions_total{{model_name=\"{model_name}\"}} {kv_preempts}\n"
         )
     }
 }
@@ -447,6 +451,48 @@ fn emit_token_to_seq(
     false
 }
 
+fn finish_seq_with_reason(seq: &mut ActiveSeq, reason: &str) {
+    let (r_tail, c_tail) = seq.split.finish();
+    if !r_tail.is_empty() || !c_tail.is_empty() {
+        let _ = seq.tx.send(StreamEvent::Token {
+            token_id: -1,
+            reasoning_delta: r_tail,
+            content_delta: c_tail,
+            top_logprobs: None,
+        });
+    }
+    let _ = seq.tx.send(StreamEvent::Done {
+        finish_reason: reason.to_string(),
+        prompt_tokens: seq.prompt_len,
+        completion_tokens: seq.generated_tokens,
+        reasoning_tokens: seq.reasoning_tokens,
+        cached_prompt_tokens: seq.cached_prompt_tokens,
+    });
+}
+
+enum WaitingItem {
+    New(GenerateRequest),
+    Preempted(ActiveSeq),
+}
+
+impl WaitingItem {
+    #[inline]
+    fn tx(&self) -> &mpsc::UnboundedSender<StreamEvent> {
+        match self {
+            WaitingItem::New(r) => &r.tx,
+            WaitingItem::Preempted(s) => &s.tx,
+        }
+    }
+
+    #[inline]
+    fn ids(&self) -> &[i32] {
+        match self {
+            WaitingItem::New(r) => &r.prompt_ids,
+            WaitingItem::Preempted(s) => &s.all_ids,
+        }
+    }
+}
+
 enum SchedBatch {
     Normal(Vec<(usize, bool, usize)>),
     Verify {
@@ -458,11 +504,13 @@ enum SchedBatch {
 struct DpReplicaState {
     blk_mgr: PrefixBlockManager,
     free_seq_slots: VecDeque<usize>,
-    waiting: VecDeque<GenerateRequest>,
+    waiting: VecDeque<WaitingItem>,
     active: Vec<ActiveSeq>,
     /// Tracks recent first-256-token prefix hashes cached on this DP replica for affinity routing.
     known_prefix_hashes: HashMap<u64, u64>,
     tick: u64,
+    /// True when the last `admit_waiting` stopped due to KV block exhaustion (avoids stalling DSpark!).
+    admit_blocked_by_kv: bool,
 }
 
 impl DpReplicaState {
@@ -478,74 +526,266 @@ impl DpReplicaState {
             active: Vec::new(),
             known_prefix_hashes: HashMap::new(),
             tick: 0,
+            admit_blocked_by_kv: false,
         }
     }
 
+    /// Immediately prune disconnected clients from BOTH `waiting` and `active`, freeing KV blocks & slots!
+    fn prune_disconnected(&mut self) -> usize {
+        self.waiting.retain(|item| !item.tx().is_closed());
+        let mut freed_active = 0usize;
+        for idx in (0..self.active.len()).rev() {
+            if self.active[idx].tx.is_closed() {
+                let seq = self.active.swap_remove(idx);
+                self.blk_mgr
+                    .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                self.free_seq_slots.push_back(seq.seq_slot);
+                freed_active += 1;
+            }
+        }
+        if freed_active > 0 {
+            self.admit_blocked_by_kv = false;
+        }
+        freed_active
+    }
+
+    #[inline]
+    fn can_admit_waiting(
+        &self,
+        surviving_active: usize,
+        max_seqs_per_dp: usize,
+        freed_any: bool,
+    ) -> bool {
+        !self.waiting.is_empty()
+            && surviving_active < max_seqs_per_dp
+            && (!self.admit_blocked_by_kv || freed_any)
+    }
+
     fn admit_waiting(&mut self, max_seqs_per_dp: usize) {
+        self.admit_blocked_by_kv = false;
+        let usable = self.blk_mgr.usable_blocks();
         while self.active.len() < max_seqs_per_dp && !self.waiting.is_empty() {
-            // Check minimal free blocks before popping
-            let need_min = 4usize;
-            if self.blk_mgr.free_swa_blocks() < need_min || self.blk_mgr.free_c2_blocks() < need_min {
+            if self.waiting.front().unwrap().tx().is_closed() {
+                self.waiting.pop_front();
+                continue;
+            }
+            let ids_len = self.waiting.front().unwrap().ids().len();
+            let need_swa = (ids_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            let need_c2 = ((ids_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+
+            // Reject / terminate oversized single requests immediately so they never head-of-line block!
+            if need_swa > usable || need_c2 > usable {
+                match self.waiting.pop_front().unwrap() {
+                    WaitingItem::New(req) => {
+                        let _ = req.tx.send(StreamEvent::Error(format!(
+                            "Prompt length {} exceeds per-DP KV cache capacity ({} tokens / {} blocks)",
+                            ids_len,
+                            usable * KV_BLOCK_SIZE,
+                            usable
+                        )));
+                    }
+                    WaitingItem::Preempted(mut seq) => {
+                        finish_seq_with_reason(&mut seq, "length");
+                    }
+                }
+                continue;
+            }
+
+            // Leave decode headroom when admitting a 2nd+ concurrent sequence to avoid immediate thrash-preemption
+            let (headroom_swa, headroom_c2) = if self.active.is_empty() { (0, 0) } else { (4, 2) };
+            if !self.active.is_empty()
+                && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c2_blocks() < headroom_c2)
+            {
+                self.admit_blocked_by_kv = true;
                 break;
             }
-            let Some(req) = self.waiting.pop_front() else { break };
+
+            let Some(item) = self.waiting.pop_front() else { break };
             let Some(seq_slot) = self.free_seq_slots.pop_front() else {
-                self.waiting.push_front(req);
+                self.waiting.push_front(item);
                 break;
             };
-            let prompt_len = req.prompt_ids.len();
             let (mut swa_blocks, mut c2_blocks, matched_tokens, last_hash) =
-                self.blk_mgr.match_prefix(&req.prompt_ids);
-            let need_swa = (prompt_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-            let need_c2 = ((prompt_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+                self.blk_mgr.match_prefix(item.ids());
 
             let mut alloc_ok = true;
             while swa_blocks.len() < need_swa {
                 match self.blk_mgr.alloc_swa_block() {
                     Ok(b) => swa_blocks.push(b),
-                    Err(_) => { alloc_ok = false; break; }
+                    Err(_) => {
+                        alloc_ok = false;
+                        break;
+                    }
                 }
             }
             while alloc_ok && c2_blocks.len() < need_c2 {
                 match self.blk_mgr.alloc_c2_block() {
                     Ok(b) => c2_blocks.push(b),
-                    Err(_) => { alloc_ok = false; break; }
+                    Err(_) => {
+                        alloc_ok = false;
+                        break;
+                    }
                 }
+            }
+            if alloc_ok
+                && !self.active.is_empty()
+                && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c2_blocks() < headroom_c2)
+            {
+                alloc_ok = false;
             }
             if !alloc_ok {
                 self.blk_mgr.free_sequence_blocks(&swa_blocks, &c2_blocks);
                 self.free_seq_slots.push_front(seq_slot);
-                self.waiting.push_front(req);
+                self.waiting.push_front(item);
+                self.admit_blocked_by_kv = true;
                 break;
             }
 
-            if prompt_len >= 256 {
-                let h0 = PrefixBlockManager::hash_256(0, &req.prompt_ids[..256]);
+            if item.ids().len() >= 256 {
+                let h0 = PrefixBlockManager::hash_256(0, &item.ids()[..256]);
                 self.tick += 1;
                 self.known_prefix_hashes.insert(h0, self.tick);
             }
 
-            let seed = req.sampling.seed.unwrap_or(0x5eed_cafe_1234_5678);
-            self.active.push(ActiveSeq {
-                seq_slot,
-                all_ids: req.prompt_ids,
-                prompt_len,
-                cached_prompt_tokens: matched_tokens,
-                computed_len: matched_tokens,
-                sealed_chunks: matched_tokens / 256,
-                last_apc_hash: last_hash,
-                swa_blocks,
-                c2_blocks,
-                sampling: req.sampling,
-                rng: Rng64::new(seed),
-                detok: Detok::default(),
-                split: ThinkSplit::new(req.thinking),
-                generated_tokens: 0,
-                reasoning_tokens: 0,
-                emitted_tail: String::new(),
-                draft_tokens: Vec::new(),
-                tx: req.tx,
-            });
+            match item {
+                WaitingItem::New(req) => {
+                    let prompt_len = req.prompt_ids.len();
+                    let seed = req.sampling.seed.unwrap_or(0x5eed_cafe_1234_5678);
+                    self.active.push(ActiveSeq {
+                        seq_slot,
+                        all_ids: req.prompt_ids,
+                        prompt_len,
+                        cached_prompt_tokens: matched_tokens,
+                        computed_len: matched_tokens,
+                        sealed_chunks: matched_tokens / 256,
+                        last_apc_hash: last_hash,
+                        swa_blocks,
+                        c2_blocks,
+                        sampling: req.sampling,
+                        rng: Rng64::new(seed),
+                        detok: Detok::default(),
+                        split: ThinkSplit::new(req.thinking),
+                        generated_tokens: 0,
+                        reasoning_tokens: 0,
+                        emitted_tail: String::new(),
+                        draft_tokens: Vec::new(),
+                        tx: req.tx,
+                    });
+                }
+                WaitingItem::Preempted(mut seq) => {
+                    seq.seq_slot = seq_slot;
+                    seq.swa_blocks = swa_blocks;
+                    seq.c2_blocks = c2_blocks;
+                    seq.computed_len = matched_tokens;
+                    seq.sealed_chunks = matched_tokens / 256;
+                    seq.last_apc_hash = last_hash;
+                    seq.draft_tokens.clear();
+                    self.active.push(seq);
+                }
+            }
+        }
+    }
+
+    /// Guarantee every active sequence has sufficient KV blocks for the upcoming step.
+    /// Under KV cache pressure, performs lossless LIFO recompute preemption (moving the newest
+    /// sequence to the front of `waiting` with all streaming state preserved). If a SINGLE
+    /// sequence alone reaches physical DP KV capacity, clears drafts first and then terminates
+    /// cleanly with `finish_reason = "length"` — eliminating any possibility of KV-OOM livelock!
+    fn ensure_active_kv_or_preempt(
+        &mut self,
+        dp_rank: usize,
+        max_batched_tokens: usize,
+        metrics: &EngineMetrics,
+    ) {
+        'retry: loop {
+            for idx in 0..self.active.len() {
+                let target_end = {
+                    let seq = &self.active[idx];
+                    if seq.computed_len + 1 == seq.all_ids.len() && !seq.draft_tokens.is_empty() {
+                        seq.computed_len + 1 + seq.draft_tokens.len()
+                    } else {
+                        seq.all_ids
+                            .len()
+                            .min(seq.computed_len + max_batched_tokens)
+                    }
+                };
+                let need_swa = (target_end + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                let need_c2 = ((target_end / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+
+                let mut oom = false;
+                while self.active[idx].swa_blocks.len() < need_swa {
+                    match self.blk_mgr.alloc_swa_block() {
+                        Ok(blk) => self.active[idx].swa_blocks.push(blk),
+                        Err(_) => {
+                            oom = true;
+                            break;
+                        }
+                    }
+                }
+                while !oom && self.active[idx].c2_blocks.len() < need_c2 {
+                    match self.blk_mgr.alloc_c2_block() {
+                        Ok(blk) => self.active[idx].c2_blocks.push(blk),
+                        Err(_) => {
+                            oom = true;
+                            break;
+                        }
+                    }
+                }
+                if oom {
+                    if self.active.len() > 1 {
+                        // Lossless LIFO preemption of the newest active sequence
+                        let mut victim = self.active.pop().unwrap();
+                        self.blk_mgr
+                            .free_sequence_blocks(&victim.swa_blocks, &victim.c2_blocks);
+                        self.free_seq_slots.push_back(victim.seq_slot);
+                        let v_len = victim.all_ids.len();
+                        let v_gen = victim.generated_tokens;
+                        victim.swa_blocks.clear();
+                        victim.c2_blocks.clear();
+                        victim.draft_tokens.clear();
+                        victim.computed_len = 0;
+                        victim.sealed_chunks = 0;
+                        victim.last_apc_hash = 0;
+                        self.waiting.push_front(WaitingItem::Preempted(victim));
+                        self.admit_blocked_by_kv = true;
+                        metrics.kv_preemptions_total.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            "DP {dp_rank} KV cache pressure (free_swa={}, free_c2={}): \
+                             preempted newest seq (total_len={v_len}, generated={v_gen}); \
+                             remaining active={}, waiting={}",
+                            self.blk_mgr.free_swa_blocks(),
+                            self.blk_mgr.free_c2_blocks(),
+                            self.active.len(),
+                            self.waiting.len()
+                        );
+                        continue 'retry;
+                    } else {
+                        // Single sequence alone exhausted physical DP KV capacity:
+                        // First drop speculative drafts so q_len=1 can proceed if it fits.
+                        if !self.active[0].draft_tokens.is_empty() {
+                            self.active[0].draft_tokens.clear();
+                            continue 'retry;
+                        }
+                        let mut seq = self.active.pop().unwrap();
+                        tracing::warn!(
+                            "DP {dp_rank} single sequence reached physical KV capacity \
+                             (total_len={}, generated={}, usable_blocks={}); finishing with finish_reason=length",
+                            seq.all_ids.len(),
+                            seq.generated_tokens,
+                            self.blk_mgr.usable_blocks()
+                        );
+                        finish_seq_with_reason(&mut seq, "length");
+                        self.blk_mgr
+                            .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                        self.free_seq_slots.push_back(seq.seq_slot);
+                        self.admit_blocked_by_kv = false;
+                        break 'retry;
+                    }
+                }
+            }
+            break;
         }
     }
 
@@ -902,8 +1142,16 @@ fn scheduler_loop(
             std::mem::take(&mut g.0)
         };
 
+        // Prune disconnected clients BEFORE DP load-balancing so dead requests never skew routing or hold KV blocks!
+        for rep in &mut replicas {
+            rep.prune_disconnected();
+        }
+
         // Strictly balanced DP routing (tie-break by prefix cache affinity so DP0/DP1 NEVER skew!)
         for req in new_reqs {
+            if req.tx.is_closed() {
+                continue;
+            }
             let target_dp = if dp_size == 1 {
                 0
             } else {
@@ -928,7 +1176,7 @@ fn scheduler_loop(
                 }
                 best
             };
-            replicas[target_dp].waiting.push_back(req);
+            replicas[target_dp].waiting.push_back(WaitingItem::New(req));
         }
 
         // 2. Admit waiting requests on each DP replica.
@@ -940,7 +1188,7 @@ fn scheduler_loop(
             let any_active = replicas.iter().any(|r| !r.active.is_empty());
             let any_admittable = replicas
                 .iter()
-                .any(|r| !r.waiting.is_empty() && r.active.len() < max_seqs_per_dp);
+                .any(|r| r.can_admit_waiting(r.active.len(), max_seqs_per_dp, false));
             if any_active && any_admittable {
                 let mut k_all: Option<usize> = None;
                 let mut ok = true;
@@ -972,10 +1220,13 @@ fn scheduler_loop(
         let mut total_waiting = 0usize;
         let mut total_apc_q = 0u64;
         let mut total_apc_h = 0u64;
-        for rep in &mut replicas {
+        for (dp, rep) in replicas.iter_mut().enumerate() {
             if !defer_admit_for_verify {
                 rep.admit_waiting(max_seqs_per_dp);
             }
+            // Guarantee every active sequence has KV blocks for this step (preempting LIFO
+            // under pressure, or cleanly terminating a single seq at physical KV capacity!).
+            rep.ensure_active_kv_or_preempt(dp, max_batched_tokens_per_dp, &metrics);
             total_running += rep.active.len();
             total_waiting += rep.waiting.len();
             total_apc_q += rep.blk_mgr.prefix_cache_queries;
@@ -1038,6 +1289,16 @@ fn scheduler_loop(
                 dp_batches.push(b);
                 dp_scheds.push(SchedBatch::Normal(s));
             }
+        }
+
+        // Defense-in-depth zero-livelock guard: never launch an all-dummy NPU step!
+        if dp_batches.iter().all(|b| b.is_dummy) {
+            tracing::error!(
+                "All DP replicas built dummy batches despite total_running={total_running}; \
+                 skipping NPU step to prevent livelock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
         }
 
         // 4. Execute forward step across all 8× Ascend 910B1 NPUs!
@@ -1319,18 +1580,18 @@ fn scheduler_loop(
             // If waiting requests can be admitted immediately on the next step, skip drafting new
             // tokens (only commit DSpark ctx KV / C2 carries if needed!) so we don't waste a DSpark
             // pass that would be discarded by the incoming prefill!
+            // NOTE: When waiting is already blocked by KV capacity and no seq is finishing this step,
+            // keep DSpark drafting active so running sequences finish 3.5x faster and free KV blocks!
             let waiting_admittable_next = enable_verify_coalesce
                 && replicas.iter().enumerate().any(|(dp, r)| {
-                    if r.waiting.is_empty() {
-                        return false;
-                    }
                     let surviving = r
                         .active
                         .iter()
                         .enumerate()
                         .filter(|&(idx, _)| !dp_finished[dp][idx])
                         .count();
-                    surviving < max_seqs_per_dp
+                    let any_finished = surviving < r.active.len();
+                    r.can_admit_waiting(surviving, max_seqs_per_dp, any_finished)
                 });
 
             if (max_dec_b > 0 && !waiting_admittable_next) || any_commit {
@@ -1345,9 +1606,10 @@ fn scheduler_loop(
                             (false, Vec::new(), Vec::new(), Vec::new()),
                         );
 
-                    // Only draft if ALL surviving active seqs on this replica are decode-ready
-                    // AND no waiting request is about to be admitted on the next step!
+                    // Only draft if ALL surviving active seqs on this replica are decode-ready,
+                    // no waiting request is about to be admitted, AND free SWA blocks cover k_next!
                     let mut surviving = 0usize;
+                    let mut extra_swa_needed = 0usize;
                     let mut all_decode = !waiting_admittable_next;
                     for (idx, s) in rep.active.iter().enumerate() {
                         if dp_finished[dp][idx] {
@@ -1358,8 +1620,12 @@ fn scheduler_loop(
                             all_decode = false;
                             break;
                         }
+                        let need_swa = (s.computed_len + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                        extra_swa_needed += need_swa.saturating_sub(s.swa_blocks.len());
                     }
-                    let all_decode = surviving > 0 && all_decode;
+                    let all_decode = surviving > 0
+                        && all_decode
+                        && extra_swa_needed <= rep.blk_mgr.free_swa_blocks();
 
                     if all_decode {
                         let mut anchors = Vec::with_capacity(surviving);
@@ -1374,11 +1640,11 @@ fn scheduler_loop(
                             let ap = seq.computed_len;
                             let need_swa = (ap + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
                             while seq.swa_blocks.len() < need_swa {
-                                if let Ok(blk) = rep.blk_mgr.alloc_swa_block() {
-                                    seq.swa_blocks.push(blk);
-                                } else {
-                                    break;
-                                }
+                                let blk = rep
+                                    .blk_mgr
+                                    .alloc_swa_block()
+                                    .expect("pre-checked free_swa_blocks");
+                                seq.swa_blocks.push(blk);
                             }
                             anchors.push(seq.all_ids[ap]);
                             anchor_pos.push(ap as i32);
@@ -1480,14 +1746,170 @@ fn scheduler_loop(
 
         // 5c. Retire all finished sequences safely AFTER NPU DSpark completes using their KV blocks!
         for (dp, rep) in replicas.iter_mut().enumerate() {
+            let mut retired_any = false;
             for idx in (0..rep.active.len()).rev() {
                 if dp_finished[dp][idx] {
                     let seq = rep.active.swap_remove(idx);
                     rep.blk_mgr
                         .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
                     rep.free_seq_slots.push_back(seq.seq_slot);
+                    retired_any = true;
                 }
             }
+            if retired_any {
+                rep.admit_blocked_by_kv = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_req(prompt_len: usize) -> (GenerateRequest, mpsc::UnboundedReceiver<StreamEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let req = GenerateRequest {
+            prompt_ids: (1..=prompt_len as i32).collect(),
+            thinking: false,
+            sampling: SamplingParams {
+                max_tokens: 10000,
+                ..SamplingParams::default()
+            },
+            tx,
+        };
+        (req, rx)
+    }
+
+    #[test]
+    fn kv_oom_lifo_preemption_and_lossless_resume() {
+        // 13 total blocks = 12 usable SWA blocks (1536 tokens)
+        let mut rep = DpReplicaState::new(13, 8);
+        let metrics = EngineMetrics::default();
+
+        // Seq A: 4 blocks (512 tokens), Seq B: 4 blocks (512 tokens) -> leaves 4 headroom blocks!
+        let (req_a, _rx_a) = make_req(512);
+        let (req_b, _rx_b) = make_req(512);
+        rep.waiting.push_back(WaitingItem::New(req_a));
+        rep.waiting.push_back(WaitingItem::New(req_b));
+        rep.admit_waiting(8);
+        assert_eq!(rep.active.len(), 2);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 4);
+
+        // Simulate both seqs decoding until all 12 blocks are consumed:
+        // Grow Seq A by 256 tokens (needs 2 more blocks -> 6 total) and Seq B by 256 tokens (needs 2 more -> 6 total)
+        for s in &mut rep.active {
+            for t in 0..256 {
+                s.all_ids.push(1000 + t);
+            }
+            s.generated_tokens = 256;
+            s.computed_len = s.all_ids.len() - 1;
+        }
+        rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
+        assert_eq!(rep.active.len(), 2);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 0);
+        assert_eq!(metrics.kv_preemptions_total.load(Ordering::Relaxed), 0);
+
+        // Now Seq A generates 1 more token crossing a 128-token block boundary -> OOM triggers LIFO preemption of B!
+        rep.active[0].all_ids.push(9999);
+        rep.active[0].computed_len = rep.active[0].all_ids.len() - 1;
+        rep.active[0].generated_tokens += 1;
+
+        rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
+        assert_eq!(rep.active.len(), 1, "newest seq B should be preempted");
+        assert_eq!(rep.waiting.len(), 1, "preempted seq B queued at front of waiting");
+        assert_eq!(metrics.kv_preemptions_total.load(Ordering::Relaxed), 1);
+        assert!(rep.admit_blocked_by_kv);
+        // Active seq A must now build a real non-dummy batch!
+        let (batch, sched) = rep.build_step_batch(2048);
+        assert!(!batch.is_dummy);
+        assert_eq!(sched.len(), 1);
+
+        // Retire seq A -> frees its blocks -> preempted seq B resumes with full state preserved!
+        let seq_a = rep.active.pop().unwrap();
+        rep.blk_mgr
+            .free_sequence_blocks(&seq_a.swa_blocks, &seq_a.c2_blocks);
+        rep.free_seq_slots.push_back(seq_a.seq_slot);
+        rep.admit_waiting(8);
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.waiting.len(), 0);
+        assert_eq!(rep.active[0].generated_tokens, 256);
+        assert_eq!(rep.active[0].all_ids.len(), 512 + 256);
+        assert_eq!(rep.active[0].computed_len, 0);
+    }
+
+    #[test]
+    fn single_seq_kv_capacity_terminates_cleanly_without_livelock() {
+        // 5 total blocks = 4 usable blocks (512 tokens max)
+        let mut rep = DpReplicaState::new(5, 4);
+        let metrics = EngineMetrics::default();
+
+        let (req, mut rx) = make_req(512);
+        rep.waiting.push_back(WaitingItem::New(req));
+        rep.admit_waiting(4);
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 0);
+
+        // Attach drafts that would push over 512 -> ensure_active_kv_or_preempt first clears drafts!
+        rep.active[0].computed_len = 511;
+        rep.active[0].draft_tokens = vec![1, 2, 3, 4, 5];
+        rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
+        assert_eq!(rep.active.len(), 1);
+        assert!(rep.active[0].draft_tokens.is_empty());
+
+        // Now token 513 (block #5) exceeds physical capacity -> must terminate cleanly with finish_reason="length"!
+        rep.active[0].all_ids.push(42);
+        rep.active[0].computed_len = 512;
+        rep.active[0].generated_tokens = 1;
+        rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
+        assert_eq!(rep.active.len(), 0);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 4);
+        assert_eq!(rep.blk_mgr.free_c2_blocks(), 4);
+
+        match rx.try_recv().unwrap() {
+            StreamEvent::Done { finish_reason, .. } => assert_eq!(finish_reason, "length"),
+            other => panic!("expected Done(length), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prune_disconnected_reclaims_waiting_and_active_kv_immediately() {
+        let mut rep = DpReplicaState::new(9, 4); // 8 usable blocks
+        let (req1, rx1) = make_req(256);
+        let (req2, rx2) = make_req(256);
+        rep.waiting.push_back(WaitingItem::New(req1));
+        rep.admit_waiting(4);
+        rep.waiting.push_back(WaitingItem::New(req2));
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.waiting.len(), 1);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 6);
+
+        // Drop BOTH receivers (simulating HTTP disconnect!)
+        drop(rx1);
+        drop(rx2);
+        let freed = rep.prune_disconnected();
+        assert_eq!(freed, 1);
+        assert_eq!(rep.active.len(), 0);
+        assert_eq!(rep.waiting.len(), 0);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 8);
+        assert_eq!(rep.blk_mgr.free_c2_blocks(), 8);
+    }
+
+    #[test]
+    fn oversized_prompt_rejected_without_head_of_line_blocking() {
+        let mut rep = DpReplicaState::new(5, 4); // 4 usable blocks = 512 tokens max
+        let (huge, mut rx_huge) = make_req(1024); // needs 8 blocks > 4!
+        let (small, _rx_small) = make_req(128);
+        rep.waiting.push_back(WaitingItem::New(huge));
+        rep.waiting.push_back(WaitingItem::New(small));
+
+        rep.admit_waiting(4);
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.active[0].prompt_len, 128);
+        assert_eq!(rep.waiting.len(), 0);
+        match rx_huge.try_recv().unwrap() {
+            StreamEvent::Error(msg) => assert!(msg.contains("exceeds per-DP KV cache capacity")),
+            other => panic!("expected Error for oversized prompt, got {other:?}"),
         }
     }
 }
