@@ -2,7 +2,7 @@ use crate::chat::{thinking_of, ChatRequest, Template, Tokens};
 use crate::config::ParallelMode;
 use crate::scheduler::{ContinuousScheduler, GenerateRequest, SamplingParams, StreamEvent};
 use crate::tools::{parse_dsv41_tool_calls, ToolCallStreamFilter};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -39,6 +39,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/metrics", get(metrics))
         .route("/v1/chat/completions", post(chat_completions))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
 
