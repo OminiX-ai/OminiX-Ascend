@@ -268,6 +268,8 @@ impl EngramTables {
             if w1_m.shape[1] != ENGRAM_HEAD_DIM || sc1_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
                 bail!("Unexpected engram-1 shape: w={:?} s={:?}", w1_m.shape, sc1_m.shape);
             }
+            advise_engram_mmap(w1_b);
+            advise_engram_mmap(sc1_b);
             (w1_b.as_ptr() as *const i8, w1_m.shape[0], sc1_b.as_ptr(), sc1_m.shape[0])
         };
         let (w14_ptr, w14_rows, sc14_ptr, sc14_rows) = {
@@ -276,6 +278,8 @@ impl EngramTables {
             if w14_m.shape[1] != ENGRAM_HEAD_DIM || sc14_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
                 bail!("Unexpected engram-14 shape: w={:?} s={:?}", w14_m.shape, sc14_m.shape);
             }
+            advise_engram_mmap(w14_b);
+            advise_engram_mmap(sc14_b);
             (w14_b.as_ptr() as *const i8, w14_m.shape[0], sc14_b.as_ptr(), sc14_m.shape[0])
         };
 
@@ -319,24 +323,124 @@ impl EngramTables {
             .for_each(|(tok_out, rows)| {
                 let w_ptr = w_addr as *const i8;
                 let s_ptr = s_addr as *const u8;
+                let n_heads = rows.len();
                 for (h, &row) in rows.iter().enumerate() {
+                    // Software prefetch 2 heads ahead (4x 64B cache lines + 8B scale) to hide random DRAM latency
+                    if h + 2 < n_heads {
+                        let pf_r = rows[h + 2].min(max_rows - 1);
+                        unsafe {
+                            prefetch_engram_row(w_ptr.add(pf_r * ENGRAM_HEAD_DIM), s_ptr.add(pf_r * 8));
+                        }
+                    }
                     let r = row.min(max_rows - 1);
                     let dst = &mut tok_out[h * ENGRAM_HEAD_DIM..(h + 1) * ENGRAM_HEAD_DIM];
                     unsafe {
                         let wr = w_ptr.add(r * ENGRAM_HEAD_DIM);
                         let sr = s_ptr.add(r * 8);
-                        for g in 0..8 {
-                            let scale = lut[*sr.add(g) as usize];
-                            let base = g * 32;
-                            for j in 0..32 {
-                                // Exact: i8 (<=7 mantissa bits) * 2^(e-127) has zero lower 16 mantissa bits in f32!
-                                let v = (*wr.add(base + j) as f32) * scale;
-                                dst[base + j] = bf16::from_bits((v.to_bits() >> 16) as u16);
-                            }
-                        }
+                        dequant_engram_row_256(wr, sr, lut, dst);
                     }
                 }
             });
+    }
+}
+
+/// Advise Linux VM for 188.8 GiB random-access Engram mmaps (THP hugepages + random access).
+#[cfg(target_os = "linux")]
+fn advise_engram_mmap(slice: &[u8]) {
+    if slice.is_empty() {
+        return;
+    }
+    let page = 4096usize;
+    let addr = slice.as_ptr() as usize;
+    let aligned_addr = addr & !(page - 1);
+    let len = slice.len() + (addr - aligned_addr);
+    unsafe {
+        let _ = libc::madvise(aligned_addr as *mut libc::c_void, len, libc::MADV_RANDOM);
+        let _ = libc::madvise(aligned_addr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_engram_mmap(_slice: &[u8]) {}
+
+#[inline(always)]
+unsafe fn prefetch_engram_row(wr: *const i8, sr: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::asm!(
+            "prfm pldl1keep, [{s}]",
+            "prfm pldl1keep, [{w}, #0]",
+            "prfm pldl1keep, [{w}, #64]",
+            "prfm pldl1keep, [{w}, #128]",
+            "prfm pldl1keep, [{w}, #192]",
+            s = in(reg) sr,
+            w = in(reg) wr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (wr, sr);
+    }
+}
+
+/// Bit-exact ARM64 NEON INT8 + E8M0 -> BF16 dequantization for one 256-element Engram row.
+/// Because an i8 has <=7 mantissa bits and E8M0 is an exact power of two (2^(e-127)),
+/// the lower 16 mantissa bits of the f32 product are identically zero; shifting right by 16
+/// produces bit-exact BF16 with zero rounding error.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn dequant_engram_row_256(
+    wr: *const i8,
+    sr: *const u8,
+    lut: &[f32; 256],
+    dst: &mut [bf16],
+) {
+    use core::arch::aarch64::*;
+    let dst_u16 = dst.as_mut_ptr() as *mut u16;
+    for g in 0..8usize {
+        let scale = lut[*sr.add(g) as usize];
+        let vscale = vdupq_n_f32(scale);
+        let base = g * 32;
+
+        // Unroll 2x 16-lane NEON blocks (= 32 elements per E8M0 scale group)
+        for chunk in 0..2usize {
+            let off = base + chunk * 16;
+            let raw = vld1q_s8(wr.add(off));
+            let lo16 = vmovl_s8(vget_low_s8(raw));
+            let hi16 = vmovl_s8(vget_high_s8(raw));
+
+            let f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vscale);
+            let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vscale);
+            let f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vscale);
+            let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vscale);
+
+            let b0 = vmovn_u32(vshrq_n_u32::<16>(vreinterpretq_u32_f32(f0)));
+            let b1 = vmovn_u32(vshrq_n_u32::<16>(vreinterpretq_u32_f32(f1)));
+            let b2 = vmovn_u32(vshrq_n_u32::<16>(vreinterpretq_u32_f32(f2)));
+            let b3 = vmovn_u32(vshrq_n_u32::<16>(vreinterpretq_u32_f32(f3)));
+
+            vst1q_u16(dst_u16.add(off), vcombine_u16(b0, b1));
+            vst1q_u16(dst_u16.add(off + 8), vcombine_u16(b2, b3));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn dequant_engram_row_256(
+    wr: *const i8,
+    sr: *const u8,
+    lut: &[f32; 256],
+    dst: &mut [bf16],
+) {
+    for g in 0..8usize {
+        let scale = lut[*sr.add(g) as usize];
+        let base = g * 32;
+        for j in 0..32usize {
+            let v = (*wr.add(base + j) as f32) * scale;
+            dst[base + j] = bf16::from_bits((v.to_bits() >> 16) as u16);
+        }
     }
 }
 
@@ -376,5 +480,48 @@ fn load_quarot_blocks(model_dir: &Path, hidden_size: usize) -> Result<(Vec<f32>,
         Ok((first.to_vec(), true))
     } else {
         Ok((blocks, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_neon_engram_dequant_bit_exact() {
+        let mut lut = [0.0f32; 256];
+        for e in 0..255usize {
+            lut[e] = 2.0f32.powi(e as i32 - 127);
+        }
+        lut[255] = 0.0;
+
+        let mut weights = [0i8; 256];
+        for i in 0..256 {
+            weights[i] = (i as u8) as i8;
+        }
+        for e_base in [0u8, 64, 110, 120, 127, 134, 240, 248] {
+            let mut scales = [0u8; 8];
+            for g in 0..8 {
+                scales[g] = e_base.saturating_add(g as u8);
+            }
+            let mut dst = [bf16::ZERO; 256];
+            unsafe {
+                prefetch_engram_row(weights.as_ptr(), scales.as_ptr());
+                dequant_engram_row_256(weights.as_ptr(), scales.as_ptr(), &lut, &mut dst);
+            }
+            for g in 0..8 {
+                let sc = lut[scales[g] as usize];
+                for j in 0..32 {
+                    let idx = g * 32 + j;
+                    let expected = bf16::from_f32((weights[idx] as f32) * sc);
+                    assert_eq!(
+                        dst[idx].to_bits(),
+                        expected.to_bits(),
+                        "mismatch at e_base={e_base} idx={idx} w={} sc={sc}",
+                        weights[idx]
+                    );
+                }
+            }
+        }
     }
 }

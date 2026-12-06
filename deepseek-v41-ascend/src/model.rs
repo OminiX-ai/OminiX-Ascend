@@ -372,6 +372,39 @@ pub struct DeepSeekV41Engine {
     _runtime: AclRuntime,
 }
 
+/// Pin each NPU worker thread (and CANN/HCCL threads it spawns) to its PCIe-local
+/// Kunpeng-920 NUMA node on Atlas 800T A2 (verified via `/sys/bus/pci/devices/*/local_cpulist`):
+/// NPU {0,2}->node 6 (144..168), {1,3}->node 0 (0..24), {4,6}->node 4 (96..120), {5,7}->node 2 (48..72).
+fn pin_thread_to_numa_node(rank: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0);
+        if avail < 192 {
+            return;
+        }
+        const ATLAS_800T_A2_NPU_NUMA: [usize; 8] = [6, 0, 6, 0, 4, 2, 4, 2];
+        let node = ATLAS_800T_A2_NPU_NUMA[rank % 8];
+        let base_cpu = node * 24;
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            for cpu in base_cpu..(base_cpu + 24) {
+                if cpu < avail {
+                    libc::CPU_SET(cpu, &mut set);
+                }
+            }
+            let rc = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            if rc != 0 && rank == 0 {
+                eprintln!("[dsv41-numa] warning: sched_setaffinity failed for rank {rank}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = rank;
+}
+
 impl DeepSeekV41Engine {
     pub fn load(
         model_dir: &str,
@@ -447,6 +480,7 @@ impl DeepSeekV41Engine {
                 .name(format!("dsv41-npu-{rank}"))
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
+                    pin_thread_to_numa_node(rank);
                     let init_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, KvCachePool)> {
                         // 256 MiB persistent workspace prevents workspace reallocation during AclGraph capture!
                         let mut ctx = DeviceCtx::new(rank as i32, 256 * 1024 * 1024)?;
@@ -963,8 +997,6 @@ struct DecodeGraphBufs {
     qli_meta_c2: Tensor,       // [1024] I32
     qli_meta_c1_cand: Tensor,  // [1024] I32
     qsli_meta_c1: Tensor,      // [1024] I32
-    // Constant helper tensors
-    zeros_ep_6_f32: Tensor,    // [8 * t_local_ep, 6] F32
     // Fixed-address outputs read after `ctx.sync()`
     top1_val_out: Tensor,      // [t_cap, 1] F32
     top1_idx_out: Tensor,      // [t_cap, 1] I64
@@ -1005,7 +1037,6 @@ impl DecodeGraphBufs {
         let dev = ctx.device_id;
         let t_cap = b_cap * q_len;
         let t_local_ep = (t_cap + tp_size - 1) / tp_size;
-        let t_ep = t_local_ep * 8;
         let bc = b_cap as i64;
         let tc_i = t_cap as i64;
         let tl = t_local_ep as i64;
@@ -1062,7 +1093,6 @@ impl DecodeGraphBufs {
             qli_meta_c2: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qli_meta_c1_cand: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qsli_meta_c1: Tensor::zeros(ctx, &[1024], DType::I32)?,
-            zeros_ep_6_f32: Tensor::zeros(ctx, &[t_ep as i64, 6], DType::F32)?,
             top1_val_out: Tensor::zeros(ctx, &[tc_i, 1], DType::F32)?,
             top1_idx_out: Tensor::zeros(ctx, &[tc_i, 1], DType::I64)?,
             logits_f32_out: Tensor::zeros(ctx, &[tc_i, vocab_shard_len as i64], DType::F32)?,
@@ -1527,6 +1557,7 @@ fn scatter_flat_scale(
 }
 
 /// Execute exact `engram_gate` with QuaRot block-32 unrotation on sequence-parallel `hidden_sp` (`[t_local, 4, 5120]`).
+/// Uses custom standalone Ascend C (`dav-c220-vec`) `dsv41_fused_engram_gate` (replaces 31 ops with 1 AIV launch!).
 fn run_engram_layer(
     ctx: &mut DeviceCtx,
     hidden: &mut Tensor,     // [t_local, 4, 5120] BF16
@@ -1544,88 +1575,29 @@ fn run_engram_layer(
     let mut kv_all = ctx.arena_alloc(&[t, (hc + 1) * d], DType::BF16)?;
     ops::matmul(ctx, lookup_bf16, &eng.wkv_nz, &mut kv_all)?;
 
-    let key_bf16 = ctx.arena_alloc(&[t, hc * d], DType::BF16)?;
-    ops::inplace_copy_acl(
-        ctx,
-        &key_bf16.to_acl()?,
-        &kv_all.slice_last_dim_acl(0, hc * d)?,
-    )?;
-    let val_bf16 = ctx.arena_alloc(&[t, d], DType::BF16)?;
-    ops::inplace_copy_acl(
-        ctx,
-        &val_bf16.to_acl()?,
-        &kv_all.slice_last_dim_acl(hc * d, d)?,
-    )?;
-
     let mut hidden_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
     ops::cast(ctx, hidden, &mut hidden_f32)?;
 
-    let mut key_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    ops::cast(ctx, &key_bf16.borrowed_view(&[t, hc, d]), &mut key_f32)?;
-
-    let mut val_f32 = ctx.arena_alloc(&[t, 1, d], DType::F32)?;
-    ops::cast(ctx, &val_bf16.borrowed_view(&[t, 1, d]), &mut val_f32)?;
-
-    let orig_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    if weights.quarot_uniform {
+    let orig_f32 = if weights.quarot_uniform {
+        let o = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
         let rows32 = t * hc * (d / 32);
         let h_2d = hidden_f32.borrowed_view(&[rows32, 32]);
-        let mut o_2d = orig_f32.borrowed_view(&[rows32, 32]);
+        let mut o_2d = o.borrowed_view(&[rows32, 32]);
         ops::matmul(ctx, &h_2d, &weights.quarot_t, &mut o_2d)?;
+        o
     } else {
-        ops::inplace_copy_acl(ctx, &orig_f32.to_acl()?, &hidden_f32.to_acl()?)?;
-    }
+        hidden_f32
+    };
 
-    let mut sq = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    let mut m_orig = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut m_key = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut r_orig = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut r_key = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut rstd = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-
-    ops::mul(ctx, &orig_f32, &orig_f32, &mut sq)?;
-    ops::mean(ctx, &sq, &[-1], true, &mut m_orig)?;
-    ops::adds(ctx, &m_orig, eps as f32, &mut r_orig)?;
-    ops::rsqrt(ctx, &r_orig, &mut m_orig)?;
-
-    ops::mul(ctx, &key_f32, &key_f32, &mut sq)?;
-    ops::mean(ctx, &sq, &[-1], true, &mut m_key)?;
-    ops::adds(ctx, &m_key, eps as f32, &mut r_key)?;
-    ops::rsqrt(ctx, &r_key, &mut m_key)?;
-
-    ops::mul(ctx, &m_orig, &m_key, &mut rstd)?;
-
-    let mut tmp = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    ops::mul(ctx, &orig_f32, &eng.qk_weight_f32, &mut tmp)?;
-    ops::mul(ctx, &tmp, &key_f32, &mut sq)?;
-    let mut dot_raw = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut dot = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    ops::reduce_sum(ctx, &sq, &[-1], true, &mut dot_raw)?;
-    ops::mul(ctx, &dot_raw, &rstd, &mut dot)?;
-    ops::inplace_muls(ctx, &mut dot, (d as f32).powf(-0.5))?;
-
-    let mut abs_d = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut clamped = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut mag = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut neg_mag = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut is_neg = ctx.arena_alloc(&[t, hc, 1], DType::Bool)?;
-    let mut signed = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut gate = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-    let mut gate_masked = ctx.arena_alloc(&[t, hc, 1], DType::F32)?;
-
-    ops::abs(ctx, &dot, &mut abs_d)?;
-    ops::clamp_min(ctx, &abs_d, 1e-6, &mut clamped)?;
-    ops::sqrt(ctx, &clamped, &mut mag)?;
-    ops::neg(ctx, &mag, &mut neg_mag)?;
-    ops::lt_scalar(ctx, &dot, 0.0, &mut is_neg)?;
-    ops::s_where(ctx, &is_neg, &neg_mag, &mag, &mut signed)?;
-    ops::sigmoid(ctx, &signed, &mut gate)?;
-    ops::mul(ctx, &gate, token_mask_f32, &mut gate_masked)?;
-
-    ops::mul(ctx, &gate_masked, &val_f32, &mut tmp)?;
-    ops::inplace_add(ctx, &mut hidden_f32, &tmp, 1.0)?;
-    ops::cast(ctx, &hidden_f32, hidden)?;
-    Ok(())
+    ops::dsv41_fused_engram_gate(
+        ctx,
+        hidden,
+        &orig_f32,
+        &kv_all,
+        &eng.qk_weight_f32,
+        token_mask_f32,
+        eps as f32,
+    )
 }
 
 /// Pre-uploaded C2 compressor indices for eager prefill (identical across C2 layers 2, 8, 14!).
@@ -1951,38 +1923,36 @@ fn run_compressor_decode_static(
     Ok(())
 }
 
-/// Zero-Sync Sequence-Parallel EP8 MoE with **Single-Collective Packed `AllGather(I8)`**
-/// AND **`aux_stream` Concurrent `shared_experts` Overlap**!
+/// Zero-Sync Sequence-Parallel EP8 MoE with:
+/// - Custom Ascend C (`dav-c220-vec`) fused router + 64B-aligned pack (`dsv41_fused_router_pack_ep8_i8`)
+/// - Single-Collective Packed `AllGather(I8)` (`5184` B/row)
+/// - Custom Ascend C fused unpack + local-expert mask (`dsv41_fused_unpack_mask_i8`)
+/// - `aux_stream` concurrent W8A8 `shared_experts` with fused `aclnnDequantSwigluQuant`
 /// ZERO `ctx.sync()`, ZERO D2H, ZERO CPU barrier, ZERO extra TP AllGather, 100% `AclGraph`-capturable!
 #[allow(clippy::too_many_arguments)]
 fn run_moe_ep8_zerosync(
     rank: usize,
     ctx: &mut DeviceCtx,
-    x_norm_sp: &Tensor,      // [t_local, 5120] BF16
-    zeros_ep_6_f32: &Tensor, // [8 * t_local, 6] F32 (pre-zeroed)
+    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_rms_norm_bf16_i8)
+    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_rms_norm_bf16_i8)
+    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_rms_norm_bf16_i8)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
     routed_scaling_factor: f32,
-    swiglu_limit: f64,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
 ) -> Result<()> {
     let t_local = x_norm_sp.shape[0];
     let t_ep = t_local * 8;
     let h = 5120i64;
     let k = 6i64;
-    let pack_bytes = h + 52; // 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) = 5172 B (4B aligned!)
+    let pack_bytes = 5184i64; // 64B-aligned: 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) + 12 pad
     let num_pairs = t_ep * k;
     let first_exp = (rank * 48) as i64;
     let last_exp = ((rank + 1) * 48) as i64;
 
-    // 1. Single DynamicQuant shared by BOTH W8A8 shared experts AND EP8 routed experts!
-    let mut x_i8_sp = ctx.arena_alloc(&[t_local, h], DType::I8)?;
-    let mut x_sc_sp = ctx.arena_alloc(&[t_local], DType::F32)?;
-    ops::dynamic_quant(ctx, x_norm_sp, &mut x_i8_sp, &mut x_sc_sp)?;
-
-    // 2. Fork `aux_stream` to run W8A8 `shared_experts` CONCURRENTLY with Router + EP8 AllGather + Routed + ReduceScatter!
+    // 1. Fork `aux_stream` to run W8A8 `shared_experts` (with fused `aclnnDequantSwigluQuant`)
+    //    CONCURRENTLY with Router+Pack + EP8 AllGather + Unpack+Mask + Routed GMM1/2 + ReduceScatter!
     let mut sh_gu = ctx.arena_alloc(&[t_local, 4608], DType::BF16)?;
-    let mut sh_act = ctx.arena_alloc(&[t_local, 2304], DType::BF16)?;
     let mut sh_i8 = ctx.arena_alloc(&[t_local, 2304], DType::I8)?;
     let mut sh_sc = ctx.arena_alloc(&[t_local], DType::F32)?;
     let mut shared_out_sp = ctx.arena_alloc(&[t_local, h], DType::BF16)?;
@@ -1990,14 +1960,13 @@ fn run_moe_ep8_zerosync(
     ctx.with_aux_stream(|ac| {
         ops::quant_matmul_w8a8(
             ac,
-            &x_i8_sp,
+            x_i8_sp,
             &layer.shared_experts.w13.weight_nz,
-            &x_sc_sp,
+            x_sc_sp,
             &layer.shared_experts.w13.weight_scale,
             &mut sh_gu,
         )?;
-        ops::clipped_swiglu(ac, &sh_gu, swiglu_limit, &mut sh_act)?;
-        ops::dynamic_quant(ac, &sh_act, &mut sh_i8, &mut sh_sc)?;
+        ops::dequant_swiglu_quant_bf16(ac, &sh_gu, &mut sh_i8, &mut sh_sc)?;
         ops::quant_matmul_w8a8(
             ac,
             &sh_i8,
@@ -2008,47 +1977,22 @@ fn run_moe_ep8_zerosync(
         )
     })?;
 
-    // 3. MoE Router (`sqrtsoftplus` + `gate_bias` -> top-6 -> gather -> renorm * 1.5)
+    // 2. Gate projection + Custom Ascend C Fused Router + 64B-aligned EP8 Pack (replaces 11 ops with 1!)
     let mut logits_bf16 = ctx.arena_alloc(&[t_local, 384], DType::BF16)?;
-    let mut logits_f32 = ctx.arena_alloc(&[t_local, 384], DType::F32)?;
-    let mut sp = ctx.arena_alloc(&[t_local, 384], DType::F32)?;
-    let mut scores = ctx.arena_alloc(&[t_local, 384], DType::F32)?;
-    let mut choice = ctx.arena_alloc(&[t_local, 384], DType::F32)?;
-
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
-    ops::cast(ctx, &logits_bf16, &mut logits_f32)?;
-    ops::softplus(ctx, &logits_f32, &mut sp)?;
-    ops::sqrt(ctx, &sp, &mut scores)?;
-    ops::add(ctx, &scores, &layer.gate_bias, 1.0, &mut choice)?;
 
-    let mut topk_dummy_v = ctx.arena_alloc(&[t_local, k], DType::F32)?;
-    let mut topk_ids_i64 = ctx.arena_alloc(&[t_local, k], DType::I64)?;
-    ops::topk(ctx, &choice, k, -1, true, true, &mut topk_dummy_v, &mut topk_ids_i64)?;
-
-    let mut raw_w = ctx.arena_alloc(&[t_local, k], DType::F32)?;
-    let mut sum_w = ctx.arena_alloc(&[t_local, 1], DType::F32)?;
-    let mut norm_w = ctx.arena_alloc(&[t_local, k], DType::F32)?;
-    ops::gather(ctx, &scores, -1, &topk_ids_i64, &mut raw_w)?;
-    ops::reduce_sum(ctx, &raw_w, &[-1], true, &mut sum_w)?;
-    ops::div(ctx, &raw_w, &sum_w, &mut norm_w)?;
-    ops::inplace_muls(ctx, &mut norm_w, routed_scaling_factor)?;
-
-    let mut topk_ids_i32 = ctx.arena_alloc(&[t_local, k], DType::I32)?;
-    ops::cast(ctx, &topk_ids_i64, &mut topk_ids_i32)?;
-
-    // 4. Pack `(x_i8_sp [5120], x_sc_sp [4], topk_ids_i32 [24], norm_w [24])` into ONE `[t_local, 5172]` I8 buffer
-    // -> ONE SINGLE EP8 AllGather collective per layer (eliminates 40 HCCL launches per step!!)!
-    let sc_b = x_sc_sp.borrowed_view_dtype(&[t_local, 4], DType::I8);
-    let id_b = topk_ids_i32.borrowed_view_dtype(&[t_local, 24], DType::I8);
-    let nw_b = norm_w.borrowed_view_dtype(&[t_local, 24], DType::I8);
     let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
-    ops::cat(
+    ops::dsv41_fused_router_pack_ep8_i8(
         ctx,
-        vec![x_i8_sp.to_acl()?, sc_b.to_acl()?, id_b.to_acl()?, nw_b.to_acl()?],
-        1,
+        &logits_bf16,
+        &layer.gate_bias,
+        x_i8_sp,
+        x_sc_sp,
         &mut pack_sp,
+        routed_scaling_factor,
     )?;
 
+    // 3. Single EP8 AllGather(I8) carrying activations + scales + top-6 ids + normalized weights
     let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
     ep_comm.all_gather(
         pack_sp.buf.ptr,
@@ -2058,35 +2002,21 @@ fn run_moe_ep8_zerosync(
         ctx.stream,
     )?;
 
-    // Unpack `pack_ep` -> `x_i8_ep [t_ep, 5120] I8` + `meta_ep [t_ep, 13] I32`
-    let x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
-    ops::inplace_copy_acl(ctx, &x_i8_ep.to_acl()?, &pack_ep.slice_last_dim_acl(0, h)?)?;
-    let meta_ep_bytes = ctx.arena_alloc(&[t_ep, 52], DType::I8)?;
-    ops::inplace_copy_acl(ctx, &meta_ep_bytes.to_acl()?, &pack_ep.slice_last_dim_acl(h, 52)?)?;
-    let meta_ep = meta_ep_bytes.borrowed_view_dtype(&[t_ep, 13], DType::I32);
-
-    let x_sc_ep_i32 = ctx.arena_alloc(&[t_ep, 1], DType::I32)?;
-    ops::inplace_copy_acl(ctx, &x_sc_ep_i32.to_acl()?, &meta_ep.slice_last_dim_acl(0, 1)?)?;
-    let x_sc_ep = x_sc_ep_i32.borrowed_view_dtype(&[t_ep], DType::F32);
-
-    let topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    ops::inplace_copy_acl(ctx, &topk_ids_ep.to_acl()?, &meta_ep.slice_last_dim_acl(1, k)?)?;
-
-    let norm_w_ep_i32 = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    ops::inplace_copy_acl(ctx, &norm_w_ep_i32.to_acl()?, &meta_ep.slice_last_dim_acl(7, k)?)?;
-    let norm_w_ep = norm_w_ep_i32.borrowed_view_dtype(&[t_ep, k], DType::F32);
-
-    // 5. On-device local-expert weight masking (`[first_exp, last_exp)`)
-    let mut ge_lo = ctx.arena_alloc(&[t_ep, k], DType::Bool)?;
-    let mut lt_hi = ctx.arena_alloc(&[t_ep, k], DType::Bool)?;
-    let mut local_mask = ctx.arena_alloc(&[t_ep, k], DType::Bool)?;
-    let mut masked_w_f32 = ctx.arena_alloc(&[t_ep, k], DType::F32)?;
+    // 4. Custom Ascend C Fused Unpack + Local-Expert `[first_exp, last_exp)` Weight Mask -> BF16 (replaces 10 ops with 1!)
+    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
     let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-    ops::ge_scalar_i32(ctx, &topk_ids_ep, first_exp as i32, &mut ge_lo)?;
-    ops::lt_scalar_i32(ctx, &topk_ids_ep, last_exp as i32, &mut lt_hi)?;
-    ops::bitwise_and(ctx, &ge_lo, &lt_hi, &mut local_mask)?;
-    ops::s_where(ctx, &local_mask, &norm_w_ep, zeros_ep_6_f32, &mut masked_w_f32)?;
-    ops::cast(ctx, &masked_w_f32, &mut masked_w_bf16)?;
+    ops::dsv41_fused_unpack_mask_i8(
+        ctx,
+        &pack_ep,
+        &mut x_i8_ep,
+        &mut x_sc_ep,
+        &mut topk_ids_ep,
+        &mut masked_w_bf16,
+        first_exp as i32,
+        last_exp as i32,
+    )?;
 
     // 6. On-device local routing (`I8 -> I8`, `quant_mode = -1`, `expert_tokens` = I64 counts)
     let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
@@ -2176,36 +2106,30 @@ fn run_moe_ep8_alltoallv(
     ctx: &mut DeviceCtx,
     loop_mark: usize,
     fb: &mut AlltoAllFallbackBufs,
-    x_norm_sp: &Tensor, // [t_local, 5120] BF16
+    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_rms_norm_bf16_i8)
+    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_rms_norm_bf16_i8)
+    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_rms_norm_bf16_i8)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
     sync: &SharedSync,
     routed_scaling_factor: f32,
-    swiglu_limit: f64,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
 ) -> Result<()> {
     let t_local = x_norm_sp.shape[0] as usize;
     let h = 5120usize;
 
-    let mut x_i8 = ctx.arena_alloc(&[t_local as i64, h as i64], DType::I8)?;
-    let mut x_sc = ctx.arena_alloc(&[t_local as i64], DType::F32)?;
-    ops::dynamic_quant(ctx, x_norm_sp, &mut x_i8, &mut x_sc)?;
-
     let mut sh_gu = ctx.arena_alloc(&[t_local as i64, 4608], DType::BF16)?;
     ops::quant_matmul_w8a8(
         ctx,
-        &x_i8,
+        x_i8_sp,
         &layer.shared_experts.w13.weight_nz,
-        &x_sc,
+        x_sc_sp,
         &layer.shared_experts.w13.weight_scale,
         &mut sh_gu,
     )?;
-    let mut sh_act = ctx.arena_alloc(&[t_local as i64, 2304], DType::BF16)?;
-    ops::clipped_swiglu(ctx, &sh_gu, swiglu_limit, &mut sh_act)?;
-
     let mut sh_i8 = ctx.arena_alloc(&[t_local as i64, 2304], DType::I8)?;
     let mut sh_sc = ctx.arena_alloc(&[t_local as i64], DType::F32)?;
-    ops::dynamic_quant(ctx, &sh_act, &mut sh_i8, &mut sh_sc)?;
+    ops::dequant_swiglu_quant_bf16(ctx, &sh_gu, &mut sh_i8, &mut sh_sc)?;
 
     ops::quant_matmul_w8a8(
         ctx,
@@ -2217,32 +2141,19 @@ fn run_moe_ep8_alltoallv(
     )?;
 
     let mut logits_bf16 = ctx.arena_alloc(&[t_local as i64, 384], DType::BF16)?;
-    let mut logits_f32 = ctx.arena_alloc(&[t_local as i64, 384], DType::F32)?;
-    let mut sp = ctx.arena_alloc(&[t_local as i64, 384], DType::F32)?;
-    let mut scores = ctx.arena_alloc(&[t_local as i64, 384], DType::F32)?;
-    let mut choice = ctx.arena_alloc(&[t_local as i64, 384], DType::F32)?;
-
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
-    ops::cast(ctx, &logits_bf16, &mut logits_f32)?;
-    ops::softplus(ctx, &logits_f32, &mut sp)?;
-    ops::sqrt(ctx, &sp, &mut scores)?;
-    ops::add(ctx, &scores, &layer.gate_bias, 1.0, &mut choice)?;
-
-    let mut topk_dummy_v = ctx.arena_alloc(&[t_local as i64, 6], DType::F32)?;
-    let mut topk_ids_i64 = ctx.arena_alloc(&[t_local as i64, 6], DType::I64)?;
-    ops::topk(ctx, &choice, 6, -1, true, true, &mut topk_dummy_v, &mut topk_ids_i64)?;
-
-    let mut raw_w = ctx.arena_alloc(&[t_local as i64, 6], DType::F32)?;
-    let mut sum_w = ctx.arena_alloc(&[t_local as i64, 1], DType::F32)?;
-    let mut norm_w = ctx.arena_alloc(&[t_local as i64, 6], DType::F32)?;
-    ops::gather(ctx, &scores, -1, &topk_ids_i64, &mut raw_w)?;
-    ops::reduce_sum(ctx, &raw_w, &[-1], true, &mut sum_w)?;
-    ops::div(ctx, &raw_w, &sum_w, &mut norm_w)?;
-    ops::inplace_muls(ctx, &mut norm_w, routed_scaling_factor)?;
-    ops::cast(ctx, &norm_w, &mut fb.topk_w_bf16)?;
 
     let mut topk_ids_i32 = ctx.arena_alloc(&[t_local as i64, 6], DType::I32)?;
-    ops::cast(ctx, &topk_ids_i64, &mut topk_ids_i32)?;
+    let mut norm_w = ctx.arena_alloc(&[t_local as i64, 6], DType::F32)?;
+    ops::dsv41_fused_router(
+        ctx,
+        &logits_bf16,
+        &layer.gate_bias,
+        &mut topk_ids_i32,
+        &mut norm_w,
+        routed_scaling_factor,
+    )?;
+    ops::cast(ctx, &norm_w, &mut fb.topk_w_bf16)?;
 
     let num_pairs = t_local * 6;
     ops::moe_token_permute(
@@ -2475,6 +2386,8 @@ fn run_decode_graph_body(
     // Persistent working buffers below `loop_mark`
     let mut x_in_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut x_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
+    let mut x_i8_sp = ctx.arena_alloc(&[tl, h], DType::I8)?;
+    let mut x_sc_sp = ctx.arena_alloc(&[tl], DType::F32)?;
     let mut rstd_sp = ctx.arena_alloc(&[tl, 1], DType::F32)?;
     let mut h_post_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
     let mut h_res_sp = ctx.arena_alloc(&[tl, hc * hc], DType::F32)?;
@@ -2920,18 +2833,26 @@ fn run_decode_graph_body(
             &mut sum_out_sp,
             &mut norm_out_sp,
         )?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.ffn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
+        ops::dsv41_fused_rms_norm_bf16_i8(
+            ctx,
+            &x_in_sp,
+            &layer.ffn_norm,
+            &mut x_norm_sp,
+            &mut x_i8_sp,
+            &mut x_sc_sp,
+            eps as f32,
+        )?;
 
-        // 2k. Zero-Sync EP8 MoE (AllGather I8 + MoeInitRoutingV3 + W4A8 GMM1/2 + ReduceScatter BF16)
+        // 2k. Zero-Sync EP8 MoE (Fused Router+Pack + AllGather I8 + Unpack+Mask + W4A8 GMM1/2 + ReduceScatter BF16)
         run_moe_ep8_zerosync(
             rank,
             ctx,
             &x_norm_sp,
-            &gbuf.zeros_ep_6_f32,
+            &x_i8_sp,
+            &x_sc_sp,
             layer,
             ep_comm,
             tc.routed_scaling_factor as f32,
-            tc.swiglu_limit,
             &mut ffn_out_sp,
         )?;
 
@@ -2974,19 +2895,11 @@ fn run_decode_graph_body(
         ctx.arena_reset_to(loop_mark);
     }
 
-    // 4. Final Delayed mHC Collapse + Final RMSNorm on SP rows `[tl]`, then ONE tiny TP AllGather!
-    let mut h_f32 = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::cast(ctx, &hidden_sp, &mut h_f32)?;
-    let pm_3d = pre_mix_sp.borrowed_view(&[tl, hc, 1]);
-    let mut h_weighted = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::mul(ctx, &h_f32, &pm_3d, &mut h_weighted)?;
-
-    let mut y_f32 = ctx.arena_alloc(&[tl, h], DType::F32)?;
+    // 4. Final Delayed mHC Collapse (custom Ascend C) + Final RMSNorm on SP rows `[tl]`, then ONE tiny TP AllGather!
     let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::reduce_sum(ctx, &h_weighted, &[1], false, &mut y_f32)?;
-    ops::cast(ctx, &y_f32, &mut y_bf16)?;
+    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
     ops::rms_norm(ctx, &y_bf16, &weights.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
 
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
@@ -3625,6 +3538,8 @@ fn run_rank_step_eager(
     // Persistent working buffers below `loop_mark`
     let mut x_in_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut x_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
+    let mut x_i8_sp = ctx.arena_alloc(&[tl, h], DType::I8)?;
+    let mut x_sc_sp = ctx.arena_alloc(&[tl], DType::F32)?;
     let mut rstd_sp = ctx.arena_alloc(&[tl, 1], DType::F32)?;
     let mut h_post_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
     let mut h_res_sp = ctx.arena_alloc(&[tl, hc * hc], DType::F32)?;
@@ -3648,11 +3563,6 @@ fn run_rank_step_eager(
     let mut attn_out = ctx.arena_alloc(&[t, n_local_heads, head_dim], DType::BF16)?;
     let mut o_a_3d = ctx.arena_alloc(&[t, n_local_groups, tc.o_lora_rank as i64], DType::BF16)?;
 
-    let zeros_ep_6_f32 = if use_zerosync_moe {
-        Some(ctx.arena_zeros(&[t_ep as i64, 6], DType::F32)?)
-    } else {
-        None
-    };
     let mut fallback_bufs = if !use_zerosync_moe {
         let num_pairs = (t_local_ep * 6) as i64;
         Some(AlltoAllFallbackBufs {
@@ -4073,18 +3983,26 @@ fn run_rank_step_eager(
             &mut norm_out_sp,
         )
         .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_pre"))?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.ffn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
+        ops::dsv41_fused_rms_norm_bf16_i8(
+            ctx,
+            &x_in_sp,
+            &layer.ffn_norm,
+            &mut x_norm_sp,
+            &mut x_i8_sp,
+            &mut x_sc_sp,
+            eps as f32,
+        )?;
 
-        if let Some(ref z_ep) = zeros_ep_6_f32 {
+        if use_zerosync_moe {
             run_moe_ep8_zerosync(
                 rank,
                 ctx,
                 &x_norm_sp,
-                z_ep,
+                &x_i8_sp,
+                &x_sc_sp,
                 layer,
                 ep_comm,
                 tc.routed_scaling_factor as f32,
-                tc.swiglu_limit,
                 &mut ffn_out_sp,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_zerosync"))?;
@@ -4095,11 +4013,12 @@ fn run_rank_step_eager(
                 loop_mark,
                 fallback_bufs.as_mut().unwrap(),
                 &x_norm_sp,
+                &x_i8_sp,
+                &x_sc_sp,
                 layer,
                 ep_comm,
                 sync,
                 tc.routed_scaling_factor as f32,
-                tc.swiglu_limit,
                 &mut ffn_out_sp,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_alltoallv"))?;
@@ -4144,19 +4063,11 @@ fn run_rank_step_eager(
         ctx.arena_reset_to(loop_mark);
     }
 
-    // 4. Final Delayed mHC Collapse + Final RMSNorm on SP rows `[tl]` -> TP AllGather -> select `m_out` rows
-    let mut h_f32 = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::cast(ctx, &hidden_sp, &mut h_f32)?;
-    let pm_3d = pre_mix_sp.borrowed_view(&[tl, hc, 1]);
-    let mut h_weighted = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::mul(ctx, &h_f32, &pm_3d, &mut h_weighted)?;
-
-    let mut y_f32 = ctx.arena_alloc(&[tl, h], DType::F32)?;
+    // 4. Final Delayed mHC Collapse (custom Ascend C) + Final RMSNorm on SP rows `[tl]` -> TP AllGather -> select `m_out` rows
     let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::reduce_sum(ctx, &h_weighted, &[1], false, &mut y_f32)?;
-    ops::cast(ctx, &y_f32, &mut y_bf16)?;
+    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
     ops::rms_norm(ctx, &y_bf16, &weights.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
 
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;

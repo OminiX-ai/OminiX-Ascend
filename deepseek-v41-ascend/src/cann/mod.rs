@@ -154,6 +154,69 @@ impl Drop for AclRuntime {
 }
 
 /// Per-device execution context + main/aux streams + dedicated workspaces + bump HBM arenas (eager + graph).
+static DSV41_AIV_KERNELS_ELF: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_aiv_kernels.elf"));
+
+/// Standalone Ascend C (`dav-c220-vec`) AIV kernels loaded once per NPU device.
+pub struct CustomAivKernels {
+    pub bin_handle: AclrtBinHandle,
+    pub fn_router: AclrtFuncHandle,
+    pub fn_router_pack_ep8_i8: AclrtFuncHandle,
+    pub fn_unpack_mask_i8: AclrtFuncHandle,
+    pub fn_router_pack_ep8_bf16: AclrtFuncHandle,
+    pub fn_unpack_mask_bf16: AclrtFuncHandle,
+    pub fn_rms_norm_bf16_i8: AclrtFuncHandle,
+    pub fn_engram_gate: AclrtFuncHandle,
+    pub fn_mhc_collapse: AclrtFuncHandle,
+}
+
+impl CustomAivKernels {
+    pub fn load() -> Result<Self> {
+        let opt = AclrtBinaryLoadOption {
+            opt_type: ACL_RT_BINARY_LOAD_OPT_MAGIC,
+            value: [ACL_RT_BINARY_MAGIC_ELF_VECTOR_CORE, 0, 0, 0],
+        };
+        let opts = AclrtBinaryLoadOptions {
+            options: &opt,
+            num_opt: 1,
+        };
+        let mut bin_handle: AclrtBinHandle = ptr::null_mut();
+        check_acl(
+            unsafe {
+                aclrtBinaryLoadFromData(
+                    DSV41_AIV_KERNELS_ELF.as_ptr() as *const c_void,
+                    DSV41_AIV_KERNELS_ELF.len(),
+                    &opts,
+                    &mut bin_handle,
+                )
+            },
+            "aclrtBinaryLoadFromData(dsv41_aiv_kernels.elf, VECTOR_CORE)",
+        )?;
+
+        let get_fn = |name: &str| -> Result<AclrtFuncHandle> {
+            let cname = CString::new(name)?;
+            let mut fh: AclrtFuncHandle = ptr::null_mut();
+            check_acl(
+                unsafe { aclrtBinaryGetFunction(bin_handle, cname.as_ptr(), &mut fh) },
+                &format!("aclrtBinaryGetFunction({name})"),
+            )?;
+            Ok(fh)
+        };
+
+        Ok(Self {
+            bin_handle,
+            fn_router: get_fn("dsv41_fused_router")?,
+            fn_router_pack_ep8_i8: get_fn("dsv41_fused_router_pack_ep8_i8")?,
+            fn_unpack_mask_i8: get_fn("dsv41_fused_unpack_mask_i8")?,
+            fn_router_pack_ep8_bf16: get_fn("dsv41_fused_router_pack_ep8_bf16")?,
+            fn_unpack_mask_bf16: get_fn("dsv41_fused_unpack_mask_bf16")?,
+            fn_rms_norm_bf16_i8: get_fn("dsv41_fused_rms_norm_bf16_i8")?,
+            fn_engram_gate: get_fn("dsv41_fused_engram_gate")?,
+            fn_mhc_collapse: get_fn("dsv41_fused_mhc_collapse")?,
+        })
+    }
+}
+
 pub struct DeviceCtx {
     pub device_id: i32,
     pub stream: AclrtStream,
@@ -176,6 +239,8 @@ pub struct DeviceCtx {
     pub use_graph_arena: bool,
     /// Persistent 0-element BF16 tensor required by QLI V3 / QSLI (`sparseValuesOut`), never freed mid-stream.
     pub empty_bf16_0: Option<Tensor>,
+    /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
+    pub custom_aiv: CustomAivKernels,
 }
 
 unsafe impl Send for DeviceCtx {}
@@ -206,6 +271,7 @@ impl DeviceCtx {
             "aclrtMalloc(aux_workspace)",
         )?;
         let empty_bf16_0 = Tensor::empty(device_id, &[0], DType::BF16)?;
+        let custom_aiv = CustomAivKernels::load()?;
         Ok(Self {
             device_id,
             stream,
@@ -225,6 +291,7 @@ impl DeviceCtx {
             graph_arena_off: 0,
             use_graph_arena: false,
             empty_bf16_0: Some(empty_bf16_0),
+            custom_aiv,
         })
     }
 
@@ -467,6 +534,9 @@ impl Drop for DeviceCtx {
         }
         if !self.ev_join.is_null() {
             let _ = unsafe { aclrtDestroyEvent(self.ev_join) };
+        }
+        if !self.custom_aiv.bin_handle.is_null() {
+            let _ = unsafe { aclrtBinaryUnLoad(self.custom_aiv.bin_handle) };
         }
         if !self.aux_stream.is_null() {
             let _ = unsafe { aclrtDestroyStream(self.aux_stream) };
@@ -3267,5 +3337,560 @@ pub mod ops {
         )?;
         let (ws, len) = ctx.ensure_workspace(ws_size)?;
         check_aclnn(unsafe { aclnnCat(ws, len, exec, ctx.stream) }, "aclnnCat")
+    }
+
+    // =========================================================================
+    // Standalone Ascend C (`dav-c220-vec`) Fused AIV Kernels (Zero Python!)
+    // =========================================================================
+
+    /// Custom Ascend C fused MoE router (replaces 10 ops: cast + softplus + sqrt + bias +
+    /// topk + gather + reduce_sum + div + scale + cast I32). 100% AclGraph-capturable.
+    pub fn dsv41_fused_router(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,   // [T, E] BF16 (E=384 or 128)
+        gate_bias_f32: &Tensor, // [E] F32
+        topk_ids_i32: &mut Tensor, // [T, K] I32
+        norm_w_f32: &mut Tensor,   // [T, K] F32
+        scale: f32,
+    ) -> Result<()> {
+        let t = logits_bf16.shape[0];
+        let e = logits_bf16.shape[1];
+        let k = topk_ids_i32.shape[1];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits: *mut c_void,
+            bias: *mut c_void,
+            ids: *mut c_void,
+            w: *mut c_void,
+            t: i64,
+            e: i64,
+            k: i64,
+            scale_bits: u64,
+        }
+        let mut args = Args {
+            logits: logits_bf16.buf.ptr,
+            bias: gate_bias_f32.buf.ptr,
+            ids: topk_ids_i32.buf.ptr,
+            w: norm_w_f32.buf.ptr,
+            t,
+            e,
+            k,
+            scale_bits: scale.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_router,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_router)",
+        )
+    }
+
+    /// Custom Ascend C fused router + 64B-aligned pack for Target MoE EP8 AllGather (`[T, 5184] I8`).
+    /// Replaces ALL 11 ops before EP8 AllGather (10 router ops + cat) with 1 single AIV launch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_router_pack_ep8_i8(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,   // [T, 384] BF16
+        gate_bias_f32: &Tensor, // [384] F32
+        x_i8: &Tensor,          // [T, 5120] I8
+        x_sc: &Tensor,          // [T] F32
+        pack_out: &mut Tensor,  // [T, 5184] I8
+        scale: f32,
+    ) -> Result<()> {
+        let t = logits_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits: *mut c_void,
+            bias: *mut c_void,
+            x_i8: *mut c_void,
+            x_sc: *mut c_void,
+            out: *mut c_void,
+            t: i64,
+            scale_bits: u64,
+        }
+        let mut args = Args {
+            logits: logits_bf16.buf.ptr,
+            bias: gate_bias_f32.buf.ptr,
+            x_i8: x_i8.buf.ptr,
+            x_sc: x_sc.buf.ptr,
+            out: pack_out.buf.ptr,
+            t,
+            scale_bits: scale.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_router_pack_ep8_i8,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_router_pack_ep8_i8)",
+        )
+    }
+
+    /// Custom Ascend C fused unpack + local-expert `[first_exp, last_exp)` mask -> BF16
+    /// (replaces 10 ops: 5x inplace_copy_acl + ge + lt + and + where + cast).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_unpack_mask_i8(
+        ctx: &DeviceCtx,
+        pack_ep: &Tensor,          // [T_ep, 5184] I8
+        x_i8_ep: &mut Tensor,      // [T_ep, 5120] I8
+        x_sc_ep: &mut Tensor,      // [T_ep] F32
+        topk_ids_ep: &mut Tensor,  // [T_ep, 6] I32
+        masked_w_bf16: &mut Tensor, // [T_ep, 6] BF16
+        first_exp: i32,
+        last_exp: i32,
+    ) -> Result<()> {
+        let t_ep = pack_ep.shape[0];
+        if t_ep <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            pack: *mut c_void,
+            x_i8: *mut c_void,
+            x_sc: *mut c_void,
+            ids: *mut c_void,
+            mw: *mut c_void,
+            t_ep: i64,
+            first_exp: i64,
+            last_exp: i64,
+        }
+        let mut args = Args {
+            pack: pack_ep.buf.ptr,
+            x_i8: x_i8_ep.buf.ptr,
+            x_sc: x_sc_ep.buf.ptr,
+            ids: topk_ids_ep.buf.ptr,
+            mw: masked_w_bf16.buf.ptr,
+            t_ep,
+            first_exp: first_exp as i64,
+            last_exp: last_exp as i64,
+        };
+        let blocks = (t_ep as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_unpack_mask_i8,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_unpack_mask_i8)",
+        )
+    }
+
+    /// Custom Ascend C fused router (E=128,K=3) + 32B-aligned pack for DSpark BF16 EP8 AllGather.
+    /// Replaces ALL 11 ops before DSpark EP8 AllGather with 1 single AIV launch!
+    pub fn dsv41_fused_router_pack_ep8_bf16(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,   // [T, 128] BF16
+        gate_bias_f32: &Tensor, // [128] F32
+        x_bf16: &Tensor,        // [T, 5120] BF16
+        pack_out: &mut Tensor,  // [T, 5136] BF16 (10272 B)
+        scale: f32,
+    ) -> Result<()> {
+        let t = logits_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits: *mut c_void,
+            bias: *mut c_void,
+            x: *mut c_void,
+            out: *mut c_void,
+            t: i64,
+            scale_bits: u64,
+        }
+        let mut args = Args {
+            logits: logits_bf16.buf.ptr,
+            bias: gate_bias_f32.buf.ptr,
+            x: x_bf16.buf.ptr,
+            out: pack_out.buf.ptr,
+            t,
+            scale_bits: scale.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_router_pack_ep8_bf16,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_router_pack_ep8_bf16)",
+        )
+    }
+
+    /// Custom Ascend C fused unpack + local-expert mask for DSpark BF16 EP8 MoE (replaces 8 ops).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_unpack_mask_bf16(
+        ctx: &DeviceCtx,
+        pack_ep: &Tensor,          // [T_ep, 5136] BF16
+        x_bf16_ep: &mut Tensor,    // [T_ep, 5120] BF16
+        topk_ids_ep: &mut Tensor,  // [T_ep, 3] I32
+        masked_w_bf16: &mut Tensor, // [T_ep, 3] BF16
+        first_exp: i32,
+        last_exp: i32,
+    ) -> Result<()> {
+        let t_ep = pack_ep.shape[0];
+        if t_ep <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            pack: *mut c_void,
+            x: *mut c_void,
+            ids: *mut c_void,
+            mw: *mut c_void,
+            t_ep: i64,
+            first_exp: i64,
+            last_exp: i64,
+        }
+        let mut args = Args {
+            pack: pack_ep.buf.ptr,
+            x: x_bf16_ep.buf.ptr,
+            ids: topk_ids_ep.buf.ptr,
+            mw: masked_w_bf16.buf.ptr,
+            t_ep,
+            first_exp: first_exp as i64,
+            last_exp: last_exp as i64,
+        };
+        let blocks = (t_ep as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_unpack_mask_bf16,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_unpack_mask_bf16)",
+        )
+    }
+
+    /// Custom Ascend C single-pass FFN RMSNorm + DynamicQuant(INT8):
+    /// Emits BOTH `y_bf16` (for router matmul) AND `(y_i8, y_sc)` (for shared + routed experts).
+    pub fn dsv41_fused_rms_norm_bf16_i8(
+        ctx: &DeviceCtx,
+        x_in_bf16: &Tensor,    // [T, 5120] BF16
+        gamma_bf16: &Tensor,   // [5120] BF16
+        y_bf16_out: &mut Tensor, // [T, 5120] BF16
+        y_i8_out: &mut Tensor,   // [T, 5120] I8
+        y_sc_out: &mut Tensor,   // [T] F32
+        eps: f32,
+    ) -> Result<()> {
+        let t = x_in_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            x_in: *mut c_void,
+            gamma: *mut c_void,
+            y_bf16: *mut c_void,
+            y_i8: *mut c_void,
+            y_sc: *mut c_void,
+            t: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            x_in: x_in_bf16.buf.ptr,
+            gamma: gamma_bf16.buf.ptr,
+            y_bf16: y_bf16_out.buf.ptr,
+            y_i8: y_i8_out.buf.ptr,
+            y_sc: y_sc_out.buf.ptr,
+            t,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_rms_norm_bf16_i8,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_rms_norm_bf16_i8)",
+        )
+    }
+
+    /// Custom Ascend C fused Engram gate for Ascend 910B1 (`dav-c220-vec`, replaces 31 ops).
+    pub fn dsv41_fused_engram_gate(
+        ctx: &DeviceCtx,
+        hidden_bf16: &mut Tensor, // [T, 4, 5120] BF16 (updated in place)
+        orig_f32: &Tensor,        // [T, 4, 5120] F32
+        kv_all_bf16: &Tensor,     // [T, 5*5120] BF16
+        qk_weight_f32: &Tensor,   // [4, 5120] F32
+        token_mask_f32: &Tensor,  // [T, 1, 1] F32
+        eps: f32,
+    ) -> Result<()> {
+        let t = hidden_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            hidden: *mut c_void,
+            orig: *mut c_void,
+            kv_all: *mut c_void,
+            qkw: *mut c_void,
+            mask: *mut c_void,
+            t: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            hidden: hidden_bf16.buf.ptr,
+            orig: orig_f32.buf.ptr,
+            kv_all: kv_all_bf16.buf.ptr,
+            qkw: qk_weight_f32.buf.ptr,
+            mask: token_mask_f32.buf.ptr,
+            t,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = ((t * 4) as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_engram_gate,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_engram_gate)",
+        )
+    }
+
+    /// Custom Ascend C fused final delayed mHC collapse (replaces cast+mul+reduce_sum+cast).
+    pub fn dsv41_fused_mhc_collapse(
+        ctx: &DeviceCtx,
+        hidden_bf16: &Tensor, // [T, 4, 5120] BF16
+        pre_mix_f32: &Tensor, // [T, 4] F32
+        y_bf16_out: &mut Tensor, // [T, 5120] BF16
+    ) -> Result<()> {
+        let t = hidden_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            hidden: *mut c_void,
+            pre_mix: *mut c_void,
+            y_out: *mut c_void,
+            t: i64,
+        }
+        let mut args = Args {
+            hidden: hidden_bf16.buf.ptr,
+            pre_mix: pre_mix_f32.buf.ptr,
+            y_out: y_bf16_out.buf.ptr,
+            t,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_mhc_collapse,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_mhc_collapse)",
+        )
+    }
+
+    // =========================================================================
+    // CANN 9.3.0 Ascend 910B1 Built-In Fused Ops
+    // =========================================================================
+
+    /// Fused `SwiGLU + DynamicQuant(INT8)` on BF16 `[M, 2N]` -> `([M, N] I8, [M] F32)`.
+    /// Eliminates intermediate BF16 activation buffer on `aux_stream` shared experts.
+    pub fn dequant_swiglu_quant_bf16(
+        ctx: &mut DeviceCtx,
+        x_bf16: &Tensor,
+        y_i8: &mut Tensor,
+        scale_f32: &mut Tensor,
+    ) -> Result<()> {
+        let tx = x_bf16.to_acl()?;
+        let ty = y_i8.to_acl()?;
+        let ts = scale_f32.to_acl()?;
+        let qmode = CString::new("dynamic")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnDequantSwigluQuantGetWorkspaceSize(
+                    tx.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    true,
+                    qmode.as_ptr(),
+                    ty.0,
+                    ts.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnDequantSwigluQuantGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnDequantSwigluQuant(ws, len, exec, ctx.stream) },
+            "aclnnDequantSwigluQuant",
+        )
+    }
+
+    /// CANN 9.3.0 MC2 `aclnnAllGatherMatmulV2` (TP AllGather overlapped with BF16 Matmul).
+    pub fn all_gather_matmul_v2(
+        ctx: &mut DeviceCtx,
+        x1_sp: &Tensor,
+        x2_w: &Tensor,
+        group_tp: &str,
+        output: &mut Tensor,
+        gather_out_opt: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let tx1 = x1_sp.to_acl()?;
+        let tx2 = x2_w.to_acl()?;
+        let tout = output.to_acl()?;
+        let tg = gather_out_opt.map(|t| t.to_acl()).transpose()?;
+        let c_grp = CString::new(group_tp)?;
+        let c_mode = CString::new("aiv")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnAllGatherMatmulV2GetWorkspaceSize(
+                    tx1.0,
+                    tx2.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    c_grp.as_ptr(),
+                    0, // gatherIndex=0 (gather x1)
+                    0, // commTurn=0 (auto)
+                    1, // streamMode=1 (ACL_STOP_ON_FAILURE)
+                    0, // groupSize=0
+                    c_mode.as_ptr(),
+                    tout.0,
+                    tg.as_ref().map_or(ptr::null_mut(), |g| g.0),
+                    ptr::null_mut(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnAllGatherMatmulV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnAllGatherMatmulV2(ws, len, exec, ctx.stream) },
+            "aclnnAllGatherMatmulV2",
+        )
+    }
+
+    /// CANN 9.3.0 MC2 `aclnnMatmulReduceScatterV2` (BF16 Matmul overlapped with TP ReduceScatter).
+    pub fn matmul_reduce_scatter_v2(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2_w: &Tensor,
+        group_tp: &str,
+        output_sp: &mut Tensor,
+    ) -> Result<()> {
+        let tx1 = x1.to_acl()?;
+        let tx2 = x2_w.to_acl()?;
+        let tout = output_sp.to_acl()?;
+        let c_grp = CString::new(group_tp)?;
+        let c_op = CString::new("sum")?;
+        let c_mode = CString::new("aiv")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMatmulReduceScatterV2GetWorkspaceSize(
+                    tx1.0,
+                    tx2.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    c_grp.as_ptr(),
+                    c_op.as_ptr(),
+                    0, // commTurn=0
+                    1, // streamMode=1
+                    0, // groupSize=0
+                    c_mode.as_ptr(),
+                    tout.0,
+                    ptr::null_mut(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMatmulReduceScatterV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMatmulReduceScatterV2(ws, len, exec, ctx.stream) },
+            "aclnnMatmulReduceScatterV2",
+        )
     }
 }

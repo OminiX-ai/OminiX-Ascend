@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash Pure-Rust CANN 9.3 Architecture (`deepseek-v41-ascend`)
 
-This document describes the implementation architecture of **`deepseek-v41-ascend`**, a standalone pure-Rust inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) running across **8× Huawei Ascend 910B1 (64 GiB HBM)** NPUs and a 192-core Kunpeng-920 host with **zero Python, zero PyTorch, zero Triton, and zero Docker** at runtime.
+This document describes the implementation architecture of **`deepseek-v41-ascend`**, a standalone pure-Rust + Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) running across **8× Huawei Ascend 910B1 (64 GiB HBM)** NPUs and a 192-core Kunpeng-920 host with **zero Python, zero PyTorch, zero Triton, and zero Docker** at runtime. See [ADR-0001](adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) for the kernel-fusion design decisions and op-level microbenchmarks.
 
 ---
 
@@ -119,18 +119,19 @@ Implemented in [src/model.rs](../deepseek-v41-ascend/src/model.rs) (`run_decode_
   - **QLI (Query-Lookup Indexer)** runs at `[2, 8, 14, 20, 24, 28, 32, 36]` (`32` heads × `128` dim, selecting `index_topk = 512` blocks, with layer 20 acting as the candidate filter source for deeper layers) and feeds CANN's `SparseFlashAttention` (`aclnnSparseFlashAttention`).
 - **Critical Q RMSNorm Ordering**: After `q_a` low-rank projection + `q_a_norm` + `wq_b`, the per-head Q RMSNorm is applied **after `wq_b`** before partial RoPE (`qk_rope_head_dim = 64`), matching the model checkpoint numerically.
 
-### 4.2 Fused Zero-Sync W4A8 MoE (`run_moe_ep8_zerosync`)
-During decode and speculative verification (`run_moe_ep8_zerosync`, [src/model.rs](../deepseek-v41-ascend/src/model.rs#L1958-L2165)), host-synchronized `AllToAllV` breaks `AclGraph` capture. Instead, OminiX uses a **zero-sync packed EP8 path**:
+### 4.2 Fused Zero-Sync W4A8 MoE & Standalone Ascend C (`dav-c220-vec`) AIV Kernels
+During decode and speculative verification (`run_moe_ep8_zerosync`, [src/model.rs](../deepseek-v41-ascend/src/model.rs)), host-synchronized `AllToAllV` breaks `AclGraph` capture, and unfused ACLNN vector chains create ~1,400 tiny kernel launches per 40-layer step. OminiX eliminates **~945 kernel launches per target step** (plus 54 per DSpark draft step) using **8 custom standalone Ascend C (`dav-c220-vec`) AIV kernels** ([kernels/dsv41_aiv_kernels.cpp](../deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp)) compiled at `cargo build` time via `ccec` + `ld.lld -m aicorelinux -Ttext=0 -static` ([build.rs](../deepseek-v41-ascend/build.rs)), embedded with `include_bytes!`, loaded onto Vector Cores via `aclrtBinaryLoadFromData(ACL_RT_BINARY_MAGIC_ELF_VECTOR_CORE)`, and launched inside `AclGraph::capture` via `aclrtLaunchKernelWithHostArgs`:
 
-1. **Fork Shared Expert**: Record event on main stream and launch the dense shared expert on `aux_stream` in parallel with routed MoE.
-2. **Router + Dynamic INT8 Quant**: Compute `384`-expert router logits -> `moe_gating_top_k_softmax` (`top_k = 6`, normalized & scaled) + `dynamic_quant(x_norm_sp) -> (x_i8, x_sc)`.
-3. **Single Packed EP8 `AllGather`**: Concatenate `[x_i8 (5120 B), x_sc (4 B), topk_ids (24 B), norm_w (24 B)]` (`5152` bytes/row) into one buffer and execute **one** `ep_comm.all_gather` across all 8 NPUs.
-4. **Local-Only Expert Masking & Routing**: On-device `moe_init_routing_v3` filters `[rank*48, (rank+1)*48)` directly into `[num_pairs, 5120]`, writing `-1` into `expanded_row_idx` for all non-local experts and exact per-expert counts into `expert_tokens [48]`.
-5. **Fused W4A8 GMM1+SwiGLU+Quant -> W4A8 GMM2**:
-   - Calls CANN 9.3's **`aclnnGroupedMatmulSwigluQuantWeightNzV2`** (`ops::grouped_matmul_swiglu_quant_w4a8_nz`), fusing `GMM1(W4A8) + SwiGLU + DynamicQuant(INT8)` in one kernel operating **strictly on active local rows** (`~12.5%` of `num_pairs`).
-   - Eliminates both `zero_tensor(gmm1)` and `zero_tensor(gmm2)` clears (verified NaN-free under `AclGraph` replay, including all-zero local-expert batches, because `moe_token_unpermute` skips `-1` indices; cosine similarity `0.999947` against reference on real layer-0 W4A8 weights).
+1. **Single-Pass FFN Norm + Dynamic Quant (`dsv41_fused_rms_norm_bf16_i8`)**: Loads `gamma[5120]` once per AIV core into Unified Buffer (UB) and emits **both** `y_bf16` (for router matmul) and `(y_i8, y_sc)` (for shared + routed experts) in one pass (`2.39×` faster, `80 -> 40` launches).
+2. **Fork Shared Expert (`aclnnDequantSwigluQuant`)**: Records an event on the main stream and launches the dense W8A8 shared expert on `aux_stream` using CANN 9.3's fused `aclnnDequantSwigluQuant` (`1.56×` faster, eliminating the intermediate BF16 activation tensor) in parallel with routed MoE.
+3. **Fused Router + 64B-Aligned Pack (`dsv41_fused_router_pack_ep8_i8`)**: Replaces all **11 ops** before EP8 `AllGather` (vectorized hardware `ReduceMax(..., calIndex=true)` `sqrt(softplus) + gate_bias` top-6 router + pack of `[x_i8 (5120 B), x_sc (4 B), topk_ids (24 B), norm_w (24 B), pad (12 B)] = 5184 B`) with **1 AIV launch**, followed by a single `ep_comm.all_gather`.
+4. **Fused Unpack + Local-Expert Mask (`dsv41_fused_unpack_mask_i8`)**: Replaces all **10 ops** after `AllGather` (5× `inplace_copy_acl` + range comparisons + `s_where` + BF16 cast) with **1 AIV launch** (100% bit-exact; combined pack+router+unpack+mask is **`7.38×`** faster, saving `4.35 ms/step`). DSpark layers use matching BF16 kernels (`dsv41_fused_router_pack_ep8_bf16` + `dsv41_fused_unpack_mask_bf16`).
+5. **Local-Only Routing & Fused W4A8 GMM1+SwiGLU+Quant -> W4A8 GMM2**:
+   - `moe_init_routing_v3` filters `[rank*48, (rank+1)*48)` directly into `[num_pairs, 5120]`, writing `-1` into `expanded_row_idx` for non-local experts and exact per-expert counts into `expert_tokens [48]`.
+   - Calls CANN 9.3's **`aclnnGroupedMatmulSwigluQuantWeightNzV2`** (`ops::grouped_matmul_swiglu_quant_w4a8_nz`), fusing `GMM1(W4A8) + SwiGLU + DynamicQuant(INT8)` strictly on active local rows (`~12.5%` of `num_pairs`, eliminating both `zero_tensor` clears).
    - Follows directly with `ops::grouped_matmul_w4a8_nz` (`GMM2`) -> `moe_token_unpermute` -> `ep_comm.reduce_scatter_sum` -> `join_aux` + add shared expert.
-6. **Prefill Path (`run_moe_ep8_alltoallv`)**: For large variable-length prefills (`T` up to `2048`), uses exact `ep_comm.all_to_all_v` dispatch so only `1×` active token pairs traverse HCCS, also using the same fused `aclnnGroupedMatmulSwigluQuantWeightNzV2` + `GMM2` kernel pair.
+6. **Fused Engram Gate & Final mHC Collapse**: `dsv41_fused_engram_gate` brings fused Engram gating natively to Ascend 910B1 (replacing 31 ops/layer, **`6.90×`**, `max_abs = 0.0`, filling the gap left by Ascend 950-only `aclnnEngramGate`), and `dsv41_fused_mhc_collapse` fuses the 4-op final mHC-4 collapse (**`3.64×`**, `max_abs = 0.0`).
+7. **Prefill Path (`run_moe_ep8_alltoallv`)**: For large variable-length prefills (`T` up to `2048`), uses `dsv41_fused_rms_norm_bf16_i8`, `aclnnDequantSwigluQuant`, `dsv41_fused_router` (`13.7×`–`19.2×`), and exact `ep_comm.all_to_all_v` dispatch into the same fused W4A8 GMM pair.
 
 > **CANN 9.3 Kernel Gotcha Discovered**: `aclnnGroupedMatmulWeightNz` (`grouped_matmul_w4a8_nz`) mutates its `x_int8` input buffer in place during internal MSD splitting, whereas `aclnnGroupedMatmulSwigluQuantWeightNzV2` preserves its `x_int8` input. Because `mid_i8` is consumed solely by `GMM2`, in-place mutation is safe on `GMM2` and never corrupts shared inputs.
 
@@ -146,8 +147,8 @@ Implemented in [src/dspark.rs](../deepseek-v41-ascend/src/dspark.rs):
   - At the end of replay, only `k_draft * b_cap` `i32` draft token IDs (`<= 640` bytes) are copied back to the host on `tp_rank == 0`.
   - Latency stays flat at **`~7 ms/step`** across `C=1..64`.
 - **Context & C2 Carry Synchronization**: Before each draft replay, `commit_accepted_c2_carries` and `store_dspark_context_kv` eagerly commit only the accepted target tokens from the previous verify step (`< 0.3 ms`), keeping DSpark KV and C2 parity states exact even after partial rejection.
-- **Pre-Capture Matrix (3.80 s at startup)**:
-  - Pre-captures **32 target verify graphs** (`b_cap ∈ {1, 2, 4, 8, 12, 16, 24, 32}`, `q_len = 6`, both short-SWA and long-QLI variants) and **8 DSpark draft graphs** (`b_cap ∈ {1, 2, 4, 8, 12, 16, 24, 32}`, `k = 5`).
+- **Pre-Capture Matrix (2.95 s at startup)**:
+  - Pre-captures **32 target verify graphs** (`b_cap ∈ {1, 2, 4, 8, 12, 16, 24, 32}`, `q_len = 6`, both short-SWA and long-QLI variants; `98–103 ms` per 40-layer capture) and **8 DSpark draft graphs** (`b_cap ∈ {1, 2, 4, 8, 12, 16, 24, 32}`, `k = 5`; `14.5–16 ms` per capture).
   - Graph capture executes on dedicated null KV block `0` so live KV blocks are never touched during capture.
   - Adaptive `K=5` stays enabled up to `b_cap = 32` per DP replica (`32 * 6 = 192 <= 256` graph arena budget), enabling full 5-token speculation all the way to **`C=64`** in `throughput` (`DP2`) mode.
 
@@ -160,9 +161,10 @@ Implemented in [src/engram.rs](../deepseek-v41-ascend/src/engram.rs):
 - Layers `1` and `14` inject DeepSeek-V4.1's `188.84 GiB` n-gram Engram memory (`8` heads × `256` dim, stored as `INT8` values + `E8M0` per-row power-of-two exponents in host RAM).
 - **Per-step host pipeline** (`prepare_dp_batch`, parallelized across DP replicas and tokens with `rayon`):
   1. Compress token IDs via the Engram vocabulary map and hash 2-grams / 3-grams (`EngramHasher`).
-  2. Gather rows from the memory-mapped `INT8 + E8M0` tables across the 192 Kunpeng CPU cores.
-  3. **Bit-exact NEON BF16 dequantization**: Because `INT8` has at most 7 mantissa bits and `2^(e - 127)` has zero fractional bits, the lower 16 mantissa bits of the `f32` product are identically zero. Replacing `bf16::from_f32(v)` with `bf16::from_bits((v.to_bits() >> 16) as u16)` lets LLVM auto-vectorize the loop with ARM64 NEON instructions with zero precision loss.
-  4. Upload the compact `[T_dp, 2048]` BF16 vectors H2D once per step; on-device `run_engram_layer` applies the gated key/value fusion onto the 4-stream mHC residual.
+  2. **Hugepage-Backed Mmaps + L1 Software Prefetch**: Applies `madvise(MADV_RANDOM | MADV_HUGEPAGE)` to both 189 GiB Engram mmaps to slash TLB misses, and issues 2-head-ahead ARM64 `prfm pldl1keep` prefetches before gathering rows across all 192 Kunpeng cores.
+  3. **Explicit ARM64 NEON (`core::arch::aarch64`) Bit-Exact BF16 Dequantization**: Because `INT8` has at most 7 mantissa bits and `2^(e - 127)` has zero fractional bits, the lower 16 mantissa bits of the `f32` product are identically zero. Hand-unrolled 16-lane NEON intrinsics (`vld1q_s8` -> `vmovl` -> `vcvtq_f32_s32` -> `vmulq_n_f32` -> `vuzp2q_u16`) dequantize 16 INT8 elements into 16 BF16 outputs per iteration with 100% bit-exact parity (`test_neon_engram_dequant_bit_exact`).
+  4. **Atlas 800T A2 PCIe-Local NUMA Worker Pinning**: Each NPU worker thread `rank 0..7` (and its CANN/HCCL dispatch threads) is pinned via `libc::sched_setaffinity` to its hardware PCIe-root NUMA node (`NPU {0,2}->node 6`, `{1,3}->node 0`, `{4,6}->node 4`, `{5,7}->node 2`), while keeping the global `rayon` Engram pool unpinned across all 192 Kunpeng cores.
+  5. Upload the compact `[T_dp, 6144]` BF16 vectors H2D once per step; on-device `run_engram_layer` runs `dsv41_fused_engram_gate` to fuse the gated key/value update onto the 4-stream mHC residual.
 
 ---
 
@@ -183,37 +185,41 @@ Implemented in [src/engram.rs](../deepseek-v41-ascend/src/engram.rs):
 
 Live step profiling on 8× 910B1 pinpointed the exact high-concurrency bottleneck and led to a `1.60×`–`1.76×` jump at `C=32..64`:
 
-| Stage | `C=1` | `C=16` | `C=32` | `C=64` | Key Change |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **vLLM-Ascend (`throughput`)** | 43.1 tok/s | 587.3 tok/s | 1,083.3 tok/s | 744.0 tok/s | Python + `torch_npu` + ZMQ multi-process baseline |
-| **OminiX Rust (unfused W4A8 MoE)** | 77.2 tok/s | 554.5 tok/s | 811.0 tok/s | 1,174.7 tok/s | 5-kernel MoE (`zero_tensor` + `GMM1` + `clipped_swiglu` + `dynamic_quant` + `zero_tensor`) scanned 87.5% zero rows (`92.1 ms` / 40 layers at `C=32`) |
-| **OminiX Rust (Fused MoE + NEON Engram + `b_cap=32/K=5`)** | **85.9 tok/s** | **728.5 tok/s** | **1,298.4 tok/s** | **2,064.3 tok/s** | Fused `aclnnGroupedMatmulSwigluQuantWeightNzV2` + no `zero_tensor` (`27.5 ms` / 40 layers = **3.35× MoE speedup, `-64.7 ms/step`**) + NEON Engram + `HCCL_BUFFSIZE=1400` + `K=5` up to `C=64` |
+| Stage (`throughput` `DP2/TP4/EP8`) | `C=1` | `C=16` | `C=32` | `C=64` | Live `octos C=8` | Key Change |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **vLLM-Ascend (`throughput`)** | 43.1 tok/s | 587.3 tok/s | 1,083.3 tok/s | 744.0 tok/s | 125.08 s (8/8) | Python + `torch_npu` + ZMQ multi-process baseline |
+| **OminiX Rust v1 (unfused W4A8 MoE)** | 77.2 tok/s | 554.5 tok/s | 811.0 tok/s | 1,174.7 tok/s | — | 5-kernel MoE scanned 87.5% zero rows (`92.1 ms` / 40L at `C=32`) |
+| **OminiX Rust v2 (Fused W4A8 MoE + `K=5`)** | 85.9 tok/s | 728.5 tok/s | 1,298.4 tok/s | 2,064.3 tok/s | 82.40 s (8/8) | Fused `aclnnGroupedMatmulSwigluQuantWeightNzV2` (`3.35×` MoE speedup) + `HCCL_BUFFSIZE=1400` + `K=5` through `C=64` |
+| **OminiX Rust v3 (+ Ascend C AIV + NEON + NUMA)** | **97.0 tok/s** | **872.7 tok/s** | **1,344.4 tok/s** | **2,090.6 tok/s** | **68.97 s (8/8)** | 8 standalone Ascend C `dav-c220-vec` kernels (`-945` launches/step) + `aclnnDequantSwigluQuant` + explicit NEON/`prfm`/`MADV_HUGEPAGE` + PCIe-local NUMA pinning (**`+19.8%`** at `C=16`, **`1.81×`** vs vLLM on `octos C=8`) |
 
 ### Summary of Advantages Over `vLLM-Ascend`
-1. **No Python/PyTorch/IPC tax**: Single native Rust process drops `C=1` TTFT by `3.1×–3.4×` and pushes `C=1` decode to `100.7 tok/s` (`perf`) / `85.9 tok/s` (`throughput`) vs vLLM's `42–43 tok/s`.
-2. **End-to-end `AclGraph` (Target + DSpark Markov)**: Keeps `K=5` speculation active through `C=64` with `~7 ms` draft latency and `4.60` accepted tokens/step on live coding tasks.
-3. **Fused W4A8 MoE + dual-stream shared-expert overlap**: Eliminates ~`2.7 GiB/step` of wasted HBM traffic on empty expert rows at `C=32`.
-4. **Native 192-core NEON CPU Engram**: Eliminates CPU stalls between NPU graph launches.
-5. **Mode-Switch Reliability**: [ominix-ascend-ctl.sh](../deepseek-v41-ascend/scripts/ominix-ascend-ctl.sh) handles Ascend NPU RoCE port `16666` `TIME_WAIT` cleanly (`npu-smi` drain + 15 s settle + automatic retry) for zero-touch live `throughput` ↔ `perf` switching via `POST /v1/ascend/mode`.
+1. **No Python/PyTorch/IPC tax**: Single native Rust process drops `C=1` TTFT by `3.4×–3.7×` (`121 ms` shared, **`59.1 ms`** cold!) and pushes `C=1` decode to **`108.4 tok/s`** (`perf`, `2.58×`) / **`97.0 tok/s`** (`throughput`, `2.25×`) vs vLLM's `42–43 tok/s`.
+2. **8 Custom Standalone Ascend C (`dav-c220-vec`) AIV Kernels**: Eliminate ~945 tiny vector/pack/unpack/router/Engram/mHC kernel launches per target step without any Python or Ascend 950 dependency ([ADR-0001](adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)).
+3. **End-to-end `AclGraph` (Target + DSpark Markov)**: Keeps `K=5` speculation active through `C=64` with `~7 ms` draft latency and `2.95 s` startup pre-capture across all 40 graphs.
+4. **Fused W4A8 MoE + dual-stream shared-expert overlap (`aclnnDequantSwigluQuant`)**: Eliminates ~`2.7 GiB/step` of wasted HBM traffic on empty expert rows at `C=32`.
+5. **192-core Explicit NEON + `prfm` + `MADV_HUGEPAGE` CPU Engram & PCIe-Local NUMA Pinning**: Eliminates host stalls and cross-socket DMA hops on Atlas 800T A2.
+6. **Mode-Switch Reliability**: [ominix-ascend-ctl.sh](../deepseek-v41-ascend/scripts/ominix-ascend-ctl.sh) handles Ascend NPU RoCE port `16666` `TIME_WAIT` cleanly (`npu-smi` drain + 15 s settle + automatic retry) for zero-touch live `throughput` ↔ `perf` switching via `POST /v1/ascend/mode`.
 
 ---
 
-## 9. Crate Module Map (`16,601` LOC Pure Rust)
+## 9. Crate Module Map (`18,646` LOC Pure Rust + Ascend C)
 
 | File | LOC | Role |
 | :--- | :---: | :--- |
-| `deepseek-v41-ascend/src/cann/ffi.rs` | 1,627 | Raw C FFI bindings to CANN 9.3 (`aclrt`, `aclnn`, `hccl`) |
-| `deepseek-v41-ascend/src/cann/mod.rs` | 3,271 | Safe `DeviceCtx`, dual arenas, `AclGraph`, Fractal-NZ, op wrappers |
-| `deepseek-v41-ascend/src/model.rs` | 4,218 | 40-layer DeepSeek-V4.1 target engine, Sparse MLA/QLI, fused W4A8 EP8 MoE |
-| `deepseek-v41-ascend/src/dspark.rs` | 1,056 | 3-layer DSpark MTP + K=5 vocab-parallel Markov `AclGraph` |
+| `deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp` | 893 | 8 standalone Ascend C (`dav-c220-vec`) AIV kernels (Router+Pack, Unpack+Mask, RMSNorm+Quant, EngramGate, mHC) |
+| `deepseek-v41-ascend/build.rs` | 101 | Build-time `ccec` + `ld.lld -m aicorelinux -Ttext=0 -static` compiler embedding `dsv41_aiv_kernels.elf` |
+| `deepseek-v41-ascend/src/cann/ffi.rs` | 1,757 | Raw C FFI bindings to CANN 9.3 (`aclrt`, `aclnn`, `hccl`, binary ELF loader) |
+| `deepseek-v41-ascend/src/cann/mod.rs` | 3,896 | Safe `DeviceCtx`, dual arenas, `AclGraph`, Fractal-NZ, AIV ELF wrappers, CANN ops |
+| `deepseek-v41-ascend/src/model.rs` | 4,129 | 40-layer DeepSeek-V4.1 target engine, Sparse MLA/QLI, fused W4A8 EP8 MoE, NUMA pinning |
+| `deepseek-v41-ascend/src/dspark.rs` | 1,001 | 3-layer DSpark MTP + K=5 vocab-parallel Markov `AclGraph` |
 | `deepseek-v41-ascend/src/scheduler.rs` | 1,248 | Continuous batching scheduler, DP load balancer, spec verify, metrics |
 | `deepseek-v41-ascend/src/weights.rs` | 1,219 | Parallel safetensors loader, W4A8/W8A8/BF16 sharding & NZ repacking |
+| `deepseek-v41-ascend/src/engram.rs` | 527 | Lock-free CPU n-gram hasher + explicit ARM64 NEON/`prfm`/`MADV_HUGEPAGE` INT8+E8M0 -> BF16 dequant |
 | `deepseek-v41-ascend/src/chat.rs` | 514 | MiniJinja chat template, tokenizer, `<think>` streaming splitter |
 | `deepseek-v41-ascend/src/server.rs` | 499 | Axum OpenAI HTTP/SSE server & Prometheus `/metrics` |
-| `deepseek-v41-ascend/src/engram.rs` | 380 | Lock-free CPU n-gram hasher + bit-exact NEON INT8+E8M0 -> BF16 dequant |
 | `deepseek-v41-ascend/src/kv_cache.rs` | 305 | Paged SWA/C1/C2/QLI KV pool + APC `PrefixBlockManager` |
 | `deepseek-v41-ascend/src/config.rs` | 190 | `ParallelMode` (`Perf` / `Throughput`) and `ModelConfig` parser |
 | `deepseek-v41-ascend/src/safetensors.rs` | 164 | Zero-copy mmap safetensors reader |
 | `deepseek-v41-ascend/src/tools.rs` | 153 | Streaming DeepSeek DSML tool-call extractor |
 | `deepseek-v41-ascend/src/rope.rs` | 123 | YaRN partial RoPE cos/sin table generator |
-| `deepseek-v41-ascend/src/bin/*.rs` | 1,661 | `dsv41-ascend-serve`, `dsv41-bench`, `dsv41-parity-check`, `cann-smoke`, `op-unit-test`, `load-bench` |
+| `deepseek-v41-ascend/src/bin/*.rs` | 1,914 | `dsv41-ascend-serve`, `dsv41-bench`, `dsv41-parity-check`, `cann-smoke`, `op-unit-test`, `load-bench` |

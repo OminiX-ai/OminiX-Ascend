@@ -10,6 +10,9 @@ pub type AclrtStream = *mut c_void;
 pub type AclrtEvent = *mut c_void;
 pub type AclrtContext = *mut c_void;
 pub type AclmdlRI = *mut c_void;
+pub type AclrtBinary = *mut c_void;
+pub type AclrtBinHandle = *mut c_void;
+pub type AclrtFuncHandle = *mut c_void;
 pub type HcclComm = *mut c_void;
 
 pub type AclTensor = c_void;
@@ -23,6 +26,23 @@ pub type AclOpExecutor = c_void;
 pub const ACL_SUCCESS: AclError = 0;
 pub const ACLNN_SUCCESS: AclnnStatus = 0;
 pub const HCCL_SUCCESS: HcclResult = 0;
+
+pub const ACL_RT_BINARY_MAGIC_ELF_AICORE: u32 = 0x4355_4245;
+pub const ACL_RT_BINARY_MAGIC_ELF_VECTOR_CORE: u32 = 0x4141_5246;
+pub const ACL_RT_BINARY_LOAD_OPT_MAGIC: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AclrtBinaryLoadOption {
+    pub opt_type: i32,
+    pub value: [u32; 4],
+}
+
+#[repr(C)]
+pub struct AclrtBinaryLoadOptions {
+    pub options: *const AclrtBinaryLoadOption,
+    pub num_opt: usize,
+}
 
 // aclDataType (from acl_base_rt.h)
 pub const ACL_DT_UNDEFINED: i32 = -1;
@@ -1619,6 +1639,116 @@ extern "C" {
         executor: *mut *mut AclOpExecutor,
     ) -> AclnnStatus;
     pub fn aclnnCumsum(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    // --- Custom Ascend C Binary Loading & Kernel Launch (libascendcl.so) ---
+    pub fn aclrtCreateBinary(data: *const c_void, data_len: usize) -> AclrtBinary;
+    pub fn aclrtDestroyBinary(binary: AclrtBinary) -> AclError;
+    pub fn aclrtBinaryLoad(binary: AclrtBinary, bin_handle: *mut AclrtBinHandle) -> AclError;
+    pub fn aclrtBinaryLoadFromData(
+        data: *const c_void,
+        length: usize,
+        options: *const AclrtBinaryLoadOptions,
+        bin_handle: *mut AclrtBinHandle,
+    ) -> AclError;
+    pub fn aclrtBinaryUnLoad(bin_handle: AclrtBinHandle) -> AclError;
+    pub fn aclrtBinaryGetFunction(
+        bin_handle: AclrtBinHandle,
+        kernel_name: *const c_char,
+        func_handle: *mut AclrtFuncHandle,
+    ) -> AclError;
+    pub fn aclrtLaunchKernel(
+        func_handle: AclrtFuncHandle,
+        num_blocks: u32,
+        args_data: *const c_void,
+        args_size: usize,
+        stream: AclrtStream,
+    ) -> AclError;
+    pub fn aclrtLaunchKernelWithHostArgs(
+        func_handle: AclrtFuncHandle,
+        num_blocks: u32,
+        stream: AclrtStream,
+        cfg: *mut c_void,
+        host_args: *mut c_void,
+        args_size: usize,
+        placeholder_array: *mut c_void,
+        placeholder_num: usize,
+    ) -> AclError;
+
+    // --- CANN 9.3.0 Ascend 910B1 Fused Ops (libopapi.so) ---
+    pub fn aclnnDequantSwigluQuantGetWorkspaceSize(
+        x: *const AclTensor,
+        weight_scale_optional: *const AclTensor,
+        activation_scale_optional: *const AclTensor,
+        bias_optional: *const AclTensor,
+        quant_scale_optional: *const AclTensor,
+        quant_offset_optional: *const AclTensor,
+        group_index_optional: *const AclTensor,
+        activate_left: bool,
+        quant_mode_optional: *const c_char,
+        y_out: *mut AclTensor,
+        scale_out: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnDequantSwigluQuant(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnAllGatherMatmulV2GetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        x1_scale: *const AclTensor,
+        x2_scale: *const AclTensor,
+        quant_scale: *const AclTensor,
+        block_size: i64,
+        group: *const c_char,
+        gather_index: i64,
+        comm_turn: i64,
+        stream_mode: i64,
+        group_size: i64,
+        comm_mode: *const c_char,
+        output: *mut AclTensor,
+        gather_out: *mut AclTensor,
+        amax_out: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnAllGatherMatmulV2(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnMatmulReduceScatterV2GetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        x1_scale: *const AclTensor,
+        x2_scale: *const AclTensor,
+        quant_scale: *const AclTensor,
+        block_size: i64,
+        group: *const c_char,
+        reduce_op: *const c_char,
+        comm_turn: i64,
+        stream_mode: i64,
+        group_size: i64,
+        comm_mode: *const c_char,
+        output: *mut AclTensor,
+        amax_out_optional: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnMatmulReduceScatterV2(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut AclOpExecutor,

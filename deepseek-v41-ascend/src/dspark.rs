@@ -127,13 +127,12 @@ pub(crate) fn commit_accepted_c2_carries(
 }
 
 /// Zero-Sync BF16 EP8 MoE for DSpark draft layers (`128` experts = `16`/card, `top_k = 3`,
-/// overlapped BF16 `shared_experts` on `aux_stream`, single-collective packed BF16 `EP8 AllGather`).
+/// overlapped BF16 `shared_experts` on `aux_stream`, custom Ascend C fused router+pack & unpack+mask).
 #[allow(clippy::too_many_arguments)]
 fn run_dspark_moe_ep8_zerosync(
     rank: usize,
     ctx: &mut DeviceCtx,
-    x_norm_sp: &Tensor,      // [t_local, 5120] BF16
-    zeros_ep_3_f32: &Tensor, // [t_ep, 3] F32 all zeros
+    x_norm_sp: &Tensor, // [t_local, 5120] BF16
     layer: &DsparkLayerWeights,
     ep_comm: &HcclHandle,
     routed_scaling_factor: f32,
@@ -147,8 +146,10 @@ fn run_dspark_moe_ep8_zerosync(
     let n_experts = 128i64;
     let n_local_experts = 16i64;
     let num_pairs = t_ep * top_k;
+    let first_exp = (rank as i64) * n_local_experts;
+    let last_exp = first_exp + n_local_experts;
 
-    // 1. Fork `aux_stream` for BF16 `shared_experts` concurrently with router + EP8 AllGather!
+    // 1. Fork `aux_stream` for BF16 `shared_experts` concurrently with router+pack + EP8 AllGather!
     let mut sh_gu = ctx.arena_alloc(&[t_local, 4608], DType::BF16)?;
     let mut sh_act = ctx.arena_alloc(&[t_local, 2304], DType::BF16)?;
     let mut shared_out_sp = ctx.arena_alloc(&[t_local, h], DType::BF16)?;
@@ -160,55 +161,22 @@ fn run_dspark_moe_ep8_zerosync(
         ops::matmul(ac, &sh_act, &layer.shared_w2_nz, &mut shared_out_sp)
     })?;
 
-    // 2. Router on `[t_local, 5120]` (softplus + sqrt + bias -> topk=3 -> normalize * 1.5)
+    // 2. Gate projection + Custom Ascend C Fused Router(E=128,K=3) + 32B-aligned BF16 Pack (replaces 11 ops with 1!)
     let mut logits_bf16 = ctx.arena_alloc(&[t_local, n_experts], DType::BF16)?;
-    let mut logits_f32 = ctx.arena_alloc(&[t_local, n_experts], DType::F32)?;
-    let mut sp = ctx.arena_alloc(&[t_local, n_experts], DType::F32)?;
-    let mut scores = ctx.arena_alloc(&[t_local, n_experts], DType::F32)?;
-    let mut choice = ctx.arena_alloc(&[t_local, n_experts], DType::F32)?;
-
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
-    ops::cast(ctx, &logits_bf16, &mut logits_f32)?;
-    ops::softplus(ctx, &logits_f32, &mut sp)?;
-    ops::sqrt(ctx, &sp, &mut scores)?;
-    ops::add(ctx, &scores, &layer.gate_bias, 1.0, &mut choice)?;
 
-    let mut topk_dummy_v = ctx.arena_alloc(&[t_local, top_k], DType::F32)?;
-    let mut topk_ids_i64 = ctx.arena_alloc(&[t_local, top_k], DType::I64)?;
-    ops::topk(
-        ctx,
-        &choice,
-        top_k,
-        -1,
-        true,
-        true,
-        &mut topk_dummy_v,
-        &mut topk_ids_i64,
-    )?;
-
-    let mut raw_w = ctx.arena_alloc(&[t_local, top_k], DType::F32)?;
-    let mut sum_w = ctx.arena_alloc(&[t_local, 1], DType::F32)?;
-    let mut norm_w = ctx.arena_alloc(&[t_local, top_k], DType::F32)?;
-    ops::gather(ctx, &scores, -1, &topk_ids_i64, &mut raw_w)?;
-    ops::reduce_sum(ctx, &raw_w, &[-1], true, &mut sum_w)?;
-    ops::div(ctx, &raw_w, &sum_w, &mut norm_w)?;
-    ops::inplace_muls(ctx, &mut norm_w, routed_scaling_factor)?;
-
-    let mut topk_ids_i32 = ctx.arena_alloc(&[t_local, top_k], DType::I32)?;
-    ops::cast(ctx, &topk_ids_i64, &mut topk_ids_i32)?;
-
-    // 3. Pack `[x_norm_sp (5120 BF16), topk_ids_i32 (6 BF16), norm_w (6 BF16)]` -> ONE EP8 AllGather(BF16)!
-    const PACK_COLS_BF16: i64 = 5120 + 6 + 6; // 5132 BF16 = 10264 bytes/row
-    let ids_as_bf16 = topk_ids_i32.borrowed_view_dtype(&[t_local, 6], DType::BF16);
-    let w_as_bf16 = norm_w.borrowed_view_dtype(&[t_local, 6], DType::BF16);
+    const PACK_COLS_BF16: i64 = 5136; // 32B-aligned: 5120 (x_bf16) + 6 (ids) + 6 (norm_w) + 4 pad = 10272 B
     let mut packed_sp = ctx.arena_alloc(&[t_local, PACK_COLS_BF16], DType::BF16)?;
-    ops::cat(
+    ops::dsv41_fused_router_pack_ep8_bf16(
         ctx,
-        vec![x_norm_sp.to_acl()?, ids_as_bf16.to_acl()?, w_as_bf16.to_acl()?],
-        1,
+        &logits_bf16,
+        &layer.gate_bias,
+        x_norm_sp,
         &mut packed_sp,
+        routed_scaling_factor,
     )?;
 
+    // 3. Single EP8 AllGather(BF16)
     let packed_ep = ctx.arena_alloc(&[t_ep, PACK_COLS_BF16], DType::BF16)?;
     ep_comm.all_gather(
         packed_sp.buf.ptr,
@@ -218,30 +186,19 @@ fn run_dspark_moe_ep8_zerosync(
         ctx.stream,
     )?;
 
-    let x_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-    let ids_ep_bf16 = ctx.arena_alloc(&[t_ep, 6], DType::BF16)?;
-    let w_ep_bf16 = ctx.arena_alloc(&[t_ep, 6], DType::BF16)?;
-    ops::inplace_copy_acl(ctx, &x_ep.to_acl()?, &packed_ep.slice_last_dim_acl(0, h)?)?;
-    ops::inplace_copy_acl(ctx, &ids_ep_bf16.to_acl()?, &packed_ep.slice_last_dim_acl(h, 6)?)?;
-    ops::inplace_copy_acl(ctx, &w_ep_bf16.to_acl()?, &packed_ep.slice_last_dim_acl(h + 6, 6)?)?;
-
-    let topk_ids_ep = ids_ep_bf16.borrowed_view_dtype(&[t_ep, top_k], DType::I32);
-    let norm_w_ep = w_ep_bf16.borrowed_view_dtype(&[t_ep, top_k], DType::F32);
-
-    // 4. Mask routing weights to this rank's 16 local experts `[rank*16, (rank+1)*16)`
-    let first_exp = (rank as i64) * n_local_experts;
-    let last_exp = first_exp + n_local_experts;
-    let mut ge_lo = ctx.arena_alloc(&[t_ep, top_k], DType::Bool)?;
-    let mut lt_hi = ctx.arena_alloc(&[t_ep, top_k], DType::Bool)?;
-    let mut local_mask = ctx.arena_alloc(&[t_ep, top_k], DType::Bool)?;
-    let mut masked_w_f32 = ctx.arena_alloc(&[t_ep, top_k], DType::F32)?;
+    // 4. Custom Ascend C Fused Unpack + Local-Expert `[first_exp, last_exp)` Weight Mask -> BF16 (replaces 8 ops with 1!)
+    let mut x_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, top_k], DType::I32)?;
     let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, top_k], DType::BF16)?;
-
-    ops::ge_scalar_i32(ctx, &topk_ids_ep, first_exp as i32, &mut ge_lo)?;
-    ops::lt_scalar_i32(ctx, &topk_ids_ep, last_exp as i32, &mut lt_hi)?;
-    ops::bitwise_and(ctx, &ge_lo, &lt_hi, &mut local_mask)?;
-    ops::s_where(ctx, &local_mask, &norm_w_ep, zeros_ep_3_f32, &mut masked_w_f32)?;
-    ops::cast(ctx, &masked_w_f32, &mut masked_w_bf16)?;
+    ops::dsv41_fused_unpack_mask_bf16(
+        ctx,
+        &packed_ep,
+        &mut x_ep,
+        &mut topk_ids_ep,
+        &mut masked_w_bf16,
+        first_exp as i32,
+        last_exp as i32,
+    )?;
 
     // 5. On-device BF16 routing (`quant_mode = -1`, `expert_tokens` = I64 counts `[16]`)
     let mut expanded_x = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
@@ -340,7 +297,6 @@ pub(crate) struct DsparkGraphBufs {
 
     // Static constants
     pub pre_mix_init_sp: Tensor,   // [t_local_ep, 4] F32
-    pub zeros_ep_3_f32: Tensor,    // [t_ep, 3] F32
     pub vocab_offset_i32: Tensor,  // [b_cap] I32 (= vocab_shard_start)
     pub step_row_idx: Vec<Tensor>, // k_draft tensors of [b_cap] I32 (= r * k_draft + j)
 
@@ -359,7 +315,6 @@ impl DsparkGraphBufs {
         let dev = ctx.device_id;
         let t_tot = b_cap * k_draft;
         let t_local_ep = (t_tot + tp_size - 1) / tp_size;
-        let t_ep = t_local_ep * 8;
         let bc = b_cap as i64;
         let tt = t_tot as i64;
         let tl = t_local_ep as i64;
@@ -394,7 +349,6 @@ impl DsparkGraphBufs {
             smla_meta: Tensor::zeros(ctx, &[1024], DType::I32)?,
             anchor_tokens: Tensor::zeros(ctx, &[bc], DType::I32)?,
             pre_mix_init_sp: Tensor::from_slice(dev, &[tl, 4], DType::F32, &pm_h)?,
-            zeros_ep_3_f32: Tensor::zeros(ctx, &[t_ep as i64, 3], DType::F32)?,
             vocab_offset_i32: Tensor::from_slice(dev, &[bc], DType::I32, &voff_h)?,
             step_row_idx,
             draft_tokens_out: Tensor::zeros(ctx, &[k_draft as i64, bc], DType::I32)?,
@@ -736,7 +690,6 @@ fn run_dspark_draft_graph_body(
             rank,
             ctx,
             &x_norm_sp,
-            &gbuf.zeros_ep_3_f32,
             layer,
             ep_comm,
             tc.routed_scaling_factor as f32,
@@ -751,20 +704,12 @@ fn run_dspark_draft_graph_body(
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
     }
 
-    // 3. Final Delayed mHC Collapse + DSpark Norm -> TP AllGather -> `[tt, 5120]`
+    // 3. Final Delayed mHC Collapse (custom Ascend C) + DSpark Norm -> TP AllGather -> `[tt, 5120]`
     ctx.arena_reset_to(loop_mark);
-    let mut h_f32 = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::cast(ctx, &hidden_sp, &mut h_f32)?;
-    let pm_3d = pre_mix_sp.borrowed_view(&[tl, hc, 1]);
-    let mut h_weighted = ctx.arena_alloc(&[tl, hc, h], DType::F32)?;
-    ops::mul(ctx, &h_f32, &pm_3d, &mut h_weighted)?;
-
-    let mut y_f32 = ctx.arena_alloc(&[tl, h], DType::F32)?;
     let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::reduce_sum(ctx, &h_weighted, &[1], false, &mut y_f32)?;
-    ops::cast(ctx, &y_f32, &mut y_bf16)?;
+    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
     ops::rms_norm(ctx, &y_bf16, &dspark.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
 
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
