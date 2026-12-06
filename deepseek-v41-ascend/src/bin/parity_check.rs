@@ -66,6 +66,9 @@ fn main() -> Result<()> {
     if golden_path == "--diag" {
         return run_diag(&model_dir, mode);
     }
+    if golden_path == "--byte-exact" {
+        return run_byte_exact_suite(&model_dir, mode);
+    }
 
     let load_mtp = spec_k > 0;
 
@@ -576,5 +579,399 @@ fn run_diag(model_dir: &str, mode: ParallelMode) -> Result<()> {
     let (lp8, t8) = run_one(&mut blk_mgr, &ids355, 1024, 32)?;
     println!("  RESULT 8: lp={lp8:?} text={t8:?}");
 
+    Ok(())
+}
+
+fn run_single_greedy(
+    engine: &DeepSeekV41Engine,
+    blk_mgr: &mut PrefixBlockManager,
+    tokens: &Tokens,
+    mode: ParallelMode,
+    prompt_ids: &[i32],
+    max_tokens: usize,
+    spec_k: usize,
+    seq_slot: usize,
+) -> Result<(Vec<i32>, Vec<Vec<(i32, u32)>>, f64, f64)> {
+    let max_total_len = prompt_ids.len() + max_tokens + spec_k + 8;
+    let need_swa = (max_total_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+    let need_c2 = ((max_total_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+    let mut swa_bt = Vec::with_capacity(need_swa);
+    let mut c2_bt = Vec::with_capacity(need_c2);
+    for _ in 0..need_swa {
+        swa_bt.push(blk_mgr.alloc_swa_block()?);
+    }
+    for _ in 0..need_c2 {
+        c2_bt.push(blk_mgr.alloc_c2_block()?);
+    }
+
+    let mut all_ids = prompt_ids.to_vec();
+    let lookbacks: Vec<[i32; 3]> = (0..prompt_ids.len())
+        .map(|i| [
+            if i >= 3 { prompt_ids[i - 3] } else { -1 },
+            if i >= 2 { prompt_ids[i - 2] } else { -1 },
+            if i >= 1 { prompt_ids[i - 1] } else { -1 },
+        ])
+        .collect();
+    let positions: Vec<i32> = (0..prompt_ids.len() as i32).collect();
+
+    let prefill_batch = StepBatch {
+        token_ids: prompt_ids.to_vec(),
+        positions,
+        lookbacks,
+        seq_slots: vec![seq_slot],
+        cu_seqlens_q: vec![0, prompt_ids.len() as i32],
+        seq_lens: vec![prompt_ids.len() as i32],
+        swa_block_tables: vec![swa_bt.clone()],
+        c2_block_tables: vec![c2_bt.clone()],
+        logit_token_indices: vec![prompt_ids.len() - 1],
+        return_top_logprobs: 5,
+        return_full_logits: false,
+        is_dummy: false,
+    };
+    let mut dp_b = vec![prefill_batch];
+    while dp_b.len() < mode.dp_size() {
+        dp_b.push(StepBatch::dummy());
+    }
+    let out0 = engine.forward_step(dp_b)?;
+    let mut gen_ids = Vec::new();
+    let mut lp_bits: Vec<Vec<(i32, u32)>> = Vec::new();
+    let mut next_tok = out0[0].greedy_tokens[0];
+    if !out0[0].top_logprobs.is_empty() {
+        lp_bits.push(out0[0].top_logprobs[0].iter().map(|&(id, lp)| (id, lp.to_bits())).collect());
+    }
+    gen_ids.push(next_tok);
+    all_ids.push(next_tok);
+
+    let t_dec = Instant::now();
+    let mut spec_steps = 0usize;
+    let mut spec_acc = 0usize;
+    if spec_k == 0 {
+        while gen_ids.len() < max_tokens && next_tok != tokens.eos {
+            let pos = (all_ids.len() - 1) as i32;
+            let n = all_ids.len() - 1;
+            let lb = [
+                if n >= 3 { all_ids[n - 3] } else { -1 },
+                if n >= 2 { all_ids[n - 2] } else { -1 },
+                if n >= 1 { all_ids[n - 1] } else { -1 },
+            ];
+            let dec_batch = StepBatch {
+                token_ids: vec![next_tok],
+                positions: vec![pos],
+                lookbacks: vec![lb],
+                seq_slots: vec![seq_slot],
+                cu_seqlens_q: vec![0, 1],
+                seq_lens: vec![all_ids.len() as i32],
+                swa_block_tables: vec![swa_bt.clone()],
+                c2_block_tables: vec![c2_bt.clone()],
+                logit_token_indices: vec![0],
+                return_top_logprobs: if gen_ids.len() < 8 { 5 } else { 0 },
+                return_full_logits: false,
+                is_dummy: false,
+            };
+            let mut dp_d = vec![dec_batch];
+            while dp_d.len() < mode.dp_size() {
+                dp_d.push(StepBatch::dummy());
+            }
+            let out = engine.forward_step(dp_d)?;
+            next_tok = out[0].greedy_tokens[0];
+            if !out[0].top_logprobs.is_empty() {
+                lp_bits.push(out[0].top_logprobs[0].iter().map(|&(id, lp)| (id, lp.to_bits())).collect());
+            }
+            gen_ids.push(next_tok);
+            all_ids.push(next_tok);
+        }
+    } else {
+        let mut draft_toks: Vec<i32> = if gen_ids.len() < max_tokens && next_tok != tokens.eos {
+            let prop = DsparkProposeBatch {
+                commit_ctx: false,
+                ctx_positions: Vec::new(),
+                ctx_swa_slots: Vec::new(),
+                c2_carry_commits: Vec::new(),
+                k_draft: spec_k,
+                anchor_tokens: vec![next_tok],
+                anchor_positions: vec![(all_ids.len() - 1) as i32],
+                swa_block_tables: vec![swa_bt.clone()],
+                is_dummy: false,
+            };
+            let mut dp_p = vec![prop];
+            while dp_p.len() < mode.dp_size() {
+                dp_p.push(DsparkProposeBatch::dummy(spec_k));
+            }
+            engine.dspark_propose(dp_p)?[0][0].clone()
+        } else {
+            Vec::new()
+        };
+
+        while gen_ids.len() < max_tokens && next_tok != tokens.eos {
+            let start_pos = all_ids.len() - 1;
+            let q_len = 1 + spec_k;
+            let mut cand_ids = Vec::with_capacity(q_len);
+            cand_ids.push(next_tok);
+            cand_ids.extend_from_slice(&draft_toks);
+
+            let mut vpos = Vec::with_capacity(q_len);
+            let mut vlb = Vec::with_capacity(q_len);
+            for j in 0..q_len {
+                let pos = start_pos + j;
+                vpos.push(pos as i32);
+                let get_tok = |p: isize| -> i32 {
+                    if p < 0 {
+                        -1
+                    } else if (p as usize) < start_pos {
+                        all_ids[p as usize]
+                    } else {
+                        cand_ids[(p as usize) - start_pos]
+                    }
+                };
+                vlb.push([
+                    get_tok(pos as isize - 3),
+                    get_tok(pos as isize - 2),
+                    get_tok(pos as isize - 1),
+                ]);
+            }
+            let verify_batch = StepBatch {
+                token_ids: cand_ids,
+                positions: vpos.clone(),
+                lookbacks: vlb,
+                seq_slots: vec![seq_slot],
+                cu_seqlens_q: vec![0, q_len as i32],
+                seq_lens: vec![(start_pos + q_len) as i32],
+                swa_block_tables: vec![swa_bt.clone()],
+                c2_block_tables: vec![c2_bt.clone()],
+                logit_token_indices: (0..q_len).collect(),
+                return_top_logprobs: 0,
+                return_full_logits: false,
+                is_dummy: false,
+            };
+            let mut dp_v = vec![verify_batch];
+            while dp_v.len() < mode.dp_size() {
+                dp_v.push(StepBatch::dummy());
+            }
+            let out = engine.forward_step(dp_v)?;
+            let target_toks = &out[0].greedy_tokens;
+
+            let mut accepted = 0usize;
+            for j in 0..spec_k {
+                let t_tok = target_toks[j];
+                accepted += 1;
+                gen_ids.push(t_tok);
+                all_ids.push(t_tok);
+                next_tok = t_tok;
+                if gen_ids.len() >= max_tokens || next_tok == tokens.eos {
+                    break;
+                }
+                if t_tok != draft_toks[j] {
+                    break;
+                }
+                if j + 1 == spec_k {
+                    let bonus = target_toks[spec_k];
+                    accepted += 1;
+                    gen_ids.push(bonus);
+                    all_ids.push(bonus);
+                    next_tok = bonus;
+                }
+            }
+            spec_steps += 1;
+            spec_acc += accepted;
+            if gen_ids.len() >= max_tokens || next_tok == tokens.eos {
+                break;
+            }
+
+            let mut ctx_swa_slots = vec![0i32; q_len];
+            for j in 0..accepted {
+                let pos = start_pos + j;
+                let bid = swa_bt[pos / KV_BLOCK_SIZE];
+                ctx_swa_slots[j] = bid * (KV_BLOCK_SIZE as i32) + (pos % KV_BLOCK_SIZE) as i32;
+            }
+            let last_valid_pos = start_pos + accepted - 1;
+            let c2_carry_commits = if last_valid_pos % 2 == 0 {
+                vec![((accepted - 1) as i32, seq_slot as i32)]
+            } else {
+                Vec::new()
+            };
+            let prop = DsparkProposeBatch {
+                commit_ctx: out[0].ran_graphed,
+                ctx_positions: vpos,
+                ctx_swa_slots,
+                c2_carry_commits,
+                k_draft: spec_k,
+                anchor_tokens: vec![next_tok],
+                anchor_positions: vec![(all_ids.len() - 1) as i32],
+                swa_block_tables: vec![swa_bt.clone()],
+                is_dummy: false,
+            };
+            let mut dp_p = vec![prop];
+            while dp_p.len() < mode.dp_size() {
+                dp_p.push(DsparkProposeBatch::dummy(spec_k));
+            }
+            draft_toks = engine.dspark_propose(dp_p)?[0][0].clone();
+        }
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64();
+    let dec_tps = if dec_s > 0.0 { gen_ids.len().saturating_sub(1) as f64 / dec_s } else { 0.0 };
+    let avg_acc = if spec_steps > 0 { spec_acc as f64 / spec_steps as f64 } else { 1.0 };
+    blk_mgr.free_sequence_blocks(&swa_bt, &c2_bt);
+    Ok((gen_ids, lp_bits, dec_tps, avg_acc))
+}
+
+fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
+    let cases: Vec<GoldenCase> =
+        serde_json::from_str(&std::fs::read_to_string("/data/gaac/golden_vllm_ref.json")?)?;
+    let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tokens = Tokens::load(model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    println!("=== ADR-0002 Byte-Identical Verification Suite ({}) ===", mode.name());
+    println!(
+        "HCCL_DETERMINISTIC={:?} | DSV41_ACL_DET={:?} | DSV41_EARLY_START={:?}",
+        std::env::var("HCCL_DETERMINISTIC").ok(),
+        std::env::var("DSV41_ACL_DET").ok(),
+        std::env::var("DSV41_EARLY_START").ok()
+    );
+
+    let engine = DeepSeekV41Engine::load(model_dir, mode, true, Some(64), 16)?;
+    engine.warmup_decode_graphs(&[1])?;
+    engine.warmup_dspark_graphs(&[(1, 5)])?;
+    let mut blk_mgr = PrefixBlockManager::new(engine.num_kv_blocks);
+
+    // Build test cases: all 5 golden cases + 1 long-context (>1500 tok) QLI/C2 prompt!
+    let long_para = "DeepSeek-V4.1-Flash uses 40 sparse MoE layers with 384 routed experts (top-6), W4A8 grouped matmul, C1/C2 compressed KV caches, QuantLightningIndexerV3 for sparse long-context retrieval, Engram N-gram memory tables, and a 3-layer DSpark parallel block MTP drafter. ";
+    let long_prompt = format!(
+        "Read the following technical note repeated for context length verification:\n{}\nQuestion: How many routed experts and top-k experts per token does DeepSeek-V4.1-Flash use? Answer concisely in one sentence.",
+        long_para.repeat(26)
+    );
+
+    struct TestEntry {
+        name: String,
+        prompt: String,
+        effort: String,
+        max_tokens: usize,
+        ref_content: Option<String>,
+        ref_lps: Vec<GoldenLogprobStep>,
+    }
+    let mut entries: Vec<TestEntry> = cases
+        .into_iter()
+        .map(|c| TestEntry {
+            name: c.name,
+            prompt: c.prompt,
+            effort: c.effort,
+            max_tokens: c.max_tokens,
+            ref_content: c.message.content,
+            ref_lps: c.logprobs_first8,
+        })
+        .collect();
+    entries.push(TestEntry {
+        name: "long_ctx_qli_c2".to_string(),
+        prompt: long_prompt,
+        effort: "none".to_string(),
+        max_tokens: 64,
+        ref_content: None,
+        ref_lps: Vec::new(),
+    });
+
+    let mut det_pass = 0usize;
+    let mut spec_pass = 0usize;
+    let mut golden_pass = 0usize;
+    let mut golden_total = 0usize;
+    let mut spec_tps_sum = 0.0f64;
+    let mut spec_tps_cnt = 0usize;
+
+    for (ci, e) in entries.iter().enumerate() {
+        let thinking = e.effort != "none";
+        let effort_val = if thinking { Some(serde_json::Value::String(e.effort.clone())) } else { None };
+        let rendered = template
+            .render(&ChatRequest {
+                messages: serde_json::json!([{"role": "user", "content": e.prompt}]),
+                tools: None,
+                thinking,
+                effort: effort_val,
+            })
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let prompt_ids = tokens.encode(&rendered.text).map_err(|err| anyhow::anyhow!("{err}"))?;
+
+        let (ids_a, lps_a, tps_a, _) = run_single_greedy(&engine, &mut blk_mgr, &tokens, mode, &prompt_ids, e.max_tokens, 0, ci)?;
+        let (ids_b, lps_b, _, _) = run_single_greedy(&engine, &mut blk_mgr, &tokens, mode, &prompt_ids, e.max_tokens, 0, ci)?;
+        let (ids_c, _, tps_c, acc_c) = run_single_greedy(&engine, &mut blk_mgr, &tokens, mode, &prompt_ids, e.max_tokens, 5, ci)?;
+
+        let det_ok = ids_a == ids_b && lps_a == lps_b;
+        let spec_ok = ids_a == ids_c;
+        if det_ok { det_pass += 1; }
+        if spec_ok { spec_pass += 1; }
+        if ids_c.len() >= 16 {
+            spec_tps_sum += tps_c;
+            spec_tps_cnt += 1;
+        }
+
+        // Decode content for golden comparison
+        let mut detok = Detok::default();
+        let mut split = ThinkSplit::new(thinking);
+        let mut got_content = String::new();
+        for &tid in &ids_a {
+            if tid == tokens.eos { break; }
+            let piece = detok.push(&tokens, tid);
+            let (_, t) = split.push(&piece);
+            got_content.push_str(&t);
+        }
+        let (_, t) = split.finish();
+        got_content.push_str(&t);
+
+        let golden_str = if let Some(ref rc) = e.ref_content {
+            golden_total += 1;
+            let gm = got_content.trim() == rc.trim();
+            if gm { golden_pass += 1; }
+            let mut max_lp_d = 0.0f32;
+            for (s, rl) in e.ref_lps.iter().enumerate() {
+                if s < lps_a.len() && !lps_a[s].is_empty() {
+                    let got_lp = f32::from_bits(lps_a[s][0].1);
+                    let d = (got_lp - rl.logprob).abs();
+                    if d > max_lp_d { max_lp_d = d; }
+                }
+            }
+            format!("golden={} (max_lp_d={max_lp_d:.4})", if gm { "EXACT" } else { "DIFF" })
+        } else {
+            "golden=N/A (long-ctx QLI/C2)".to_string()
+        };
+
+        println!(
+            "[{}/{}] {:16} (pt={:4}, gen={:3}) | det(R1==R2)={:5} | spec(K5==K0)={:5} (acc={:.2}, {:.1} vs {:.1} tok/s) | {}",
+            ci + 1,
+            entries.len(),
+            e.name,
+            prompt_ids.len(),
+            ids_a.len(),
+            det_ok,
+            spec_ok,
+            acc_c,
+            tps_c,
+            tps_a,
+            golden_str
+        );
+        if !spec_ok {
+            let first_diff = ids_a.iter().zip(ids_c.iter()).position(|(a, b)| a != b).unwrap_or(ids_a.len().min(ids_c.len()));
+            println!(
+                "    SPEC FIRST DIFF at tok {first_diff}: K0={:?} vs K5={:?}",
+                &ids_a[first_diff..ids_a.len().min(first_diff + 5)],
+                &ids_c[first_diff..ids_c.len().min(first_diff + 5)]
+            );
+        }
+        if let Some(ref rc) = e.ref_content {
+            if got_content.trim() != rc.trim() {
+                let s0: Vec<(String, f32)> = lps_a[0].iter().take(3).map(|&(id, b)| (tokens.tok.decode(&[id as u32], false).unwrap_or_default(), f32::from_bits(b))).collect();
+                println!("    GOLDEN DIFF step0={s0:?} | got={:?} | ref={:?}", &got_content[..got_content.len().min(80)], &rc[..rc.len().min(80)]);
+            }
+        }
+    }
+
+    let avg_spec_tps = if spec_tps_cnt > 0 { spec_tps_sum / spec_tps_cnt as f64 } else { 0.0 };
+    println!(
+        "\nSUMMARY ({}): det(R1==R2)={}/{} | spec(K5==K0)={}/{} | golden={}/{} | avg_K5_tps={:.1}",
+        mode.name(),
+        det_pass,
+        entries.len(),
+        spec_pass,
+        entries.len(),
+        golden_pass,
+        golden_total,
+        avg_spec_tps
+    );
     Ok(())
 }

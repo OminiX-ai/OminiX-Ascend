@@ -25,17 +25,26 @@ pub(crate) const MAX_GRAPH_BT_COLS: usize = 1024;
 /// use `AlltoAllV` so large chunks avoid 8x padded MoE work (17x faster TTFT!).
 const ZEROSYNC_MOE_MAX_T_EP: usize = 128;
 
-/// Pin each NPU worker thread to a dedicated core on its exact Kunpeng-920 PCIe NUMA node:
-/// NPU 0,1 -> NUMA 0 (CPUs 0..24), NPU 2,3 -> NUMA 2 (CPUs 48..72),
-/// NPU 4,5 -> NUMA 4 (CPUs 96..120), NPU 6,7 -> NUMA 6 (CPUs 144..168).
+/// Pin each NPU worker thread to a dedicated core on its exact Atlas 800T A2 PCIe NUMA node
+/// (verified via `npu-smi info -t board` + `/sys/bus/pci/devices/*/numa_node`):
+/// NPU 0 -> 0000:C1:00.0 -> NUMA 6 (144-167), NPU 1 -> 0000:01:00.0 -> NUMA 0 (0-23),
+/// NPU 2 -> 0000:C2:00.0 -> NUMA 6 (144-167), NPU 3 -> 0000:02:00.0 -> NUMA 0 (0-23),
+/// NPU 4 -> 0000:81:00.0 -> NUMA 4 (96-119),  NPU 5 -> 0000:41:00.0 -> NUMA 2 (48-71),
+/// NPU 6 -> 0000:82:00.0 -> NUMA 4 (96-119),  NPU 7 -> 0000:42:00.0 -> NUMA 2 (48-71).
 fn pin_worker_to_numa_core(rank: usize) {
-    const NUMA_CORES: [usize; 8] = [0, 12, 48, 60, 96, 108, 144, 156];
-    let core = NUMA_CORES[rank % 8];
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core, &mut set);
-        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    #[cfg(target_os = "linux")]
+    {
+        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0) < 192 {
+            return;
+        }
+        const NUMA_CORES: [usize; 8] = [144, 0, 156, 12, 96, 48, 108, 60];
+        let core = NUMA_CORES[rank % 8];
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut set);
+            libc::CPU_SET(core, &mut set);
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
     }
 }
 
@@ -1669,15 +1678,17 @@ fn run_compressor_eager(
         return Ok(());
     }
 
-    // Ratio == 2 (layers 2, 8, 14)
+    // Ratio == 2 (layers 2, 8, 14): single merged F32 matmul `[t, 5120] @ [5120, 1024] -> [c_kv | c_gate]`
     let c2_slot = c2_source_slot(layer.role.layer_idx).unwrap();
     let t = x_bf16.shape[0];
     let mut x_f32 = ctx.arena_alloc(&[t, 5120], DType::F32)?;
-    let mut c_kv = ctx.arena_alloc(&[t, hd], DType::F32)?;
-    let mut c_gate = ctx.arena_alloc(&[t, hd], DType::F32)?;
+    let mut c_kvg = ctx.arena_alloc(&[t, 2 * hd], DType::F32)?;
+    let c_kv = ctx.arena_alloc(&[t, hd], DType::F32)?;
+    let c_gate = ctx.arena_alloc(&[t, hd], DType::F32)?;
     ops::cast(ctx, x_bf16, &mut x_f32)?;
-    ops::matmul(ctx, &x_f32, &comp.wkv, &mut c_kv)?;
-    ops::matmul(ctx, &x_f32, comp.wgate.as_ref().unwrap(), &mut c_gate)?;
+    ops::matmul(ctx, &x_f32, &comp.wkv, &mut c_kvg)?;
+    ops::inplace_copy_acl(ctx, &c_kv.to_acl()?, &c_kvg.slice_last_dim_acl(0, hd)?)?;
+    ops::inplace_copy_acl(ctx, &c_gate.to_acl()?, &c_kvg.slice_last_dim_acl(hd, hd)?)?;
 
     if c2_idx.m_pairs > 0 {
         let mp = c2_idx.m_pairs;
@@ -1787,7 +1798,7 @@ fn run_compressor_decode_static(
     rope: &RopeTables,
     yarn_cos_q: &Tensor, // [b_cap, 1, 1, 64] F32
     yarn_sin_q: &Tensor, // [b_cap, 1, 1, 64] F32
-    gbuf: &DecodeGraphBufs,
+    gbuf: &mut DecodeGraphBufs,
     kv: &mut KvCachePool,
     eps: f64,
 ) -> Result<()> {
@@ -1834,52 +1845,47 @@ fn run_compressor_decode_static(
         return Ok(());
     }
 
-    // Ratio == 2 static zero-branch decode: every row reads carry (`seq_slot` or null `max_seqs`),
-    // pools with `(c_kv, c_gate)`, writes to `c2_out_slots` (real or null block 0), and saves
-    // `(c_kv, c_gate)` to `c2_carry_write_slots` (`seq_slot` for even pos or null `max_seqs`)!
+    // Ratio == 2 static zero-branch decode:
+    // 1 merged F32 matmul `[bc, 5120] @ [5120, 1024] -> c_kvg` + 1 custom Ascend C kernel
+    // `dsv41_fused_c2_pool_norm` (replaces 2nd matmul + 14 carry/cat/pool/norm ops, 0 bit diffs!).
     let c2_slot = c2_source_slot(layer.role.layer_idx).unwrap();
     let mut x_f32 = ctx.arena_alloc(&[bc, 5120], DType::F32)?;
-    let mut c_kv = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut c_gate = ctx.arena_alloc(&[bc, hd], DType::F32)?;
+    let mut c_kvg = ctx.arena_alloc(&[bc, 2 * hd], DType::F32)?;
     ops::cast(ctx, x_bf16, &mut x_f32)?;
-    ops::matmul(ctx, &x_f32, &comp.wkv, &mut c_kv)?;
-    ops::matmul(ctx, &x_f32, comp.wgate.as_ref().unwrap(), &mut c_gate)?;
+    ops::matmul(ctx, &x_f32, &comp.wkv, &mut c_kvg)?;
 
-    let mut kv0 = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut g0 = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    if gbuf.q_len == 1 {
-        ops::index_select(ctx, &kv.c2_carry_kv[c2_slot], 0, &gbuf.c2_carry_read_idx, &mut kv0)?;
-        ops::index_select(ctx, &kv.c2_carry_gate[c2_slot], 0, &gbuf.c2_carry_read_idx, &mut g0)?;
-    } else {
-        // Multi-token verify: save full step (c_kv, c_gate) for exact post-verify carry commit,
-        // and index from `cat([c_kv, kv.c2_carry_kv[c2_slot]], dim=0)`!
-        ops::inplace_copy_acl(ctx, &gbuf.c2_step_kv[c2_slot].to_acl()?, &c_kv.to_acl()?)?;
-        ops::inplace_copy_acl(ctx, &gbuf.c2_step_gate[c2_slot].to_acl()?, &c_gate.to_acl()?)?;
-        let carry_rows = kv.c2_carry_kv[c2_slot].shape[0];
-        let mut all_kv = ctx.arena_alloc(&[bc + carry_rows, hd], DType::F32)?;
-        let mut all_gate = ctx.arena_alloc(&[bc + carry_rows, hd], DType::F32)?;
-        ops::cat(ctx, vec![c_kv.to_acl()?, kv.c2_carry_kv[c2_slot].to_acl()?], 0, &mut all_kv)?;
-        ops::cat(ctx, vec![c_gate.to_acl()?, kv.c2_carry_gate[c2_slot].to_acl()?], 0, &mut all_gate)?;
-        ops::index_select(ctx, &all_kv, 0, &gbuf.c2_carry_read_idx, &mut kv0)?;
-        ops::index_select(ctx, &all_gate, 0, &gbuf.c2_carry_read_idx, &mut g0)?;
-    }
-
-    let mut diff_g = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut w0 = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut diff_kv = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut scaled = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut pooled_f32 = ctx.arena_alloc(&[bc, hd], DType::F32)?;
-    let mut pooled_bf16 = ctx.arena_alloc(&[bc, hd], DType::BF16)?;
     let mut latent = ctx.arena_alloc(&[bc, hd], DType::BF16)?;
-    let mut rstd = ctx.arena_alloc(&[bc, 1], DType::F32)?;
-
-    ops::sub(ctx, &g0, &c_gate, &mut diff_g)?;
-    ops::sigmoid(ctx, &diff_g, &mut w0)?;
-    ops::sub(ctx, &kv0, &c_kv, &mut diff_kv)?;
-    ops::mul(ctx, &w0, &diff_kv, &mut scaled)?;
-    ops::add(ctx, &c_kv, &scaled, 1.0, &mut pooled_f32)?;
-    ops::cast(ctx, &pooled_f32, &mut pooled_bf16)?;
-    ops::rms_norm(ctx, &pooled_bf16, &comp.norm, eps, &mut latent, &mut rstd)?;
+    let mut c_kv_q1 = if gbuf.q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
+    let mut c_gate_q1 = if gbuf.q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
+    if gbuf.q_len == 1 {
+        ops::dsv41_fused_c2_pool_norm(
+            ctx,
+            &c_kvg,
+            &kv.c2_carry_kv[c2_slot],
+            &kv.c2_carry_gate[c2_slot],
+            &gbuf.c2_carry_read_idx,
+            &comp.norm,
+            c_kv_q1.as_mut(),
+            c_gate_q1.as_mut(),
+            &mut latent,
+            false,
+            eps as f32,
+        )?;
+    } else {
+        ops::dsv41_fused_c2_pool_norm(
+            ctx,
+            &c_kvg,
+            &kv.c2_carry_kv[c2_slot],
+            &kv.c2_carry_gate[c2_slot],
+            &gbuf.c2_carry_read_idx,
+            &comp.norm,
+            Some(&mut gbuf.c2_step_kv[c2_slot]),
+            Some(&mut gbuf.c2_step_gate[c2_slot]),
+            &mut latent,
+            true,
+            eps as f32,
+        )?;
+    }
 
     let mut src_cos_2d = ctx.arena_alloc(&[bc, 64], DType::F32)?;
     let mut src_sin_2d = ctx.arena_alloc(&[bc, 64], DType::F32)?;
@@ -1916,9 +1922,9 @@ fn run_compressor_decode_static(
     scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], &gbuf.c2_out_slots, &latent)?;
 
     // Save even tokens' carry for q_len == 1 (for q_len > 1, DSparkPropose commits exact accepted carry!)
-    if gbuf.q_len == 1 {
-        ops::scatter_nd_update(ctx, &mut kv.c2_carry_kv[c2_slot], &gbuf.c2_carry_write_slots, &c_kv)?;
-        ops::scatter_nd_update(ctx, &mut kv.c2_carry_gate[c2_slot], &gbuf.c2_carry_write_slots, &c_gate)?;
+    if let (Some(c_kv), Some(c_gate)) = (c_kv_q1.as_ref(), c_gate_q1.as_ref()) {
+        ops::scatter_nd_update(ctx, &mut kv.c2_carry_kv[c2_slot], &gbuf.c2_carry_write_slots, c_kv)?;
+        ops::scatter_nd_update(ctx, &mut kv.c2_carry_gate[c2_slot], &gbuf.c2_carry_write_slots, c_gate)?;
     }
     Ok(())
 }
@@ -1927,7 +1933,7 @@ fn run_compressor_decode_static(
 /// - Custom Ascend C (`dav-c220-vec`) fused router + 64B-aligned pack (`dsv41_fused_router_pack_ep8_i8`)
 /// - Single-Collective Packed `AllGather(I8)` (`5184` B/row)
 /// - Custom Ascend C fused unpack + local-expert mask (`dsv41_fused_unpack_mask_i8`)
-/// - `aux_stream` concurrent W8A8 `shared_experts` with fused `aclnnDequantSwigluQuant`
+/// - `aux_stream` concurrent W8A8 `shared_experts` with bit-exact `dsv41_fused_clipped_swiglu_quant_i8(10.0)`
 /// ZERO `ctx.sync()`, ZERO D2H, ZERO CPU barrier, ZERO extra TP AllGather, 100% `AclGraph`-capturable!
 #[allow(clippy::too_many_arguments)]
 fn run_moe_ep8_zerosync(
@@ -1950,7 +1956,7 @@ fn run_moe_ep8_zerosync(
     let first_exp = (rank * 48) as i64;
     let last_exp = ((rank + 1) * 48) as i64;
 
-    // 1. Fork `aux_stream` to run W8A8 `shared_experts` (with fused `aclnnDequantSwigluQuant`)
+    // 1. Fork `aux_stream` to run W8A8 `shared_experts` (with bit-exact `dsv41_fused_clipped_swiglu_quant_i8(10.0)`)
     //    CONCURRENTLY with Router+Pack + EP8 AllGather + Unpack+Mask + Routed GMM1/2 + ReduceScatter!
     let mut sh_gu = ctx.arena_alloc(&[t_local, 4608], DType::BF16)?;
     let mut sh_i8 = ctx.arena_alloc(&[t_local, 2304], DType::I8)?;
@@ -1966,7 +1972,7 @@ fn run_moe_ep8_zerosync(
             &layer.shared_experts.w13.weight_scale,
             &mut sh_gu,
         )?;
-        ops::dequant_swiglu_quant_bf16(ac, &sh_gu, &mut sh_i8, &mut sh_sc)?;
+        ops::dsv41_fused_clipped_swiglu_quant_i8(ac, &sh_gu, &mut sh_i8, &mut sh_sc, 10.0)?;
         ops::quant_matmul_w8a8(
             ac,
             &sh_i8,
@@ -2018,7 +2024,7 @@ fn run_moe_ep8_zerosync(
         last_exp as i32,
     )?;
 
-    // 6. On-device local routing (`I8 -> I8`, `quant_mode = -1`, `expert_tokens` = I64 counts)
+    // 5. On-device local routing (`I8 -> I8`, `quant_mode = -1`, `expert_tokens` = I64 counts)
     let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
     let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
     let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
@@ -2039,9 +2045,7 @@ fn run_moe_ep8_zerosync(
         Some(&mut expanded_scale),
     )?;
 
-    // 7. Local 48-expert Fused W4A8 NZ GMM1+SwiGLU+Quant (`aclnnGroupedMatmulSwigluQuantWeightNzV2`) -> W4A8 NZ GMM2!
-    // Processes ONLY active local rows (`expert_tokens` counts), eliminating 2x zero_tensor + gmm1_bf16 + mid_bf16
-    // + 87.5% zero-row elementwise work (~65 ms/step saved at C=32)!
+    // 6. Local 48-expert Fused W4A8 NZ GMM1+SwiGLU+Quant (`aclnnGroupedMatmulSwigluQuantWeightNzV2`) -> W4A8 NZ GMM2!
     let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
     let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
     ops::grouped_matmul_swiglu_quant_w4a8_nz(
@@ -2070,7 +2074,7 @@ fn run_moe_ep8_zerosync(
         &mut gmm2_out,
     )?;
 
-    // 8. Local unpermute with masked weights -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp!
+    // 7. Local unpermute with masked weights -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp!
     let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
     ops::moe_token_unpermute(
         ctx,
@@ -2129,7 +2133,7 @@ fn run_moe_ep8_alltoallv(
     )?;
     let mut sh_i8 = ctx.arena_alloc(&[t_local as i64, 2304], DType::I8)?;
     let mut sh_sc = ctx.arena_alloc(&[t_local as i64], DType::F32)?;
-    ops::dequant_swiglu_quant_bf16(ctx, &sh_gu, &mut sh_i8, &mut sh_sc)?;
+    ops::dsv41_fused_clipped_swiglu_quant_i8(ctx, &sh_gu, &mut sh_i8, &mut sh_sc, 10.0)?;
 
     ops::quant_matmul_w8a8(
         ctx,
@@ -2558,25 +2562,26 @@ fn run_decode_graph_body(
                             &idx_w.wq_b.weight_scale,
                             &mut iq_flat,
                         )?;
-                        let mut iq_3d = iq_flat.borrowed_view(&[bc, 32, 128]);
-                        apply_partial_rope_inplace(ctx, &mut iq_3d, &yarn_cos, &yarn_sin, 64)?;
-                        let iq_2d_rows = iq_flat.borrowed_view(&[bc * 32, 128]);
-                        let mut iq_i8_2d = ctx.arena_alloc(&[bc * 32, 128], DType::I8)?;
-                        let mut iq_sc_f32 = ctx.arena_alloc(&[bc * 32], DType::F32)?;
-                        ops::dynamic_quant(ctx, &iq_2d_rows, &mut iq_i8_2d, &mut iq_sc_f32)?;
-                        let iq_i8 = iq_i8_2d.borrowed_view(&[bc, 32, 128]);
-                        let mut iq_sc_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
-                        ops::cast(ctx, &iq_sc_f32.borrowed_view(&[bc, 32]), &mut iq_sc_f16)?;
-
+                        let iq_3d = iq_flat.borrowed_view(&[bc, 32, 128]);
                         let mut iw_bf16 = ctx.arena_alloc(&[bc, 32], DType::BF16)?;
-                        let mut iw_f32 = ctx.arena_alloc(&[bc, 32], DType::F32)?;
-                        let mut iw_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
                         ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
-                        ops::cast(ctx, &iw_bf16, &mut iw_f32)?;
-                        ops::inplace_muls(ctx, &mut iw_f32, idx_w_scale)?;
-                        ops::cast(ctx, &iw_f32, &mut iw_f16)?;
 
                         if key.q_len == 1 {
+                            let mut iq_i8 = ctx.arena_alloc(&[bc, 32, 128], DType::I8)?;
+                            let mut iq_sc_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
+                            let mut iw_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
+                            ops::dsv41_fused_qli_prep(
+                                ctx,
+                                &iq_3d,
+                                &yarn_cos,
+                                &yarn_sin,
+                                &iw_bf16,
+                                &mut iq_i8,
+                                &mut iq_sc_f16,
+                                &mut iw_f16,
+                                false,
+                                idx_w_scale as f32,
+                            )?;
                             // For q_len=1 decode, every entry in `c2_seq_lens` is strictly causal -> cmp_ratio=1, None!
                             ops::quant_lightning_indexer_v3(
                                 ctx,
@@ -2600,17 +2605,22 @@ fn run_decode_graph_body(
                                 None,
                             )?;
                         } else {
-                            // Multi-token verify (`q_len > 1`): exact causal C2 QLI with `cmp_ratio=2` + zero-padded 64 heads!
-                            let mut z_iq = ctx.arena_alloc(&[bc, 32, 128], DType::I8)?;
-                            ops::zero_tensor(ctx, &mut z_iq)?;
+                            // Multi-token verify (`q_len > 1`): exact causal C2 QLI with `cmp_ratio=2` + fused 64-head zero-pad!
                             let mut iq_64 = ctx.arena_alloc(&[bc, 64, 128], DType::I8)?;
-                            ops::cat(ctx, vec![iq_i8.to_acl()?, z_iq.to_acl()?], 1, &mut iq_64)?;
-                            let mut z_16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
-                            ops::zero_tensor(ctx, &mut z_16)?;
                             let mut iq_sc_64 = ctx.arena_alloc(&[bc, 64], DType::F16)?;
-                            ops::cat(ctx, vec![iq_sc_f16.to_acl()?, z_16.to_acl()?], 1, &mut iq_sc_64)?;
                             let mut iw_64 = ctx.arena_alloc(&[bc, 64], DType::F16)?;
-                            ops::cat(ctx, vec![iw_f16.to_acl()?, z_16.to_acl()?], 1, &mut iw_64)?;
+                            ops::dsv41_fused_qli_prep(
+                                ctx,
+                                &iq_3d,
+                                &yarn_cos,
+                                &yarn_sin,
+                                &iw_bf16,
+                                &mut iq_64,
+                                &mut iq_sc_64,
+                                &mut iw_64,
+                                true,
+                                idx_w_scale as f32,
+                            )?;
 
                             ops::quant_lightning_indexer_v3(
                                 ctx,
@@ -2653,23 +2663,25 @@ fn run_decode_graph_body(
                         &idx_w.wq_b.weight_scale,
                         &mut iq_flat,
                     )?;
-                    let mut iq_3d = iq_flat.borrowed_view(&[bc, 32, 128]);
-                    apply_partial_rope_inplace(ctx, &mut iq_3d, &yarn_cos, &yarn_sin, 64)?;
-                    let iq_2d_rows = iq_flat.borrowed_view(&[bc * 32, 128]);
-                    let mut iq_i8_2d = ctx.arena_alloc(&[bc * 32, 128], DType::I8)?;
-                    let mut iq_sc_f32 = ctx.arena_alloc(&[bc * 32], DType::F32)?;
-                    ops::dynamic_quant(ctx, &iq_2d_rows, &mut iq_i8_2d, &mut iq_sc_f32)?;
-                    let iq_i8 = iq_i8_2d.borrowed_view(&[bc, 32, 128]);
-                    let mut iq_sc_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
-                    ops::cast(ctx, &iq_sc_f32.borrowed_view(&[bc, 32]), &mut iq_sc_f16)?;
-
+                    let iq_3d = iq_flat.borrowed_view(&[bc, 32, 128]);
                     let mut iw_bf16 = ctx.arena_alloc(&[bc, 32], DType::BF16)?;
-                    let mut iw_f32 = ctx.arena_alloc(&[bc, 32], DType::F32)?;
-                    let mut iw_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
                     ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
-                    ops::cast(ctx, &iw_bf16, &mut iw_f32)?;
-                    ops::inplace_muls(ctx, &mut iw_f32, idx_w_scale)?;
-                    ops::cast(ctx, &iw_f32, &mut iw_f16)?;
+
+                    let mut iq_i8 = ctx.arena_alloc(&[bc, 32, 128], DType::I8)?;
+                    let mut iq_sc_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
+                    let mut iw_f16 = ctx.arena_alloc(&[bc, 32], DType::F16)?;
+                    ops::dsv41_fused_qli_prep(
+                        ctx,
+                        &iq_3d,
+                        &yarn_cos,
+                        &yarn_sin,
+                        &iw_bf16,
+                        &mut iq_i8,
+                        &mut iq_sc_f16,
+                        &mut iw_f16,
+                        false,
+                        idx_w_scale as f32,
+                    )?;
 
                     if role.is_candidate_source {
                         ops::quant_lightning_indexer_v3(
@@ -2912,18 +2924,14 @@ fn run_decode_graph_body(
     )?;
     let y_norm = y_norm_pad.borrowed_view(&[bc, h]);
 
-    // 4. Vocab-Parallel LM Head `[bc, vocab/TP]` + Local Top-1 into fixed-address outputs
+    // 4. Vocab-Parallel LM Head `[bc, vocab/TP]` + Fused BF16->F32 & Local Argmax into fixed-address outputs
     let v_len = weights.vocab_shard_len as i64;
     let mut logits_bf16 = ctx.arena_alloc(&[bc, v_len], DType::BF16)?;
     ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
-    ops::cast(ctx, &logits_bf16, &mut gbuf.logits_f32_out)?;
-    ops::topk(
+    ops::dsv41_fused_cast_f32_argmax(
         ctx,
-        &gbuf.logits_f32_out,
-        1,
-        -1,
-        true,
-        true,
+        &logits_bf16,
+        &mut gbuf.logits_f32_out,
         &mut gbuf.top1_val_out,
         &mut gbuf.top1_idx_out,
     )?;
@@ -3714,37 +3722,27 @@ fn run_rank_step_eager(
                             &idx_w.wq_b.weight_scale,
                             &mut iq_flat,
                         )?;
-                        let mut iq_3d = iq_flat.borrowed_view(&[t, 32, 128]);
-                        apply_partial_rope_inplace(ctx, &mut iq_3d, &yarn_cos, &yarn_sin, 64)?;
-                        let iq_2d_rows = iq_flat.borrowed_view(&[t * 32, 128]);
-                        let mut iq_i8_2d = ctx.arena_alloc(&[t * 32, 128], DType::I8)?;
-                        let mut iq_sc_f32 = ctx.arena_alloc(&[t * 32], DType::F32)?;
-                        ops::dynamic_quant(ctx, &iq_2d_rows, &mut iq_i8_2d, &mut iq_sc_f32)?;
-                        let iq_i8 = iq_i8_2d.borrowed_view(&[t, 32, 128]);
-                        let mut iq_sc_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
-                        ops::cast(ctx, &iq_sc_f32.borrowed_view(&[t, 32]), &mut iq_sc_f16)?;
-
+                        let iq_3d = iq_flat.borrowed_view(&[t, 32, 128]);
                         let mut iw_bf16 = ctx.arena_alloc(&[t, 32], DType::BF16)?;
-                        let mut iw_f32 = ctx.arena_alloc(&[t, 32], DType::F32)?;
-                        let mut iw_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
                         ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
-                        ops::cast(ctx, &iw_bf16, &mut iw_f32)?;
-                        ops::inplace_muls(ctx, &mut iw_f32, idx_w_scale)?;
-                        ops::cast(ctx, &iw_f32, &mut iw_f16)?;
 
                         if c2_qli_ratio == 2 {
-                            // Zero-pad heads 32..64 (`w=0` -> exact 0 contribution) for 910B1 `cmp_ratio=2` binary!
-                            let mut z_iq = ctx.arena_alloc(&[t, 32, 128], DType::I8)?;
-                            ops::zero_tensor(ctx, &mut z_iq)?;
+                            // Fused QLI prep with 64-head zero-pad (`w=0` -> exact 0 contribution) for 910B1 `cmp_ratio=2` binary!
                             let mut iq_64 = ctx.arena_alloc(&[t, 64, 128], DType::I8)?;
-                            ops::cat(ctx, vec![iq_i8.to_acl()?, z_iq.to_acl()?], 1, &mut iq_64)?;
-
-                            let mut z_16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
-                            ops::zero_tensor(ctx, &mut z_16)?;
                             let mut iq_sc_64 = ctx.arena_alloc(&[t, 64], DType::F16)?;
-                            ops::cat(ctx, vec![iq_sc_f16.to_acl()?, z_16.to_acl()?], 1, &mut iq_sc_64)?;
                             let mut iw_64 = ctx.arena_alloc(&[t, 64], DType::F16)?;
-                            ops::cat(ctx, vec![iw_f16.to_acl()?, z_16.to_acl()?], 1, &mut iw_64)?;
+                            ops::dsv41_fused_qli_prep(
+                                ctx,
+                                &iq_3d,
+                                &yarn_cos,
+                                &yarn_sin,
+                                &iw_bf16,
+                                &mut iq_64,
+                                &mut iq_sc_64,
+                                &mut iw_64,
+                                true,
+                                idx_w_scale as f32,
+                            )?;
 
                             ops::quant_lightning_indexer_v3(
                                 ctx,
@@ -3768,6 +3766,21 @@ fn run_rank_step_eager(
                                 None,
                             )?;
                         } else {
+                            let mut iq_i8 = ctx.arena_alloc(&[t, 32, 128], DType::I8)?;
+                            let mut iq_sc_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
+                            let mut iw_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
+                            ops::dsv41_fused_qli_prep(
+                                ctx,
+                                &iq_3d,
+                                &yarn_cos,
+                                &yarn_sin,
+                                &iw_bf16,
+                                &mut iq_i8,
+                                &mut iq_sc_f16,
+                                &mut iw_f16,
+                                false,
+                                idx_w_scale as f32,
+                            )?;
                             ops::quant_lightning_indexer_v3(
                                 ctx,
                                 &iq_i8,
@@ -3805,23 +3818,25 @@ fn run_rank_step_eager(
                         &idx_w.wq_b.weight_scale,
                         &mut iq_flat,
                     )?;
-                    let mut iq_3d = iq_flat.borrowed_view(&[t, 32, 128]);
-                    apply_partial_rope_inplace(ctx, &mut iq_3d, &yarn_cos, &yarn_sin, 64)?;
-                    let iq_2d_rows = iq_flat.borrowed_view(&[t * 32, 128]);
-                    let mut iq_i8_2d = ctx.arena_alloc(&[t * 32, 128], DType::I8)?;
-                    let mut iq_sc_f32 = ctx.arena_alloc(&[t * 32], DType::F32)?;
-                    ops::dynamic_quant(ctx, &iq_2d_rows, &mut iq_i8_2d, &mut iq_sc_f32)?;
-                    let iq_i8 = iq_i8_2d.borrowed_view(&[t, 32, 128]);
-                    let mut iq_sc_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
-                    ops::cast(ctx, &iq_sc_f32.borrowed_view(&[t, 32]), &mut iq_sc_f16)?;
-
+                    let iq_3d = iq_flat.borrowed_view(&[t, 32, 128]);
                     let mut iw_bf16 = ctx.arena_alloc(&[t, 32], DType::BF16)?;
-                    let mut iw_f32 = ctx.arena_alloc(&[t, 32], DType::F32)?;
-                    let mut iw_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
                     ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
-                    ops::cast(ctx, &iw_bf16, &mut iw_f32)?;
-                    ops::inplace_muls(ctx, &mut iw_f32, idx_w_scale)?;
-                    ops::cast(ctx, &iw_f32, &mut iw_f16)?;
+
+                    let mut iq_i8 = ctx.arena_alloc(&[t, 32, 128], DType::I8)?;
+                    let mut iq_sc_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
+                    let mut iw_f16 = ctx.arena_alloc(&[t, 32], DType::F16)?;
+                    ops::dsv41_fused_qli_prep(
+                        ctx,
+                        &iq_3d,
+                        &yarn_cos,
+                        &yarn_sin,
+                        &iw_bf16,
+                        &mut iq_i8,
+                        &mut iq_sc_f16,
+                        &mut iw_f16,
+                        false,
+                        idx_w_scale as f32,
+                    )?;
 
                     if role.is_candidate_source {
                         ops::quant_lightning_indexer_v3(
@@ -4082,16 +4097,20 @@ fn run_rank_step_eager(
     let mut y_norm = ctx.arena_alloc(&[m_out, h], DType::BF16)?;
     ops::index_select(ctx, &y_norm_full, 0, &sel_ids_dev, &mut y_norm)?;
 
-    // 4. Vocab-Parallel LM Head `[m_out, vocab/TP]` + Local Top-1
+    // 4. Vocab-Parallel LM Head `[m_out, vocab/TP]` + Fused BF16->F32 & Local Argmax
     let v_len = weights.vocab_shard_len as i64;
     let mut logits_bf16 = ctx.arena_alloc(&[m_out, v_len], DType::BF16)?;
     let mut logits_f32 = ctx.arena_alloc(&[m_out, v_len], DType::F32)?;
-    ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
-    ops::cast(ctx, &logits_bf16, &mut logits_f32)?;
-
     let mut top1_val = ctx.arena_alloc(&[m_out, 1], DType::F32)?;
     let mut top1_idx = ctx.arena_alloc(&[m_out, 1], DType::I64)?;
-    ops::topk(ctx, &logits_f32, 1, -1, true, true, &mut top1_val, &mut top1_idx)?;
+    ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
+    ops::dsv41_fused_cast_f32_argmax(
+        ctx,
+        &logits_bf16,
+        &mut logits_f32,
+        &mut top1_val,
+        &mut top1_idx,
+    )?;
 
     ctx.sync()?;
 

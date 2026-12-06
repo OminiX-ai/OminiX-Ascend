@@ -47,10 +47,8 @@ pub struct MhcWeights {
 
 pub struct CompressorWeights {
     pub ratio: usize,
-    /// `[5120, 512]` F32 (ratio==2) or BF16 NZ (ratio==1)
+    /// `[5120, 1024]` F32 merged `[wkv | wgate]` (ratio==2) or `[5120, 512]` BF16 NZ (ratio==1)
     pub wkv: Tensor,
-    /// `[5120, 512]` F32 (only for ratio==2)
-    pub wgate: Option<Tensor>,
     /// `[512]` BF16
     pub norm: Tensor,
 }
@@ -415,14 +413,29 @@ fn load_bf16_linear_nz(
 }
 
 /// Load `[N, K]` F32 (or BF16->F32) transposed to `[K, N]` F32 ND (for ratio==2 C2 compressor).
-fn load_f32_linear_nd(store: &SafeTensorsStore, name: &str, device_id: i32) -> Result<Tensor> {
-    store.with_tensor(name, |meta, bytes| {
+/// Load and column-merge two F32 linear weights `[N, K]` (`wkv` + `wgate`) -> `[K, 2*N]` F32 ND.
+fn load_f32_pair_linear_nd(
+    store: &SafeTensorsStore,
+    name_a: &str,
+    name_b: &str,
+    device_id: i32,
+) -> Result<Tensor> {
+    let (n, k, mut combined) = store.with_tensor(name_a, |meta, bytes| {
         let n = meta.shape[0];
         let k = meta.shape[1];
-        let full = decode_f32_slice(meta, bytes)?;
-        let t = transpose_2d(&full, n, k);
-        Tensor::from_slice(device_id, &[k as i64, n as i64], DType::F32, &t)
-    })
+        let a = decode_f32_slice(meta, bytes)?;
+        Ok((n, k, a))
+    })?;
+    store.with_tensor(name_b, |meta, bytes| {
+        if meta.shape[0] != n || meta.shape[1] != k {
+            bail!("{name_b}: shape mismatch {:?} vs [{n}, {k}]", meta.shape);
+        }
+        let b = decode_f32_slice(meta, bytes)?;
+        combined.extend_from_slice(&b);
+        Ok(())
+    })?;
+    let t = transpose_2d(&combined, 2 * n, k);
+    Tensor::from_slice(device_id, &[k as i64, (2 * n) as i64], DType::F32, &t)
 }
 
 /// Load W8A8_DYNAMIC linear (`weight: I8 [N, K]`, `weight_scale: F32 [N, 1]`),
@@ -1078,20 +1091,19 @@ pub fn load_rank_weights(
         let compressor = if role.is_kv_source {
             let cp = format!("{p}.attn.compressor");
             let wkv = if role.compress_ratio == 2 {
-                load_f32_linear_nd(store, &format!("{cp}.wkv.weight"), ctx.device_id)?
+                load_f32_pair_linear_nd(
+                    store,
+                    &format!("{cp}.wkv.weight"),
+                    &format!("{cp}.wgate.weight"),
+                    ctx.device_id,
+                )?
             } else {
                 load_bf16_linear_nz(store, &format!("{cp}.wkv.weight"), ctx, &mut staging, None, None)?
-            };
-            let wgate = if role.compress_ratio == 2 {
-                Some(load_f32_linear_nd(store, &format!("{cp}.wgate.weight"), ctx.device_id)?)
-            } else {
-                None
             };
             let c_norm = load_bf16_1d(store, &format!("{cp}.norm.weight"), ctx.device_id)?;
             Some(CompressorWeights {
                 ratio: role.compress_ratio,
                 wkv,
-                wgate,
                 norm: c_norm,
             })
         } else {

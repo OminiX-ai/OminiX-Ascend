@@ -296,9 +296,7 @@ pub(crate) struct DsparkGraphBufs {
     pub anchor_tokens: Tensor,     // [b_cap] I32
 
     // Static constants
-    pub pre_mix_init_sp: Tensor,   // [t_local_ep, 4] F32
-    pub vocab_offset_i32: Tensor,  // [b_cap] I32 (= vocab_shard_start)
-    pub step_row_idx: Vec<Tensor>, // k_draft tensors of [b_cap] I32 (= r * k_draft + j)
+    pub pre_mix_init_sp: Tensor, // [t_local_ep, 4] F32
 
     // Fixed-address output written inside AclGraph (`[k_draft, b_cap]` I32)
     pub draft_tokens_out: Tensor,
@@ -310,7 +308,6 @@ impl DsparkGraphBufs {
         b_cap: usize,
         k_draft: usize,
         tp_size: usize,
-        vocab_shard_start: usize,
     ) -> Result<Self> {
         let dev = ctx.device_id;
         let t_tot = b_cap * k_draft;
@@ -323,13 +320,6 @@ impl DsparkGraphBufs {
         let mut pm_h = vec![0.0f32; t_local_ep * 4];
         for i in 0..t_local_ep {
             pm_h[i * 4] = 1.0;
-        }
-        let voff_h = vec![vocab_shard_start as i32; b_cap];
-
-        let mut step_row_idx = Vec::with_capacity(k_draft);
-        for j in 0..k_draft {
-            let rows: Vec<i32> = (0..b_cap).map(|r| (r * k_draft + j) as i32).collect();
-            step_row_idx.push(Tensor::from_slice(dev, &[bc], DType::I32, &rows)?);
         }
 
         Ok(Self {
@@ -349,8 +339,6 @@ impl DsparkGraphBufs {
             smla_meta: Tensor::zeros(ctx, &[1024], DType::I32)?,
             anchor_tokens: Tensor::zeros(ctx, &[bc], DType::I32)?,
             pre_mix_init_sp: Tensor::from_slice(dev, &[tl, 4], DType::F32, &pm_h)?,
-            vocab_offset_i32: Tensor::from_slice(dev, &[bc], DType::I32, &voff_h)?,
-            step_row_idx,
             draft_tokens_out: Tensor::zeros(ctx, &[k_draft as i64, bc], DType::I32)?,
         })
     }
@@ -733,11 +721,7 @@ fn run_dspark_draft_graph_body(
     let m_rank = tc.dspark_markov_rank as i64; // 256
     let mut m_emb = ctx.arena_alloc(&[bc, m_rank], DType::BF16)?;
     let mut m_bias = ctx.arena_alloc(&[bc, v_len], DType::BF16)?;
-    let mut step_bf16 = ctx.arena_alloc(&[bc, v_len], DType::BF16)?;
-    let mut step_f32 = ctx.arena_alloc(&[bc, v_len], DType::F32)?;
-    let mut local_val_2d = ctx.arena_alloc(&[bc, 1], DType::F32)?;
-    let mut local_idx_i64_2d = ctx.arena_alloc(&[bc, 1], DType::I64)?;
-    let mut local_idx_i32 = ctx.arena_alloc(&[bc], DType::I32)?;
+    let mut local_val_1d = ctx.arena_alloc(&[bc], DType::F32)?;
     let mut global_idx_i32 = ctx.arena_alloc(&[bc], DType::I32)?;
     let vals_tp_b = ctx.arena_alloc(&[tp_size as i64, bc], DType::F32)?;
     let ids_tp_b = ctx.arena_alloc(&[tp_size as i64, bc], DType::I32)?;
@@ -748,24 +732,16 @@ fn run_dspark_draft_graph_body(
     for j in 0..k_draft {
         ops::embedding(ctx, &dspark.markov_embed, &prev_tok, &mut m_emb)?;
         ops::matmul(ctx, &m_emb, &dspark.markov_head_nz, &mut m_bias)?;
-        ops::index_select(ctx, &base_logits_bf16, 0, &gbuf.step_row_idx[j], &mut step_bf16)?;
-        ops::inplace_add(ctx, &mut step_bf16, &m_bias, 1.0)?;
-        ops::cast(ctx, &step_bf16, &mut step_f32)?;
-
-        ops::topk(
+        ops::dsv41_fused_markov_local_argmax(
             ctx,
-            &step_f32,
-            1,
-            -1,
-            true,
-            true,
-            &mut local_val_2d,
-            &mut local_idx_i64_2d,
+            &base_logits_bf16,
+            &m_bias,
+            &mut local_val_1d,
+            &mut global_idx_i32,
+            k_draft,
+            j,
+            weights.vocab_shard_start,
         )?;
-        let local_val_1d = local_val_2d.borrowed_view(&[bc]);
-        let local_idx_i64_1d = local_idx_i64_2d.borrowed_view(&[bc]);
-        ops::cast(ctx, &local_idx_i64_1d, &mut local_idx_i32)?;
-        ops::add_i32(ctx, &local_idx_i32, &gbuf.vocab_offset_i32, &mut global_idx_i32)?;
 
         tp_comm.all_gather(
             local_val_1d.buf.ptr,
@@ -869,7 +845,7 @@ pub(crate) fn run_rank_dspark_propose(
     // 2. Ensure persistent DSpark graph buffers exist for `(b_cap, k_draft)`
     let key = DsparkGraphKey { b_cap, k_draft };
     if !dspark_mgr.bufs.contains_key(&key) {
-        let b = DsparkGraphBufs::new(ctx, b_cap, k_draft, tp_size, weights.vocab_shard_start)?;
+        let b = DsparkGraphBufs::new(ctx, b_cap, k_draft, tp_size)?;
         dspark_mgr.bufs.insert(key, b);
     }
 

@@ -111,6 +111,7 @@ start_server() {
     export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-enp67s0f0}"
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE=AIV
+    export HCCL_DETERMINISTIC="${HCCL_DETERMINISTIC:-true}"
     export HCCL_BUFFSIZE=1400
 
     export DSV41_MODEL_DIR="$MODEL_DIR"

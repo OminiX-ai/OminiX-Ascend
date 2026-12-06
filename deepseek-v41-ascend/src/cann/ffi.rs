@@ -80,6 +80,10 @@ pub const ACL_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 pub const ACL_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 pub const ACL_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
 
+// aclSysParamOpt (from acl_base_rt.h)
+pub const ACL_OPT_DETERMINISTIC: i32 = 0; // 0:disable, 1:deterministic, 2:strong consistency, 3:batch consistency
+pub const ACL_OPT_ENABLE_KERNEL_EARLY_START: i32 = 3;
+
 // aclmdlRICaptureMode
 pub const ACL_MODEL_RI_CAPTURE_MODE_GLOBAL: i32 = 0;
 pub const ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
@@ -123,6 +127,7 @@ extern "C" {
     pub fn aclInit(config_path: *const c_char) -> AclError;
     pub fn aclFinalize() -> AclError;
     pub fn aclGetRecentErrMsg() -> *const c_char;
+    pub fn aclrtSetSysParamOpt(opt: i32, value: i64) -> AclError;
 
     pub fn aclrtGetDeviceCount(count: *mut u32) -> AclError;
     pub fn aclrtSetDevice(device_id: i32) -> AclError;

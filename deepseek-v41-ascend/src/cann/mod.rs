@@ -116,6 +116,7 @@ pub fn init_cann_env() {
         ("ASCEND_AICPU_PATH", cann_home.clone()),
         ("HCCL_OP_EXPANSION_MODE", "AIV".to_string()),
         ("HCCL_INTRA_ROCE_ENABLE", "1".to_string()),
+        ("HCCL_DETERMINISTIC", "true".to_string()),
         ("TASK_QUEUE_ENABLE", "1".to_string()),
         ("ACLNN_CACHE_LIMIT", "100000".to_string()),
     ];
@@ -136,6 +137,19 @@ impl AclRuntime {
         // ACL_ERROR_REPEAT_INITIALIZE = 100002 is harmless
         if rc != ACL_SUCCESS && rc != 100002 {
             check_acl(rc, "aclInit")?;
+        }
+        if let Ok(v) = std::env::var("DSV41_ACL_DET") {
+            if let Ok(val) = v.parse::<i64>() {
+                check_acl(
+                    unsafe { aclrtSetSysParamOpt(ACL_OPT_DETERMINISTIC, val) },
+                    "aclrtSetSysParamOpt(ACL_OPT_DETERMINISTIC)",
+                )?;
+                tracing::info!("CANN ACL_OPT_DETERMINISTIC set to {val}");
+            }
+        }
+        if std::env::var("DSV41_EARLY_START").map(|v| v == "1").unwrap_or(false) {
+            let er = unsafe { aclrtSetSysParamOpt(ACL_OPT_ENABLE_KERNEL_EARLY_START, 1) };
+            tracing::info!("CANN ACL_OPT_ENABLE_KERNEL_EARLY_START=1 -> rc={er}");
         }
         Ok(Self)
     }
@@ -168,6 +182,11 @@ pub struct CustomAivKernels {
     pub fn_rms_norm_bf16_i8: AclrtFuncHandle,
     pub fn_engram_gate: AclrtFuncHandle,
     pub fn_mhc_collapse: AclrtFuncHandle,
+    pub fn_clipped_swiglu_quant_i8: AclrtFuncHandle,
+    pub fn_qli_prep: AclrtFuncHandle,
+    pub fn_c2_pool_norm: AclrtFuncHandle,
+    pub fn_cast_f32_argmax: AclrtFuncHandle,
+    pub fn_markov_local_argmax: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -213,6 +232,11 @@ impl CustomAivKernels {
             fn_rms_norm_bf16_i8: get_fn("dsv41_fused_rms_norm_bf16_i8")?,
             fn_engram_gate: get_fn("dsv41_fused_engram_gate")?,
             fn_mhc_collapse: get_fn("dsv41_fused_mhc_collapse")?,
+            fn_clipped_swiglu_quant_i8: get_fn("dsv41_fused_clipped_swiglu_quant_i8")?,
+            fn_qli_prep: get_fn("dsv41_fused_qli_prep")?,
+            fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
+            fn_cast_f32_argmax: get_fn("dsv41_fused_cast_f32_argmax")?,
+            fn_markov_local_argmax: get_fn("dsv41_fused_markov_local_argmax")?,
         })
     }
 }
@@ -3750,6 +3774,286 @@ pub mod ops {
                 )
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_mhc_collapse)",
+        )
+    }
+
+    /// Custom Ascend C bit-exact `aclnnClippedSwiglu(limit=10.0) + aclnnDynamicQuant(INT8)`
+    /// for all 40 W8A8 shared experts (replaces unclipped `aclnnDequantSwigluQuant`).
+    pub fn dsv41_fused_clipped_swiglu_quant_i8(
+        ctx: &DeviceCtx,
+        x_gu_bf16: &Tensor, // [T, 4608] BF16
+        y_i8_out: &mut Tensor, // [T, 2304] I8
+        y_sc_out: &mut Tensor, // [T] F32
+        limit: f32,
+    ) -> Result<()> {
+        let t = x_gu_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            x_gu: *mut c_void,
+            y_i8: *mut c_void,
+            y_sc: *mut c_void,
+            t: i64,
+            limit_bits: u64,
+        }
+        let mut args = Args {
+            x_gu: x_gu_bf16.buf.ptr,
+            y_i8: y_i8_out.buf.ptr,
+            y_sc: y_sc_out.buf.ptr,
+            t,
+            limit_bits: limit.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_clipped_swiglu_quant_i8,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_clipped_swiglu_quant_i8)",
+        )
+    }
+
+    /// Custom Ascend C fused QLI indexer prep (replaces 10-14 ops/layer across 8 QLI layers):
+    /// interleaved partial RoPE + per-head dynamic INT8 quant + F16 scale + iw scaling + optional 64-head zero-pad!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_qli_prep(
+        ctx: &DeviceCtx,
+        iq_bf16: &Tensor,       // [T, 32, 128] BF16
+        cos_f32: &Tensor,       // [T, 64] or [T, 1, 1, 64] F32
+        sin_f32: &Tensor,       // [T, 64] or [T, 1, 1, 64] F32
+        iw_bf16: &Tensor,       // [T, 32] BF16
+        iq_i8_out: &mut Tensor, // [T, 32|64, 128] I8
+        iq_sc_f16_out: &mut Tensor, // [T, 32|64] F16
+        iw_f16_out: &mut Tensor,    // [T, 32|64] F16
+        pad_to_64: bool,
+        iw_scale: f32,
+    ) -> Result<()> {
+        let t = iq_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            iq: *mut c_void,
+            cos: *mut c_void,
+            sin: *mut c_void,
+            iw: *mut c_void,
+            o_iq: *mut c_void,
+            o_sc: *mut c_void,
+            o_iw: *mut c_void,
+            t: i64,
+            pad64: i64,
+            iw_scale_bits: u64,
+        }
+        let mut args = Args {
+            iq: iq_bf16.buf.ptr,
+            cos: cos_f32.buf.ptr,
+            sin: sin_f32.buf.ptr,
+            iw: iw_bf16.buf.ptr,
+            o_iq: iq_i8_out.buf.ptr,
+            o_sc: iq_sc_f16_out.buf.ptr,
+            o_iw: iw_f16_out.buf.ptr,
+            t,
+            pad64: if pad_to_64 { 1 } else { 0 },
+            iw_scale_bits: iw_scale.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_qli_prep,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_qli_prep)",
+        )
+    }
+
+    /// Custom Ascend C fused C2 compressor carry-gather + sigmoid gated pool + RMSNorm (replaces 14 ops/layer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_c2_pool_norm(
+        ctx: &DeviceCtx,
+        c_kvg_f32: &Tensor,    // [T, 1024] F32
+        carry_kv_f32: &Tensor, // [C, 512] F32
+        carry_g_f32: &Tensor,  // [C, 512] F32
+        read_idx_i32: &Tensor, // [T] I32
+        norm_w_bf16: &Tensor,  // [512] BF16
+        step_kv_opt: Option<&mut Tensor>,
+        step_g_opt: Option<&mut Tensor>,
+        latent_out: &mut Tensor, // [T, 512] BF16
+        cat_mode: bool,
+        eps: f32,
+    ) -> Result<()> {
+        let t = c_kvg_f32.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            c_kvg: *mut c_void,
+            carry_kv: *mut c_void,
+            carry_g: *mut c_void,
+            read_idx: *mut c_void,
+            norm_w: *mut c_void,
+            step_kv: *mut c_void,
+            step_g: *mut c_void,
+            latent: *mut c_void,
+            t: i64,
+            cat_mode: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            c_kvg: c_kvg_f32.buf.ptr,
+            carry_kv: carry_kv_f32.buf.ptr,
+            carry_g: carry_g_f32.buf.ptr,
+            read_idx: read_idx_i32.buf.ptr,
+            norm_w: norm_w_bf16.buf.ptr,
+            step_kv: step_kv_opt.map_or(ptr::null_mut(), |x| x.buf.ptr),
+            step_g: step_g_opt.map_or(ptr::null_mut(), |x| x.buf.ptr),
+            latent: latent_out.buf.ptr,
+            t,
+            cat_mode: if cat_mode { 1 } else { 0 },
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_c2_pool_norm,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_c2_pool_norm)",
+        )
+    }
+
+    /// Custom Ascend C single-pass LM-head `BF16 -> F32` cast + local Top-1 Argmax
+    /// (halves LM-head epilogue HBM bandwidth while keeping full `logits_f32_out`).
+    pub fn dsv41_fused_cast_f32_argmax(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,    // [T, V] BF16
+        logits_f32_out: &mut Tensor, // [T, V] F32
+        top1_val_out: &mut Tensor,   // [T, 1] F32
+        top1_idx_i64_out: &mut Tensor, // [T, 1] I64
+    ) -> Result<()> {
+        let t = logits_bf16.shape[0];
+        let v = logits_bf16.shape[1];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits_bf16: *mut c_void,
+            logits_f32: *mut c_void,
+            val: *mut c_void,
+            idx: *mut c_void,
+            t: i64,
+            v: i64,
+        }
+        let mut args = Args {
+            logits_bf16: logits_bf16.buf.ptr,
+            logits_f32: logits_f32_out.buf.ptr,
+            val: top1_val_out.buf.ptr,
+            idx: top1_idx_i64_out.buf.ptr,
+            t,
+            v,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_cast_f32_argmax,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_cast_f32_argmax)",
+        )
+    }
+
+    /// Custom Ascend C fused DSpark Markov step `add(base_logits[r*K+j], m_bias[r]) + local argmax + vocab_offset`
+    /// (replaces 6 ops/step = 30 ops/draft and eliminates all `[B, V] F32` HBM traffic!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_markov_local_argmax(
+        ctx: &DeviceCtx,
+        base_logits_bf16: &Tensor, // [B * K, V] BF16
+        m_bias_bf16: &Tensor,      // [B, V] BF16
+        local_val_out: &mut Tensor,  // [B] F32
+        global_idx_out: &mut Tensor, // [B] I32
+        k_draft: usize,
+        step_j: usize,
+        vocab_offset: usize,
+    ) -> Result<()> {
+        let b = m_bias_bf16.shape[0];
+        let v = m_bias_bf16.shape[1];
+        if b <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            base: *mut c_void,
+            bias: *mut c_void,
+            val: *mut c_void,
+            idx: *mut c_void,
+            b: i64,
+            v: i64,
+            k_draft: i64,
+            step_j: i64,
+            vocab_offset: i64,
+        }
+        let mut args = Args {
+            base: base_logits_bf16.buf.ptr,
+            bias: m_bias_bf16.buf.ptr,
+            val: local_val_out.buf.ptr,
+            idx: global_idx_out.buf.ptr,
+            b,
+            v,
+            k_draft: k_draft as i64,
+            step_j: step_j as i64,
+            vocab_offset: vocab_offset as i64,
+        };
+        let blocks = (b as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_markov_local_argmax,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_markov_local_argmax)",
         )
     }
 
