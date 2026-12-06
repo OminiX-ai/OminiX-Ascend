@@ -2,7 +2,7 @@ use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::config::{ModelConfig, ParallelMode};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
-use crate::model::{apply_partial_rope_inplace, scatter_flat_kv, SharedSync, MAX_GRAPH_BT_COLS};
+use crate::model::{apply_partial_rope_inplace, SharedSync, MAX_GRAPH_BT_COLS};
 use crate::rope::RopeTables;
 use crate::weights::{DsparkLayerWeights, DsparkWeights, RankWeights};
 use anyhow::{Context, Result};
@@ -86,16 +86,20 @@ pub(crate) fn store_dspark_context_kv(
     let sin_4d = sin_2d.borrowed_view(&[t, 1, 1, 64]);
 
     let kv_stage = ctx.arena_alloc(&[t, hd], DType::BF16)?;
-    let mut kv_normed = ctx.arena_alloc(&[t, hd], DType::BF16)?;
-    let mut rstd = ctx.arena_alloc(&[t, 1], DType::F32)?;
 
     for (stage, layer) in dspark.layers.iter().enumerate() {
         let slice_acl = all_kv.slice_last_dim_acl((stage as i64) * hd, hd)?;
         ops::inplace_copy_acl(ctx, &kv_stage.to_acl()?, &slice_acl)?;
-        ops::rms_norm(ctx, &kv_stage, &layer.kv_norm, eps, &mut kv_normed, &mut rstd)?;
-        let mut kv_3d = kv_normed.borrowed_view(&[t, 1, hd]);
-        apply_partial_rope_inplace(ctx, &mut kv_3d, &cos_4d, &sin_4d, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.dspark_kv[stage], swa_slots_dev, &kv_normed)?;
+        ops::dsv41_fused_kv_norm_rope_scatter(
+            ctx,
+            &kv_stage,
+            &layer.kv_norm,
+            &cos_4d,
+            &sin_4d,
+            swa_slots_dev,
+            &mut kv.dspark_kv[stage],
+            eps as f32,
+        )?;
     }
     Ok(())
 }
@@ -114,8 +118,8 @@ pub(crate) fn commit_accepted_c2_carries(
     let m = commits.len() as i64;
     let src_h: Vec<i32> = commits.iter().map(|&(s, _)| s).collect();
     let dst_h: Vec<i32> = commits.iter().map(|&(_, d)| d).collect();
-    let src_dev = ctx.arena_from_slice(&[m], DType::I32, &src_h)?;
-    let dst_dev = ctx.arena_from_slice(&[m, 1], DType::I32, &dst_h)?;
+    let src_dev = ctx.arena_from_slice_async(&[m], DType::I32, &src_h)?;
+    let dst_dev = ctx.arena_from_slice_async(&[m, 1], DType::I32, &dst_h)?;
     let mut sel_kv = ctx.arena_alloc(&[m, 512], DType::F32)?;
     let mut sel_g = ctx.arena_alloc(&[m, 512], DType::F32)?;
     for c2_slot in 0..3 {
@@ -130,7 +134,7 @@ pub(crate) fn commit_accepted_c2_carries(
 /// Zero-Sync BF16 EP8 MoE for DSpark draft layers (`128` experts = `16`/card, `top_k = 3`,
 /// overlapped BF16 `shared_experts` on `aux_stream`, custom Ascend C fused router+pack & unpack+mask).
 #[allow(clippy::too_many_arguments)]
-fn run_dspark_moe_ep8_zerosync(
+fn run_dspark_moe_ep8_zerosync<F>(
     rank: usize,
     ctx: &mut DeviceCtx,
     x_norm_sp: &Tensor, // [t_local, 5120] BF16
@@ -139,7 +143,11 @@ fn run_dspark_moe_ep8_zerosync(
     routed_scaling_factor: f32,
     swiglu_limit: f64,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
-) -> Result<()> {
+    mut aux_tail: F,
+) -> Result<()>
+where
+    F: FnMut(&mut DeviceCtx) -> Result<()>,
+{
     let t_local = x_norm_sp.shape[0];
     let t_ep = t_local * 8;
     let h = 5120i64;
@@ -159,7 +167,8 @@ fn run_dspark_moe_ep8_zerosync(
     ctx.with_aux_stream(|ac| {
         ops::matmul(ac, x_norm_sp, &layer.shared_w13_nz, &mut sh_gu)?;
         ops::clipped_swiglu(ac, &sh_gu, swiglu_limit, &mut sh_act)?;
-        ops::matmul(ac, &sh_act, &layer.shared_w2_nz, &mut shared_out_sp)
+        ops::matmul(ac, &sh_act, &layer.shared_w2_nz, &mut shared_out_sp)?;
+        aux_tail(ac)
     })?;
 
     // 2. Gate projection + Custom Ascend C Fused Router(E=128,K=3) + 32B-aligned BF16 Pack (replaces 11 ops with 1!)
@@ -379,7 +388,6 @@ impl DsparkGraphBufs {
         let k = self.k_draft;
 
         self.h_all_ids.fill(DSPARK_NOISE_TOKEN_ID);
-        self.h_ori_idx.as_mut_slice().fill(-1);
 
         let mut max_seq_len = k as i32;
         for r in 0..self.b_cap {
@@ -399,6 +407,15 @@ impl DsparkGraphBufs {
                 let start_pos = (anchor_pos - window_size).max(0);
                 let visible_len = (seq_len - start_pos).min(DSPARK_ORI_TOPK as i32);
 
+                let base0 = (r * k) * DSPARK_ORI_TOPK;
+                let vlen = visible_len as usize;
+                {
+                    let row0 = &mut self.h_ori_idx.as_mut_slice()[base0..base0 + DSPARK_ORI_TOPK];
+                    for v in 0..vlen {
+                        row0[v] = start_pos + (v as i32);
+                    }
+                    row0[vlen..].fill(-1);
+                }
                 for j in 0..k {
                     let row = r * k + j;
                     let pos = anchor_pos + (j as i32);
@@ -413,9 +430,11 @@ impl DsparkGraphBufs {
                         0
                     };
                     self.h_ori_len[row] = visible_len;
-                    let idx_base = row * DSPARK_ORI_TOPK;
-                    for v in 0..(visible_len as usize) {
-                        self.h_ori_idx[idx_base + v] = start_pos + (v as i32);
+                    if j > 0 {
+                        let idx_base = row * DSPARK_ORI_TOPK;
+                        self.h_ori_idx
+                            .as_mut_slice()
+                            .copy_within(base0..base0 + DSPARK_ORI_TOPK, idx_base);
                     }
                 }
             } else {
@@ -423,15 +442,25 @@ impl DsparkGraphBufs {
                 self.h_anchors[r] = 1;
                 self.h_seq_lens[r] = k as i32;
                 self.h_swa_bt[r * MAX_GRAPH_BT_COLS] = 0;
+                let base0 = (r * k) * DSPARK_ORI_TOPK;
+                {
+                    let row0 = &mut self.h_ori_idx.as_mut_slice()[base0..base0 + DSPARK_ORI_TOPK];
+                    for v in 0..k {
+                        row0[v] = v as i32;
+                    }
+                    row0[k..].fill(-1);
+                }
                 for j in 0..k {
                     let row = r * k + j;
                     self.h_all_ids[row] = if j == 0 { 1 } else { DSPARK_NOISE_TOKEN_ID };
                     self.h_positions[row] = j as i32;
                     self.h_swa_slots[row] = 0;
                     self.h_ori_len[row] = k as i32;
-                    let idx_base = row * DSPARK_ORI_TOPK;
-                    for v in 0..k {
-                        self.h_ori_idx[idx_base + v] = v as i32;
+                    if j > 0 {
+                        let idx_base = row * DSPARK_ORI_TOPK;
+                        self.h_ori_idx
+                            .as_mut_slice()
+                            .copy_within(base0..base0 + DSPARK_ORI_TOPK, idx_base);
                     }
                 }
             }
@@ -547,7 +576,6 @@ fn run_dspark_draft_graph_body(
     // Persistent working buffers below `loop_mark`
     let mut x_in_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut x_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut rstd_sp = ctx.arena_alloc(&[tl, 1], DType::F32)?;
     let mut h_post_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
     let mut h_res_sp = ctx.arena_alloc(&[tl, hc * hc], DType::F32)?;
     let mut hc_bn_sp = ctx.arena_alloc(&[tl, (2 + hc) * hc], DType::F32)?;
@@ -566,39 +594,27 @@ fn run_dspark_draft_graph_body(
     let mut rstd_qa = ctx.arena_alloc(&[tt, 1], DType::F32)?;
     let mut q_flat = ctx.arena_alloc(&[tt, n_local_heads * head_dim], DType::BF16)?;
     let mut kv_raw = ctx.arena_alloc(&[tt, head_dim], DType::BF16)?;
-    let mut kv_normed = ctx.arena_alloc(&[tt, head_dim], DType::BF16)?;
-    let mut rstd_kv = ctx.arena_alloc(&[tt, 1], DType::F32)?;
     let mut attn_out = ctx.arena_alloc(&[tt, n_local_heads, head_dim], DType::BF16)?;
     let mut o_a_3d = ctx.arena_alloc(&[tt, n_local_groups, tc.o_lora_rank as i64], DType::BF16)?;
 
     let loop_mark = ctx.arena_mark();
+    let mut x_norm_ready = false;
 
-    // 2. Run all 3 DSpark BF16 SWA-only layers
+    // 2. Run all 3 DSpark BF16 SWA-only layers (with fused mHC+norm, fused KV norm+RoPE+scatter, and overlapped mhc_pre!)
     for (stage, layer) in dspark.layers.iter().enumerate() {
         ctx.arena_reset_to(loop_mark);
 
-        // 2a. Attention mHC Pre + RMSNorm -> TP AllGather
-        ops::mhc_pre_sinkhorn_v2(
-            ctx,
-            &hidden_sp,
-            &layer.hc_attn.fn_w,
-            &layer.hc_attn.scale,
-            &layer.hc_attn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.attn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
+        // 2a. Attention input collapse + RMSNorm (only on stage 0; stages 1..2 already produced by prev FFN fused post!)
+        if !x_norm_ready {
+            ops::dsv41_fused_mhc_collapse_norm(
+                ctx,
+                &hidden_sp,
+                &pre_mix_sp,
+                &layer.attn_norm,
+                &mut x_norm_sp,
+                eps as f32,
+            )?;
+        }
         tp_comm.all_gather(
             x_norm_sp.buf.ptr,
             x_norm_pad.buf.ptr,
@@ -608,14 +624,20 @@ fn run_dspark_draft_graph_body(
         )?;
         let x_norm = x_norm_pad.borrowed_view(&[tt, h]);
 
-        // 2b. Overlapped SWA KV (`wkv -> kv_norm -> SWA RoPE -> scatter into dspark_kv[stage]`) & BF16 Q
+        // 2b. Overlapped SWA KV (`wkv -> dsv41_fused_kv_norm_rope_scatter`) & BF16 Q
         ctx.fork_aux()?;
         ctx.with_aux_stream(|ac| {
             ops::matmul(ac, &x_norm, &layer.wkv_nz, &mut kv_raw)?;
-            ops::rms_norm(ac, &kv_raw, &layer.kv_norm, eps, &mut kv_normed, &mut rstd_kv)?;
-            let mut kv_3d = kv_normed.borrowed_view(&[tt, 1, head_dim]);
-            apply_partial_rope_inplace(ac, &mut kv_3d, &swa_cos, &swa_sin, head_dim - 64)?;
-            scatter_flat_kv(ac, &mut kv.dspark_kv[stage], &gbuf.swa_slots, &kv_normed)
+            ops::dsv41_fused_kv_norm_rope_scatter(
+                ac,
+                &kv_raw,
+                &layer.kv_norm,
+                &swa_cos,
+                &swa_sin,
+                &gbuf.swa_slots,
+                &mut kv.dspark_kv[stage],
+                eps as f32,
+            )
         })?;
 
         ops::matmul(ctx, &x_norm, &layer.wq_a_nz, &mut q_a)?;
@@ -625,6 +647,31 @@ fn run_dspark_draft_graph_body(
         let mut q_3d = q_flat.borrowed_view(&[tt, n_local_heads, head_dim]);
         apply_partial_rope_inplace(ctx, &mut q_3d, &swa_cos, &swa_sin, head_dim - 64)?;
         ctx.join_aux()?;
+
+        // Overlap Attention `mhc_pre_sinkhorn_v2` on `aux_stream` concurrently with SMLA + InvRoPE + wo_a + wo_b + TP_RS!
+        ctx.fork_aux()?;
+        ctx.with_aux_stream(|ac| {
+            ops::mhc_pre_sinkhorn_v2(
+                ac,
+                &hidden_sp,
+                &layer.hc_attn.fn_w,
+                &layer.hc_attn.scale,
+                &layer.hc_attn.base,
+                Some(&pre_mix_sp),
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+                eps,
+                &mut x_in_sp,
+                &mut h_post_sp,
+                &mut h_res_sp,
+                &mut next_pre_sp,
+                &mut hc_bn_sp,
+                &mut inv_rms_sp,
+                &mut sum_out_sp,
+                &mut norm_out_sp,
+            )
+        })?;
 
         // 2c. Non-causal bidirectional SWA Attention via logical `ori_sparse_indices`
         ops::sparse_flash_mla_dspark(
@@ -672,34 +719,24 @@ fn run_dspark_draft_graph_body(
             ctx.stream,
         )?;
 
-        // 2e. Attention mHC Post
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &o_b_sp, &h_post_sp, &mut hidden_next_sp)?;
+        // 2e+2f. Join Attention `mhc_pre_sinkhorn_v2`, then fused Attn mhc_post + FFN collapse + FFN norm!
+        ctx.join_aux()?;
+        ops::dsv41_fused_mhc_post_collapse_norm(
+            ctx,
+            &hidden_sp,
+            &h_res_sp,
+            &o_b_sp,
+            &h_post_sp,
+            &next_pre_sp,
+            &layer.ffn_norm,
+            &mut hidden_next_sp,
+            &mut x_norm_sp,
+            None,
+            eps as f32,
+        )?;
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
-        // 2f. FFN mHC Pre + RMSNorm + Zero-Sync BF16 EP8 MoE (16 experts/card, top_k=3)
-        ops::mhc_pre_sinkhorn_v2(
-            ctx,
-            &hidden_sp,
-            &layer.hc_ffn.fn_w,
-            &layer.hc_ffn.scale,
-            &layer.hc_ffn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.ffn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
         run_dspark_moe_ep8_zerosync(
             rank,
             ctx,
@@ -709,26 +746,59 @@ fn run_dspark_draft_graph_body(
             tc.routed_scaling_factor as f32,
             tc.swiglu_limit,
             &mut ffn_out_sp,
+            |ac| {
+                ops::mhc_pre_sinkhorn_v2(
+                    ac,
+                    &hidden_sp,
+                    &layer.hc_ffn.fn_w,
+                    &layer.hc_ffn.scale,
+                    &layer.hc_ffn.base,
+                    Some(&pre_mix_sp),
+                    hc,
+                    sinkhorn_iters,
+                    hc_eps,
+                    eps,
+                    &mut x_in_sp,
+                    &mut h_post_sp,
+                    &mut h_res_sp,
+                    &mut next_pre_sp,
+                    &mut hc_bn_sp,
+                    &mut inv_rms_sp,
+                    &mut sum_out_sp,
+                    &mut norm_out_sp,
+                )
+            },
         )?;
 
-        // 2g. FFN mHC Post
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)?;
+        // 2g. Fused FFN mhc_post + next stage attn collapse + norm (or final `dspark.norm` on last stage!)
+        let next_gamma = if stage + 1 < dspark.layers.len() {
+            &dspark.layers[stage + 1].attn_norm
+        } else {
+            &dspark.norm
+        };
+        ops::dsv41_fused_mhc_post_collapse_norm(
+            ctx,
+            &hidden_sp,
+            &h_res_sp,
+            &ffn_out_sp,
+            &h_post_sp,
+            &next_pre_sp,
+            next_gamma,
+            &mut hidden_next_sp,
+            &mut x_norm_sp,
+            None,
+            eps as f32,
+        )?;
+        x_norm_ready = true;
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
     }
 
-    // 3. Final Delayed mHC Collapse (custom Ascend C) + DSpark Norm -> TP AllGather -> `[tt, 5120]`
+    // 3. Final Delayed mHC Collapse + DSpark Norm already produced in `x_norm_sp` by last stage's fused mHC post!
     ctx.arena_reset_to(loop_mark);
-    let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
-    ops::rms_norm(ctx, &y_bf16, &dspark.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
-
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
     tp_comm.all_gather(
-        y_norm_sp.buf.ptr,
+        x_norm_sp.buf.ptr,
         y_norm_pad.buf.ptr,
         (tl * h) as u64,
         DType::BF16,
@@ -853,6 +923,7 @@ pub(crate) fn run_rank_dspark_propose(
     // 1. Eagerly commit accepted target context KV & accepted even C2 carries (on eager arena, < 0.3 ms!)
     ctx.set_use_graph_arena(false);
     ctx.arena_reset_to(0);
+    ctx.reset_eager_pinned();
     if !req.is_dummy && !req.c2_carry_commits.is_empty() {
         if let (Some(skv), Some(sg)) = (last_c2_step_kv, last_c2_step_gate) {
             commit_accepted_c2_carries(ctx, skv, sg, &req.c2_carry_commits, kv)?;

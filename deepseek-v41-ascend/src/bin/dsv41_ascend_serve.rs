@@ -74,8 +74,8 @@ async fn main() -> Result<()> {
                 (8, max_spec_k.min(5)),
                 (12, max_spec_k.min(5)),
                 (16, max_spec_k.min(5)),
-                (24, max_spec_k.min(5)),
-                (32, max_spec_k.min(5)),
+                (24, max_spec_k.min(4)),
+                (32, max_spec_k.min(3)),
             ]
             .into_iter()
             .filter(|&(b, k)| b <= max_seqs_per_dp && k > 0)

@@ -22,9 +22,10 @@ const DECODE_BUCKETS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
 /// Fixed block-table width inside captured decode graphs (`1024 * 128 = 131,072` tokens = full 131K context!).
 pub(crate) const MAX_GRAPH_BT_COLS: usize = 1024;
 /// Maximum global EP8 tokens (`8 * t_local_ep`) for eager zero-sync AllGather+MoeInitRoutingV3+ReduceScatter MoE.
-/// Captured decode/verify `AclGraph`s always use zero-sync directly; eager prefills above this threshold
-/// use `AlltoAllV` so large chunks avoid 8x padded MoE work (17x faster TTFT!).
-const ZEROSYNC_MOE_MAX_T_EP: usize = 128;
+/// Hardware-measured on 8× Ascend 910B1 (`dsv41-ascend-smoke --sw-mc2-bench`): ZeroSync beats `AlltoAllV`
+/// (which requires 40 host syncs + D2H count exchanges) by -8.0 to -21.5 ms all the way up to `t_ep = 2048`
+/// (`DP2_t = 1024`, `TP8_t = 2048`) while using only ~310 MiB of the 1.5 GiB eager arena!
+const ZEROSYNC_MOE_MAX_T_EP: usize = 2048;
 
 /// Pin each NPU worker thread to a dedicated core on its exact Atlas 800T A2 PCIe NUMA node
 /// (verified via `npu-smi info -t board` + `/sys/bus/pci/devices/*/numa_node`):
@@ -393,6 +394,10 @@ pub struct DeepSeekV41Engine {
     pub max_seqs: usize,
     cmd: Arc<CmdChannel>,
     sync: Arc<SharedSync>,
+    /// Retained read-only weight shard `mmap`s (0 open FDs, 0 anonymous RAM): keeping them mapped
+    /// until process exit eliminates BOTH ~21s of synchronous boot `munmap` TLB shootdowns AND
+    /// any background `mm->mmap_lock` stalls on first-request Engram page faults!
+    _retained_shards: Vec<Arc<crate::safetensors::MmapShard>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     _runtime: AclRuntime,
 }
@@ -507,6 +512,7 @@ impl DeepSeekV41Engine {
                 .spawn(move || {
                     pin_thread_to_numa_node(rank);
                     let init_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, KvCachePool)> {
+                        let t_r0 = Instant::now();
                         // 256 MiB persistent workspace prevents workspace reallocation during AclGraph capture!
                         let mut ctx = DeviceCtx::new(rank as i32, 256 * 1024 * 1024)?;
                         let weights = load_rank_weights(
@@ -518,9 +524,14 @@ impl DeepSeekV41Engine {
                             load_mtp,
                             &mut ctx,
                         )?;
+                        drop(store_c);
+                        let dt_weights = t_r0.elapsed().as_secs_f64();
+                        let t_arena = Instant::now();
                         let rope = RopeTables::build(rank as i32, &cfg_c.text_config, 131_072)?;
                         ctx.init_arena(1536 * 1024 * 1024)?; // 1.5 GiB eager bump arena
                         ctx.init_graph_arena(512 * 1024 * 1024)?; // 512 MiB static AclGraph scratch arena (supports TBO!)
+                        let dt_arena = t_arena.elapsed().as_secs_f64();
+                        let t_aicpu = Instant::now();
                         // Warm up BOTH HCCL communicators AND register all 3 custom AICPU metadata kernels
                         // (SMLA + QLI + QSLI share one `.so` that must register serially once per device!).
                         {
@@ -559,6 +570,8 @@ impl DeepSeekV41Engine {
                             ctx.sync()?;
                             ctx.arena_reset_to(0);
                         }
+                        let dt_aicpu = t_aicpu.elapsed().as_secs_f64();
+                        let t_bar = Instant::now();
                         sync_c.barrier_all.wait();
                         {
                             let s1 = ctx.arena_zeros(&[16], DType::BF16)?;
@@ -571,6 +584,8 @@ impl DeepSeekV41Engine {
                             ctx.sync()?;
                             ctx.arena_reset_to(0);
                         }
+                        let dt_hccl_warm = t_bar.elapsed().as_secs_f64();
+                        let t_kv = Instant::now();
                         let (free_b, _) = ctx.mem_info()?;
                         let (rec_swa, rec_long) = KvCachePool::recommend_blocks(
                             free_b,
@@ -586,6 +601,12 @@ impl DeepSeekV41Engine {
                             max_seqs,
                             load_mtp,
                         )?;
+                        if rank == 0 {
+                            tracing::info!(
+                                "NPU 0 init breakdown: weights={dt_weights:.2}s arena={dt_arena:.2}s aicpu_reg={dt_aicpu:.2}s hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s",
+                                t_kv.elapsed().as_secs_f64()
+                            );
+                        }
                         Ok((ctx, weights, rope, kv))
                     })();
 
@@ -638,10 +659,12 @@ impl DeepSeekV41Engine {
                 num_kv_blocks = num_kv_blocks.min(nb);
             }
         }
-        store.drop_non_engram_shards();
+        let retained_shards = store.take_all_shards();
+        drop(store);
         tracing::info!(
-            "DeepSeekV41Engine ready in {:.2}s | KV blocks/DP={} ({} tokens/DP)",
+            "DeepSeekV41Engine ready in {:.2}s (retained {} zero-FD shard mmaps) | KV blocks/DP={} ({} tokens/DP)",
             t0.elapsed().as_secs_f64(),
+            retained_shards.len(),
             num_kv_blocks,
             num_kv_blocks * KV_BLOCK_SIZE
         );
@@ -656,6 +679,7 @@ impl DeepSeekV41Engine {
             max_seqs,
             cmd,
             sync,
+            _retained_shards: retained_shards,
             workers,
             _runtime: runtime,
         })
@@ -2113,17 +2137,21 @@ fn run_compressor_decode_static(
 /// - `aux_stream` concurrent W8A8 `shared_experts` with bit-exact `dsv41_fused_clipped_swiglu_quant_i8(10.0)`
 /// ZERO `ctx.sync()`, ZERO D2H, ZERO CPU barrier, ZERO extra TP AllGather, 100% `AclGraph`-capturable!
 #[allow(clippy::too_many_arguments)]
-fn run_moe_ep8_zerosync(
+fn run_moe_ep8_zerosync<F>(
     rank: usize,
     ctx: &mut DeviceCtx,
-    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_rms_norm_bf16_i8)
-    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_rms_norm_bf16_i8)
-    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_rms_norm_bf16_i8)
+    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_mhc_post_collapse_norm)
+    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_mhc_post_collapse_norm)
+    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_mhc_post_collapse_norm)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
     routed_scaling_factor: f32,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
-) -> Result<()> {
+    mut aux_tail: F,
+) -> Result<()>
+where
+    F: FnMut(&mut DeviceCtx) -> Result<()>,
+{
     let t_local = x_norm_sp.shape[0];
     let t_ep = t_local * 8;
     let h = 5120i64;
@@ -2157,7 +2185,10 @@ fn run_moe_ep8_zerosync(
             &sh_sc,
             &layer.shared_experts.w2.weight_scale,
             &mut shared_out_sp,
-        )
+        )?;
+        // Run independent FFN `mhc_pre_sinkhorn_v2` right after `shared_experts` on `aux_stream`,
+        // 100% overlapped with Routed W4A8 MoE + EP8 ReduceScatter on `main_stream`!
+        aux_tail(ac)
     })?;
 
     // 2. Gate projection + Custom Ascend C Fused Router + 64B-aligned EP8 Pack (replaces 11 ops with 1!)
@@ -2569,7 +2600,6 @@ fn run_decode_graph_body(
     let mut x_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut x_i8_sp = ctx.arena_alloc(&[tl, h], DType::I8)?;
     let mut x_sc_sp = ctx.arena_alloc(&[tl], DType::F32)?;
-    let mut rstd_sp = ctx.arena_alloc(&[tl, 1], DType::F32)?;
     let mut h_post_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
     let mut h_res_sp = ctx.arena_alloc(&[tl, hc * hc], DType::F32)?;
     let mut hc_bn_sp = ctx.arena_alloc(&[tl, (2 + hc) * hc], DType::F32)?;
@@ -2588,8 +2618,6 @@ fn run_decode_graph_body(
     let mut qr_sc = ctx.arena_alloc(&[bc], DType::F32)?;
     let mut q_flat = ctx.arena_alloc(&[bc, n_local_heads * head_dim], DType::BF16)?;
     let mut kv_raw = ctx.arena_alloc(&[bc, head_dim], DType::BF16)?;
-    let mut kv_normed = ctx.arena_alloc(&[bc, head_dim], DType::BF16)?;
-    let mut rstd_kv = ctx.arena_alloc(&[bc, 1], DType::F32)?;
     let mut attn_out = ctx.arena_alloc(&[bc, n_local_heads, head_dim], DType::BF16)?;
     let mut o_a_3d = ctx.arena_alloc(&[bc, n_local_groups, tc.o_lora_rank as i64], DType::BF16)?;
 
@@ -2605,6 +2633,7 @@ fn run_decode_graph_body(
     };
 
     let loop_mark = ctx.arena_mark();
+    let mut x_norm_ready = false;
 
     // 2. All 40 layers (stream-ordered scratch reset to `loop_mark` every layer -> < 50 MiB total!)
     for (layer_idx, layer) in weights.layers.iter().enumerate() {
@@ -2632,30 +2661,22 @@ fn run_decode_graph_body(
                 layer,
                 eps,
             )?;
+            x_norm_ready = false;
         }
 
-        // 2b. Attention mHC Pre + RMSNorm on SP rows `[tl]` -> TP AllGather -> `[bc, 5120]`
-        ops::mhc_pre_sinkhorn_v2(
-            ctx,
-            &hidden_sp,
-            &layer.hc_attn.fn_w,
-            &layer.hc_attn.scale,
-            &layer.hc_attn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.attn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
+        // 2b. Attention input collapse + RMSNorm (already produced by prev FFN fused mhc_post_collapse_norm
+        //     on all 37 non-Engram layers; only needed on Layers 0, 1, 14!) -> TP AllGather -> `[bc, 5120]`!
+        //     `mhc_pre_sinkhorn_v2(hc_attn)` runs 100% overlapped on `aux_stream` during SMLA + TP_RS below!
+        if !x_norm_ready {
+            ops::dsv41_fused_mhc_collapse_norm(
+                ctx,
+                &hidden_sp,
+                &pre_mix_sp,
+                &layer.attn_norm,
+                &mut x_norm_sp,
+                eps as f32,
+            )?;
+        }
 
         tp_comm.all_gather(
             x_norm_sp.buf.ptr,
@@ -2666,22 +2687,28 @@ fn run_decode_graph_body(
         )?;
         let x_norm = x_norm_pad.borrowed_view(&[bc, h]);
 
-        // 2c. Q & SWA KV projections (overlapped across `main_stream` + `aux_stream`, fused `rms_norm_dynamic_quant`!)
+        // 2c. Q & SWA KV projections (overlapped across `main_stream` + `aux_stream`, single-launch KV norm+RoPE+scatter!)
         let (cos_cur, sin_cur, nsin_cur) = if role.compress_ratio > 0 {
             (&yarn_cos, &yarn_sin, &yarn_neg_sin)
         } else {
             (&swa_cos, &swa_sin, &swa_neg_sin)
         };
 
-        // Fork `aux_stream` for SWA KV (`wkv -> kv_norm -> RoPE -> scatter`) AND C1/C2 Compressor
+        // Fork `aux_stream` for SWA KV (`wkv -> dsv41_fused_kv_norm_rope_scatter`) AND C1/C2 Compressor
         // (on KV-source layers 2, 8, 14, 20) CONCURRENTLY with Q projections (`wq_a -> wq_b -> RoPE`)!
         ctx.fork_aux()?;
         ctx.with_aux_stream(|ac| {
             ops::matmul(ac, &x_norm, &layer.wkv_nz, &mut kv_raw)?;
-            ops::rms_norm(ac, &kv_raw, &layer.kv_norm, eps, &mut kv_normed, &mut rstd_kv)?;
-            let mut kv_3d = kv_normed.borrowed_view(&[bc, 1, head_dim]);
-            apply_partial_rope_inplace(ac, &mut kv_3d, cos_cur, sin_cur, head_dim - 64)?;
-            scatter_flat_kv(ac, &mut kv.swa_kv[layer_idx], &gbuf.swa_slots, &kv_normed)?;
+            ops::dsv41_fused_kv_norm_rope_scatter(
+                ac,
+                &kv_raw,
+                &layer.kv_norm,
+                cos_cur,
+                sin_cur,
+                &gbuf.swa_slots,
+                &mut kv.swa_kv[layer_idx],
+                eps as f32,
+            )?;
             if role.is_kv_source {
                 run_compressor_decode_static(
                     ac,
@@ -2712,6 +2739,32 @@ fn run_decode_graph_body(
         let mut q_3d = q_flat.borrowed_view(&[bc, n_local_heads, head_dim]);
         apply_partial_rope_inplace(ctx, &mut q_3d, cos_cur, sin_cur, head_dim - 64)?;
         ctx.join_aux()?;
+
+        // Fork `aux_stream` for Attention `mhc_pre_sinkhorn_v2` (computes h_post, h_res, next_pre)
+        // 100% OVERLAPPED with QLI + SMLA + InvRoPE + wo_a + wo_b + TP_RS on `main_stream`!
+        ctx.fork_aux()?;
+        ctx.with_aux_stream(|ac| {
+            ops::mhc_pre_sinkhorn_v2(
+                ac,
+                &hidden_sp,
+                &layer.hc_attn.fn_w,
+                &layer.hc_attn.scale,
+                &layer.hc_attn.base,
+                Some(&pre_mix_sp),
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+                eps,
+                &mut x_in_sp,
+                &mut h_post_sp,
+                &mut h_res_sp,
+                &mut next_pre_sp,
+                &mut hc_bn_sp,
+                &mut inv_rms_sp,
+                &mut sum_out_sp,
+                &mut norm_out_sp,
+            )
+        })?;
 
         // 2e. Sparse index selection
         let active_cmp_indices: Option<&Tensor> = if role.compress_ratio == 0 {
@@ -3022,44 +3075,26 @@ fn run_decode_graph_body(
             ctx.stream,
         )?;
 
-        // 2i. Attention mHC Post on SP rows `[tl]`
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &o_b_sp, &h_post_sp, &mut hidden_next_sp)?;
+        // 2i+2j. Join Attention `mhc_pre_sinkhorn_v2` on `aux_stream`, then run SINGLE-PASS fused
+        //        `mhc_post(attn) + collapse(next_pre) + ffn_rms_norm + dynamic_quant(I8)`!
+        ctx.join_aux()?;
+        ops::dsv41_fused_mhc_post_collapse_norm(
+            ctx,
+            &hidden_sp,
+            &h_res_sp,
+            &o_b_sp,
+            &h_post_sp,
+            &next_pre_sp,
+            &layer.ffn_norm,
+            &mut hidden_next_sp,
+            &mut x_norm_sp,
+            Some((&mut x_i8_sp, &mut x_sc_sp)),
+            eps as f32,
+        )?;
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
-        // 2j. FFN mHC Pre + RMSNorm on SP rows `[tl]`
-        ops::mhc_pre_sinkhorn_v2(
-            ctx,
-            &hidden_sp,
-            &layer.hc_ffn.fn_w,
-            &layer.hc_ffn.scale,
-            &layer.hc_ffn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )?;
-        ops::dsv41_fused_rms_norm_bf16_i8(
-            ctx,
-            &x_in_sp,
-            &layer.ffn_norm,
-            &mut x_norm_sp,
-            &mut x_i8_sp,
-            &mut x_sc_sp,
-            eps as f32,
-        )?;
-
-        // 2k. Zero-Sync EP8 MoE (Fused Router+Pack + AllGather I8 + Unpack+Mask + W4A8 GMM1/2 + ReduceScatter BF16)
+        // 2k. Zero-Sync EP8 MoE (with FFN `mhc_pre_sinkhorn_v2` overlapped on `aux_stream` right after `shared_experts`!)
         run_moe_ep8_zerosync(
             rank,
             ctx,
@@ -3070,11 +3105,68 @@ fn run_decode_graph_body(
             ep_comm,
             tc.routed_scaling_factor as f32,
             &mut ffn_out_sp,
+            |ac| {
+                ops::mhc_pre_sinkhorn_v2(
+                    ac,
+                    &hidden_sp,
+                    &layer.hc_ffn.fn_w,
+                    &layer.hc_ffn.scale,
+                    &layer.hc_ffn.base,
+                    Some(&pre_mix_sp),
+                    hc,
+                    sinkhorn_iters,
+                    hc_eps,
+                    eps,
+                    &mut x_in_sp,
+                    &mut h_post_sp,
+                    &mut h_res_sp,
+                    &mut next_pre_sp,
+                    &mut hc_bn_sp,
+                    &mut inv_rms_sp,
+                    &mut sum_out_sp,
+                    &mut norm_out_sp,
+                )
+            },
         )?;
 
-        // 2l. FFN mHC Post on SP rows `[tl]`
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)?;
+        // 2l. Fused FFN `mhc_post + next-layer attn collapse + next attn_norm` (or final `weights.norm` on L39!)
+        if layer_idx + 1 < weights.layers.len() {
+            if weights.layers[layer_idx + 1].role.engram_slot.is_some() {
+                let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
+                ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)?;
+                x_norm_ready = false;
+            } else {
+                ops::dsv41_fused_mhc_post_collapse_norm(
+                    ctx,
+                    &hidden_sp,
+                    &h_res_sp,
+                    &ffn_out_sp,
+                    &h_post_sp,
+                    &next_pre_sp,
+                    &weights.layers[layer_idx + 1].attn_norm,
+                    &mut hidden_next_sp,
+                    &mut x_norm_sp,
+                    None,
+                    eps as f32,
+                )?;
+                x_norm_ready = true;
+            }
+        } else {
+            ops::dsv41_fused_mhc_post_collapse_norm(
+                ctx,
+                &hidden_sp,
+                &h_res_sp,
+                &ffn_out_sp,
+                &h_post_sp,
+                &next_pre_sp,
+                &weights.norm,
+                &mut hidden_next_sp,
+                &mut x_norm_sp,
+                None,
+                eps as f32,
+            )?;
+            x_norm_ready = true;
+        }
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
     }
@@ -3111,16 +3203,10 @@ fn run_decode_graph_body(
         ctx.arena_reset_to(loop_mark);
     }
 
-    // 4. Final Delayed mHC Collapse (custom Ascend C) + Final RMSNorm on SP rows `[tl]`, then ONE tiny TP AllGather!
-    let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
-    ops::rms_norm(ctx, &y_bf16, &weights.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
-
+    // 4. Final Delayed mHC Collapse + Final RMSNorm already produced in `x_norm_sp` by Layer 39's fused mHC post!
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
     tp_comm.all_gather(
-        y_norm_sp.buf.ptr,
+        x_norm_sp.buf.ptr,
         y_norm_pad.buf.ptr,
         (tl * h) as u64,
         DType::BF16,
@@ -4762,6 +4848,7 @@ fn run_rank_step_eager(
     ctx.set_current()?;
     ctx.set_use_graph_arena(false);
     ctx.arena_reset_to(0);
+    ctx.reset_eager_pinned();
 
     let tc = &cfg.text_config;
     let t = pb.t as i64;
@@ -4807,26 +4894,26 @@ fn run_rank_step_eager(
         }
     }
 
-    let token_ids_sp_dev = ctx.arena_from_slice(&[tl], DType::I32, &token_ids_sp_h)?;
+    let token_ids_sp_dev = ctx.arena_from_slice_async(&[tl], DType::I32, &token_ids_sp_h)?;
     let engram_l1_sp_dev =
-        ctx.arena_from_slice(&[tl, ENGRAM_OUT_DIM as i64], DType::BF16, &eng_l1_sp_h)?;
+        ctx.arena_from_slice_async(&[tl, ENGRAM_OUT_DIM as i64], DType::BF16, &eng_l1_sp_h)?;
     let engram_l14_sp_dev =
-        ctx.arena_from_slice(&[tl, ENGRAM_OUT_DIM as i64], DType::BF16, &eng_l14_sp_h)?;
-    let engram_mask_sp_dev = ctx.arena_from_slice(&[tl, 1, 1], DType::F32, &eng_mask_sp_h)?;
+        ctx.arena_from_slice_async(&[tl, ENGRAM_OUT_DIM as i64], DType::BF16, &eng_l14_sp_h)?;
+    let engram_mask_sp_dev = ctx.arena_from_slice_async(&[tl, 1, 1], DType::F32, &eng_mask_sp_h)?;
 
-    let positions_dev = ctx.arena_from_slice(&[t], DType::I32, &pb.batch.positions)?;
-    let cu_seqlens_q_dev = ctx.arena_from_slice(&[b + 1], DType::I32, &pb.batch.cu_seqlens_q)?;
-    let swa_seq_lens_dev = ctx.arena_from_slice(&[b], DType::I32, &pb.batch.seq_lens)?;
-    let swa_bt_dev = ctx.arena_from_slice(
+    let positions_dev = ctx.arena_from_slice_async(&[t], DType::I32, &pb.batch.positions)?;
+    let cu_seqlens_q_dev = ctx.arena_from_slice_async(&[b + 1], DType::I32, &pb.batch.cu_seqlens_q)?;
+    let swa_seq_lens_dev = ctx.arena_from_slice_async(&[b], DType::I32, &pb.batch.seq_lens)?;
+    let swa_bt_dev = ctx.arena_from_slice_async(
         &[b, pb.swa_bt_cols as i64],
         DType::I32,
         &pb.swa_bt_rect,
     )?;
-    let swa_slots_dev = ctx.arena_from_slice(&[t, 1], DType::I32, &pb.swa_flat_slots)?;
+    let swa_slots_dev = ctx.arena_from_slice_async(&[t, 1], DType::I32, &pb.swa_flat_slots)?;
 
-    let c2_seq_lens_dev = ctx.arena_from_slice(&[b], DType::I32, &pb.c2_seq_lens)?;
-    let c2_residual_dev = ctx.arena_from_slice(&[b], DType::I32, &pb.c2_residual)?;
-    let c2_bt_dev = ctx.arena_from_slice(
+    let c2_seq_lens_dev = ctx.arena_from_slice_async(&[b], DType::I32, &pb.c2_seq_lens)?;
+    let c2_residual_dev = ctx.arena_from_slice_async(&[b], DType::I32, &pb.c2_residual)?;
+    let c2_bt_dev = ctx.arena_from_slice_async(
         &[b, pb.c2_bt_cols as i64],
         DType::I32,
         &pb.c2_bt_rect,
@@ -4849,10 +4936,10 @@ fn run_rank_step_eager(
             }
             let mp = m_pairs as i64;
             (
-                Some(ctx.arena_from_slice(&[mp], DType::I32, &idx0_h)?),
-                Some(ctx.arena_from_slice(&[mp], DType::I32, &idx1_h)?),
-                Some(ctx.arena_from_slice(&[mp, 1], DType::I32, &slots_h)?),
-                Some(ctx.arena_from_slice(&[mp], DType::I32, &rpos_h)?),
+                Some(ctx.arena_from_slice_async(&[mp], DType::I32, &idx0_h)?),
+                Some(ctx.arena_from_slice_async(&[mp], DType::I32, &idx1_h)?),
+                Some(ctx.arena_from_slice_async(&[mp, 1], DType::I32, &slots_h)?),
+                Some(ctx.arena_from_slice_async(&[mp], DType::I32, &rpos_h)?),
             )
         } else {
             (None, None, None, None)
@@ -4863,8 +4950,8 @@ fn run_rank_step_eager(
             let dst_slots: Vec<i32> = pb.c2_carries.iter().map(|&(_, s)| s).collect();
             let mc = m_carry as i64;
             (
-                Some(ctx.arena_from_slice(&[mc], DType::I32, &src_rows)?),
-                Some(ctx.arena_from_slice(&[mc, 1], DType::I32, &dst_slots)?),
+                Some(ctx.arena_from_slice_async(&[mc], DType::I32, &src_rows)?),
+                Some(ctx.arena_from_slice_async(&[mc, 1], DType::I32, &dst_slots)?),
             )
         } else {
             (None, None)
@@ -5034,18 +5121,18 @@ fn run_rank_step_eager(
     let mut shared_cand_len = ctx.arena_zeros(&[t, 1], DType::I32)?;
 
     let short_c2_dev = match &pb.short_c2_indices {
-        Some(v) => Some(ctx.arena_from_slice(&[t, 1, 512], DType::I32, v)?),
+        Some(v) => Some(ctx.arena_from_slice_async(&[t, 1, 512], DType::I32, v)?),
         None => None,
     };
     let short_c1_dev = match &pb.short_c1_indices {
-        Some(v) => Some(ctx.arena_from_slice(&[t, 1, 512], DType::I32, v)?),
+        Some(v) => Some(ctx.arena_from_slice_async(&[t, 1, 512], DType::I32, v)?),
         None => None,
     };
 
     // Upload `logit_token_indices` BEFORE `loop_mark` so ZERO host H2D inside 40 layers!
     let m_out = pb.batch.logit_token_indices.len() as i64;
     let sel_ids_host: Vec<i32> = pb.batch.logit_token_indices.iter().map(|&i| i as i32).collect();
-    let sel_ids_dev = ctx.arena_from_slice(&[m_out], DType::I32, &sel_ids_host)?;
+    let sel_ids_dev = ctx.arena_from_slice_async(&[m_out], DType::I32, &sel_ids_host)?;
 
     // Sequence-parallel Embedding -> `[tl, 4, 5120]` + `pre_mix_sp` `[tl, 4]`
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
@@ -5067,7 +5154,7 @@ fn run_rank_step_eager(
     for i in 0..t_local_ep {
         pre_mix_init[i * 4] = 1.0;
     }
-    let mut pre_mix_sp = ctx.arena_from_slice(&[tl, hc], DType::F32, &pre_mix_init)?;
+    let mut pre_mix_sp = ctx.arena_from_slice_async(&[tl, hc], DType::F32, &pre_mix_init)?;
     let mut next_pre_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
 
     // Persistent working buffers below `loop_mark`
@@ -5075,7 +5162,6 @@ fn run_rank_step_eager(
     let mut x_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut x_i8_sp = ctx.arena_alloc(&[tl, h], DType::I8)?;
     let mut x_sc_sp = ctx.arena_alloc(&[tl], DType::F32)?;
-    let mut rstd_sp = ctx.arena_alloc(&[tl, 1], DType::F32)?;
     let mut h_post_sp = ctx.arena_alloc(&[tl, hc], DType::F32)?;
     let mut h_res_sp = ctx.arena_alloc(&[tl, hc * hc], DType::F32)?;
     let mut hc_bn_sp = ctx.arena_alloc(&[tl, (2 + hc) * hc], DType::F32)?;
@@ -5093,8 +5179,6 @@ fn run_rank_step_eager(
     let mut qr_sc = ctx.arena_alloc(&[t], DType::F32)?;
     let mut q_flat = ctx.arena_alloc(&[t, n_local_heads * head_dim], DType::BF16)?;
     let mut kv_raw = ctx.arena_alloc(&[t, head_dim], DType::BF16)?;
-    let mut kv_normed = ctx.arena_alloc(&[t, head_dim], DType::BF16)?;
-    let mut rstd_kv = ctx.arena_alloc(&[t, 1], DType::F32)?;
     let mut attn_out = ctx.arena_alloc(&[t, n_local_heads, head_dim], DType::BF16)?;
     let mut o_a_3d = ctx.arena_alloc(&[t, n_local_groups, tc.o_lora_rank as i64], DType::BF16)?;
 
@@ -5121,6 +5205,7 @@ fn run_rank_step_eager(
     };
 
     let loop_mark = ctx.arena_mark();
+    let mut x_norm_ready = false;
 
     // 2. Run all 40 DeepSeek-V4.1-Flash layers
     for (layer_idx, layer) in weights.layers.iter().enumerate() {
@@ -5148,30 +5233,19 @@ fn run_rank_step_eager(
                 eps,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} engram"))?;
+            x_norm_ready = false;
         }
 
-        ops::mhc_pre_sinkhorn_v2(
-            ctx,
-            &hidden_sp,
-            &layer.hc_attn.fn_w,
-            &layer.hc_attn.scale,
-            &layer.hc_attn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )
-        .with_context(|| format!("rank {rank} layer {layer_idx} attn mhc_pre"))?;
-        ops::rms_norm(ctx, &x_in_sp, &layer.attn_norm, eps, &mut x_norm_sp, &mut rstd_sp)?;
+        if !x_norm_ready {
+            ops::dsv41_fused_mhc_collapse_norm(
+                ctx,
+                &hidden_sp,
+                &pre_mix_sp,
+                &layer.attn_norm,
+                &mut x_norm_sp,
+                eps as f32,
+            )?;
+        }
 
         tp_comm.all_gather(
             x_norm_sp.buf.ptr,
@@ -5191,10 +5265,16 @@ fn run_rank_step_eager(
         ctx.fork_aux()?;
         ctx.with_aux_stream(|ac| {
             ops::matmul(ac, &x_norm, &layer.wkv_nz, &mut kv_raw)?;
-            ops::rms_norm(ac, &kv_raw, &layer.kv_norm, eps, &mut kv_normed, &mut rstd_kv)?;
-            let mut kv_3d = kv_normed.borrowed_view(&[t, 1, head_dim]);
-            apply_partial_rope_inplace(ac, &mut kv_3d, cos_cur, sin_cur, head_dim - 64)?;
-            scatter_flat_kv(ac, &mut kv.swa_kv[layer_idx], &swa_slots_dev, &kv_normed)
+            ops::dsv41_fused_kv_norm_rope_scatter(
+                ac,
+                &kv_raw,
+                &layer.kv_norm,
+                cos_cur,
+                sin_cur,
+                &swa_slots_dev,
+                &mut kv.swa_kv[layer_idx],
+                eps as f32,
+            )
         })?;
 
         ops::matmul(ctx, &x_norm, &layer.wq_a_nz, &mut q_a)?;
@@ -5211,6 +5291,32 @@ fn run_rank_step_eager(
         let mut q_3d = q_flat.borrowed_view(&[t, n_local_heads, head_dim]);
         apply_partial_rope_inplace(ctx, &mut q_3d, cos_cur, sin_cur, head_dim - 64)?;
         ctx.join_aux()?;
+
+        // Overlap Attention `mhc_pre_sinkhorn_v2` on `aux_stream` concurrently with Compressor + QLI + SMLA + TP_RS!
+        ctx.fork_aux()?;
+        ctx.with_aux_stream(|ac| {
+            ops::mhc_pre_sinkhorn_v2(
+                ac,
+                &hidden_sp,
+                &layer.hc_attn.fn_w,
+                &layer.hc_attn.scale,
+                &layer.hc_attn.base,
+                Some(&pre_mix_sp),
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+                eps,
+                &mut x_in_sp,
+                &mut h_post_sp,
+                &mut h_res_sp,
+                &mut next_pre_sp,
+                &mut hc_bn_sp,
+                &mut inv_rms_sp,
+                &mut sum_out_sp,
+                &mut norm_out_sp,
+            )
+        })
+        .with_context(|| format!("rank {rank} layer {layer_idx} attn mhc_pre"))?;
 
         if role.is_kv_source {
             run_compressor_eager(
@@ -5498,42 +5604,23 @@ fn run_rank_step_eager(
             ctx.stream,
         )?;
 
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &o_b_sp, &h_post_sp, &mut hidden_next_sp)
-            .with_context(|| format!("rank {rank} layer {layer_idx} attn mhc_post"))?;
-        std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
-        std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
-
-        ops::mhc_pre_sinkhorn_v2(
+        ctx.join_aux()?;
+        ops::dsv41_fused_mhc_post_collapse_norm(
             ctx,
             &hidden_sp,
-            &layer.hc_ffn.fn_w,
-            &layer.hc_ffn.scale,
-            &layer.hc_ffn.base,
-            Some(&pre_mix_sp),
-            hc,
-            sinkhorn_iters,
-            hc_eps,
-            eps,
-            &mut x_in_sp,
-            &mut h_post_sp,
-            &mut h_res_sp,
-            &mut next_pre_sp,
-            &mut hc_bn_sp,
-            &mut inv_rms_sp,
-            &mut sum_out_sp,
-            &mut norm_out_sp,
-        )
-        .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_pre"))?;
-        ops::dsv41_fused_rms_norm_bf16_i8(
-            ctx,
-            &x_in_sp,
+            &h_res_sp,
+            &o_b_sp,
+            &h_post_sp,
+            &next_pre_sp,
             &layer.ffn_norm,
+            &mut hidden_next_sp,
             &mut x_norm_sp,
-            &mut x_i8_sp,
-            &mut x_sc_sp,
+            Some((&mut x_i8_sp, &mut x_sc_sp)),
             eps as f32,
-        )?;
+        )
+        .with_context(|| format!("rank {rank} layer {layer_idx} attn fused mhc_post_collapse_norm"))?;
+        std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
+        std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
         if use_zerosync_moe {
             run_moe_ep8_zerosync(
@@ -5546,9 +5633,52 @@ fn run_rank_step_eager(
                 ep_comm,
                 tc.routed_scaling_factor as f32,
                 &mut ffn_out_sp,
+                |ac| {
+                    ops::mhc_pre_sinkhorn_v2(
+                        ac,
+                        &hidden_sp,
+                        &layer.hc_ffn.fn_w,
+                        &layer.hc_ffn.scale,
+                        &layer.hc_ffn.base,
+                        Some(&pre_mix_sp),
+                        hc,
+                        sinkhorn_iters,
+                        hc_eps,
+                        eps,
+                        &mut x_in_sp,
+                        &mut h_post_sp,
+                        &mut h_res_sp,
+                        &mut next_pre_sp,
+                        &mut hc_bn_sp,
+                        &mut inv_rms_sp,
+                        &mut sum_out_sp,
+                        &mut norm_out_sp,
+                    )
+                },
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_zerosync"))?;
         } else {
+            ops::mhc_pre_sinkhorn_v2(
+                ctx,
+                &hidden_sp,
+                &layer.hc_ffn.fn_w,
+                &layer.hc_ffn.scale,
+                &layer.hc_ffn.base,
+                Some(&pre_mix_sp),
+                hc,
+                sinkhorn_iters,
+                hc_eps,
+                eps,
+                &mut x_in_sp,
+                &mut h_post_sp,
+                &mut h_res_sp,
+                &mut next_pre_sp,
+                &mut hc_bn_sp,
+                &mut inv_rms_sp,
+                &mut sum_out_sp,
+                &mut norm_out_sp,
+            )
+            .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_pre"))?;
             run_moe_ep8_alltoallv(
                 rank,
                 ctx,
@@ -5566,9 +5696,46 @@ fn run_rank_step_eager(
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_alltoallv"))?;
         }
 
-        let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
-        ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)
-            .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_post"))?;
+        if layer_idx + 1 < weights.layers.len() {
+            if weights.layers[layer_idx + 1].role.engram_slot.is_some() {
+                let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
+                ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)
+                    .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_post"))?;
+                x_norm_ready = false;
+            } else {
+                ops::dsv41_fused_mhc_post_collapse_norm(
+                    ctx,
+                    &hidden_sp,
+                    &h_res_sp,
+                    &ffn_out_sp,
+                    &h_post_sp,
+                    &next_pre_sp,
+                    &weights.layers[layer_idx + 1].attn_norm,
+                    &mut hidden_next_sp,
+                    &mut x_norm_sp,
+                    None,
+                    eps as f32,
+                )
+                .with_context(|| format!("rank {rank} layer {layer_idx} ffn fused mhc_post_collapse_norm"))?;
+                x_norm_ready = true;
+            }
+        } else {
+            ops::dsv41_fused_mhc_post_collapse_norm(
+                ctx,
+                &hidden_sp,
+                &h_res_sp,
+                &ffn_out_sp,
+                &h_post_sp,
+                &next_pre_sp,
+                &weights.norm,
+                &mut hidden_next_sp,
+                &mut x_norm_sp,
+                None,
+                eps as f32,
+            )
+            .with_context(|| format!("rank {rank} layer {layer_idx} final fused mhc_post_collapse_norm"))?;
+            x_norm_ready = true;
+        }
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
     }
@@ -5605,16 +5772,10 @@ fn run_rank_step_eager(
         ctx.arena_reset_to(loop_mark);
     }
 
-    // 4. Final Delayed mHC Collapse (custom Ascend C) + Final RMSNorm on SP rows `[tl]` -> TP AllGather -> select `m_out` rows
-    let mut y_bf16 = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut y_norm_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mut rstd_f = ctx.arena_alloc(&[tl, 1], DType::F32)?;
-    ops::dsv41_fused_mhc_collapse(ctx, &hidden_sp, &pre_mix_sp, &mut y_bf16)?;
-    ops::rms_norm(ctx, &y_bf16, &weights.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
-
+    // 4. Final Delayed mHC Collapse + Final RMSNorm already produced in `x_norm_sp` by Layer 39's fused mHC post!
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
     tp_comm.all_gather(
-        y_norm_sp.buf.ptr,
+        x_norm_sp.buf.ptr,
         y_norm_pad.buf.ptr,
         (tl * h) as u64,
         DType::BF16,

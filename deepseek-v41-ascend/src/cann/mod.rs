@@ -188,6 +188,9 @@ pub struct CustomAivKernels {
     pub fn_cast_f32_argmax: AclrtFuncHandle,
     pub fn_markov_local_argmax: AclrtFuncHandle,
     pub fn_engram_gate_quarot: AclrtFuncHandle,
+    pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
+    pub fn_mhc_collapse_norm: AclrtFuncHandle,
+    pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -239,6 +242,9 @@ impl CustomAivKernels {
             fn_cast_f32_argmax: get_fn("dsv41_fused_cast_f32_argmax")?,
             fn_markov_local_argmax: get_fn("dsv41_fused_markov_local_argmax")?,
             fn_engram_gate_quarot: get_fn("dsv41_fused_engram_gate_quarot")?,
+            fn_kv_norm_rope_scatter: get_fn("dsv41_fused_kv_norm_rope_scatter")?,
+            fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
+            fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
         })
     }
 }
@@ -267,6 +273,9 @@ pub struct DeviceCtx {
     pub use_graph_arena: bool,
     /// Persistent 0-element BF16 tensor required by QLI V3 / QSLI (`sparseValuesOut`), never freed mid-stream.
     pub empty_bf16_0: Option<Tensor>,
+    /// Persistent page-locked host staging buffer for zero-stall eager prefill async H2D uploads.
+    pub eager_pinned: Option<PinnedBuf<u8>>,
+    pub eager_pinned_off: usize,
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
 }
@@ -328,6 +337,8 @@ impl DeviceCtx {
             graph_arena_off: 0,
             use_graph_arena: false,
             empty_bf16_0: Some(empty_bf16_0),
+            eager_pinned: None,
+            eager_pinned_off: 0,
             custom_aiv,
         })
     }
@@ -536,6 +547,42 @@ impl DeviceCtx {
         Ok(t)
     }
 
+    /// Reset page-locked eager H2D staging offset back to 0 (safe after `self.sync()`).
+    #[inline]
+    pub fn reset_eager_pinned(&mut self) {
+        self.eager_pinned_off = 0;
+    }
+
+    /// Allocate a fresh bump slice and upload `data` via asynchronous page-locked DMA (`aclrtMemcpyAsync`).
+    /// Eliminates synchronous PCIe round-trip stalls across the ~20 metadata/input uploads per eager prefill!
+    pub fn arena_from_slice_async<T>(&mut self, shape: &[i64], dtype: DType, data: &[T]) -> Result<Tensor> {
+        let t = self.arena_alloc(shape, dtype)?;
+        let nbytes = std::mem::size_of_val(data);
+        if nbytes == 0 {
+            return Ok(t);
+        }
+        let need_off = (self.eager_pinned_off + 63) & !63;
+        let need_total = need_off + nbytes;
+        let cur_cap = self.eager_pinned.as_ref().map(|b| b.len()).unwrap_or(0);
+        if need_total > cur_cap {
+            if cur_cap > 0 {
+                // Wait for any earlier in-flight async H2Ds before replacing the pinned buffer
+                self.sync()?;
+            }
+            let new_cap = need_total.max(32 * 1024 * 1024).next_power_of_two();
+            self.eager_pinned = Some(PinnedBuf::alloc_uninit(new_cap)?);
+            self.eager_pinned_off = 0;
+        }
+        let off = (self.eager_pinned_off + 63) & !63;
+        let pbuf = self.eager_pinned.as_mut().unwrap();
+        let src_bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, nbytes) };
+        pbuf.as_mut_slice()[off..off + nbytes].copy_from_slice(src_bytes);
+        let dst_slice = &pbuf.as_slice()[off..off + nbytes];
+        t.buf.copy_from_host_async(dst_slice, self.stream)?;
+        self.eager_pinned_off = off + nbytes;
+        Ok(t)
+    }
+
     pub fn set_current(&self) -> Result<()> {
         check_acl(unsafe { aclrtSetDevice(self.device_id) }, "aclrtSetDevice")
     }
@@ -585,6 +632,7 @@ impl DeviceCtx {
 impl Drop for DeviceCtx {
     fn drop(&mut self) {
         let _ = unsafe { aclrtSetDevice(self.device_id) };
+        self.eager_pinned = None;
         self.empty_bf16_0 = None;
         if !self.graph_arena_ptr.is_null() {
             let _ = unsafe { aclrtFree(self.graph_arena_ptr) };
@@ -2013,6 +2061,203 @@ pub mod ops {
         check_aclnn(
             unsafe { aclnnMoeDistributeCombineV2(ws, len, exec, ctx.stream) },
             "aclnnMoeDistributeCombineV2",
+        )
+    }
+
+    /// MC2 Fused `Matmul + ReduceScatter(sum)` (`aclnnMatmulReduceScatter`).
+    /// `x1`: `[M, K]`, `x2`: `[K, N]` (ND or FRACTAL_NZ), `out`: `[M / tp_size, N]`.
+    pub fn matmul_reduce_scatter(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2: &Tensor,
+        group: &str,
+        comm_turn: i64,
+        stream_mode: i64,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let t1 = x1.to_acl()?;
+        let t2 = x2.to_acl()?;
+        let to = out.to_acl()?;
+        let c_grp = CString::new(group)?;
+        let c_op = CString::new("sum")?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMatmulReduceScatterGetWorkspaceSize(
+                    t1.0,
+                    t2.0,
+                    ptr::null(),
+                    c_grp.as_ptr(),
+                    c_op.as_ptr(),
+                    comm_turn,
+                    stream_mode,
+                    to.0,
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMatmulReduceScatterGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMatmulReduceScatter(ws, len, exec, ctx.stream) },
+            "aclnnMatmulReduceScatter",
+        )
+    }
+
+    /// MC2 Fused `Matmul + ReduceScatter(sum)` V2 (`aclnnMatmulReduceScatterV2`, supports `FRACTAL_NZ` + `comm_mode`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_reduce_scatter_v2(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2: &Tensor,
+        group: &str,
+        comm_turn: i64,
+        stream_mode: i64,
+        comm_mode: &str,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let t1 = x1.to_acl()?;
+        let t2 = x2.to_acl()?;
+        let to = out.to_acl()?;
+        let c_grp = CString::new(group)?;
+        let c_op = CString::new("sum")?;
+        let c_mode = CString::new(comm_mode)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnMatmulReduceScatterV2GetWorkspaceSize(
+                    t1.0,
+                    t2.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    c_grp.as_ptr(),
+                    c_op.as_ptr(),
+                    comm_turn,
+                    stream_mode,
+                    0,
+                    c_mode.as_ptr(),
+                    to.0,
+                    ptr::null_mut(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnMatmulReduceScatterV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnMatmulReduceScatterV2(ws, len, exec, ctx.stream) },
+            "aclnnMatmulReduceScatterV2",
+        )
+    }
+
+    /// MC2 Fused `AllGather + Matmul` (`aclnnAllGatherMatmul`).
+    /// `x1`: `[M_local, K]`, `x2`: `[K, N]`, `out`: `[M_local * tp_size, N]`, `gather_out`: `[M_local * tp_size, K]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_gather_matmul(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2: &Tensor,
+        group: &str,
+        comm_turn: i64,
+        stream_mode: i64,
+        out: &mut Tensor,
+        gather_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let t1 = x1.to_acl()?;
+        let t2 = x2.to_acl()?;
+        let to = out.to_acl()?;
+        let tg = match gather_out {
+            Some(g) => Some(g.to_acl()?),
+            None => None,
+        };
+        let c_grp = CString::new(group)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnAllGatherMatmulGetWorkspaceSize(
+                    t1.0,
+                    t2.0,
+                    ptr::null(),
+                    c_grp.as_ptr(),
+                    0, // gather_index = 0 (gather left matrix x1)
+                    comm_turn,
+                    stream_mode,
+                    to.0,
+                    tg.as_ref().map_or(ptr::null(), |g| g.0),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnAllGatherMatmulGetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnAllGatherMatmul(ws, len, exec, ctx.stream) },
+            "aclnnAllGatherMatmul",
+        )
+    }
+
+    /// MC2 Fused `AllGather + Matmul` V2 (`aclnnAllGatherMatmulV2`, supports `FRACTAL_NZ` + `comm_mode`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn all_gather_matmul_v2(
+        ctx: &mut DeviceCtx,
+        x1: &Tensor,
+        x2: &Tensor,
+        group: &str,
+        comm_turn: i64,
+        stream_mode: i64,
+        comm_mode: &str,
+        out: &mut Tensor,
+        gather_out: Option<&mut Tensor>,
+    ) -> Result<()> {
+        let t1 = x1.to_acl()?;
+        let t2 = x2.to_acl()?;
+        let to = out.to_acl()?;
+        let tg = match gather_out {
+            Some(g) => Some(g.to_acl()?),
+            None => None,
+        };
+        let c_grp = CString::new(group)?;
+        let c_mode = CString::new(comm_mode)?;
+        let mut ws_size = 0u64;
+        let mut exec = ptr::null_mut();
+        check_aclnn(
+            unsafe {
+                aclnnAllGatherMatmulV2GetWorkspaceSize(
+                    t1.0,
+                    t2.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    c_grp.as_ptr(),
+                    0, // gather_index = 0
+                    comm_turn,
+                    stream_mode,
+                    0,
+                    c_mode.as_ptr(),
+                    to.0,
+                    tg.as_ref().map_or(ptr::null_mut(), |g| g.0),
+                    ptr::null_mut(),
+                    &mut ws_size,
+                    &mut exec,
+                )
+            },
+            "aclnnAllGatherMatmulV2GetWorkspaceSize",
+        )?;
+        let (ws, len) = ctx.ensure_workspace(ws_size)?;
+        check_aclnn(
+            unsafe { aclnnAllGatherMatmulV2(ws, len, exec, ctx.stream) },
+            "aclnnAllGatherMatmulV2",
         )
     }
 
@@ -4305,102 +4550,6 @@ pub mod ops {
         )
     }
 
-    /// CANN 9.3.0 MC2 `aclnnAllGatherMatmulV2` (TP AllGather overlapped with BF16 Matmul).
-    pub fn all_gather_matmul_v2(
-        ctx: &mut DeviceCtx,
-        x1_sp: &Tensor,
-        x2_w: &Tensor,
-        group_tp: &str,
-        output: &mut Tensor,
-        gather_out_opt: Option<&mut Tensor>,
-    ) -> Result<()> {
-        let tx1 = x1_sp.to_acl()?;
-        let tx2 = x2_w.to_acl()?;
-        let tout = output.to_acl()?;
-        let tg = gather_out_opt.map(|t| t.to_acl()).transpose()?;
-        let c_grp = CString::new(group_tp)?;
-        let c_mode = CString::new("aiv")?;
-        let mut ws_size = 0u64;
-        let mut exec = ptr::null_mut();
-        check_aclnn(
-            unsafe {
-                aclnnAllGatherMatmulV2GetWorkspaceSize(
-                    tx1.0,
-                    tx2.0,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    c_grp.as_ptr(),
-                    0, // gatherIndex=0 (gather x1)
-                    0, // commTurn=0 (auto)
-                    1, // streamMode=1 (ACL_STOP_ON_FAILURE)
-                    0, // groupSize=0
-                    c_mode.as_ptr(),
-                    tout.0,
-                    tg.as_ref().map_or(ptr::null_mut(), |g| g.0),
-                    ptr::null_mut(),
-                    &mut ws_size,
-                    &mut exec,
-                )
-            },
-            "aclnnAllGatherMatmulV2GetWorkspaceSize",
-        )?;
-        let (ws, len) = ctx.ensure_workspace(ws_size)?;
-        check_aclnn(
-            unsafe { aclnnAllGatherMatmulV2(ws, len, exec, ctx.stream) },
-            "aclnnAllGatherMatmulV2",
-        )
-    }
-
-    /// CANN 9.3.0 MC2 `aclnnMatmulReduceScatterV2` (BF16 Matmul overlapped with TP ReduceScatter).
-    pub fn matmul_reduce_scatter_v2(
-        ctx: &mut DeviceCtx,
-        x1: &Tensor,
-        x2_w: &Tensor,
-        group_tp: &str,
-        output_sp: &mut Tensor,
-    ) -> Result<()> {
-        let tx1 = x1.to_acl()?;
-        let tx2 = x2_w.to_acl()?;
-        let tout = output_sp.to_acl()?;
-        let c_grp = CString::new(group_tp)?;
-        let c_op = CString::new("sum")?;
-        let c_mode = CString::new("aiv")?;
-        let mut ws_size = 0u64;
-        let mut exec = ptr::null_mut();
-        check_aclnn(
-            unsafe {
-                aclnnMatmulReduceScatterV2GetWorkspaceSize(
-                    tx1.0,
-                    tx2.0,
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    c_grp.as_ptr(),
-                    c_op.as_ptr(),
-                    0, // commTurn=0
-                    1, // streamMode=1
-                    0, // groupSize=0
-                    c_mode.as_ptr(),
-                    tout.0,
-                    ptr::null_mut(),
-                    &mut ws_size,
-                    &mut exec,
-                )
-            },
-            "aclnnMatmulReduceScatterV2GetWorkspaceSize",
-        )?;
-        let (ws, len) = ctx.ensure_workspace(ws_size)?;
-        check_aclnn(
-            unsafe { aclnnMatmulReduceScatterV2(ws, len, exec, ctx.stream) },
-            "aclnnMatmulReduceScatterV2",
-        )
-    }
-
     /// Custom Ascend C single-pass `cast(BF16->F32) + QuaRot block-32 + engram_gate` (replaces 33 ops/layer with 1 AIV launch!).
     #[allow(clippy::too_many_arguments)]
     pub fn dsv41_fused_engram_gate_quarot(
@@ -4450,6 +4599,183 @@ pub mod ops {
                 )
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_engram_gate_quarot)",
+        )
+    }
+
+    /// Custom Ascend C single-pass `kv_norm(512) + interleaved partial RoPE[448..512] + paged KV scatter`.
+    /// Replaces 3 launches/layer (120 -> 40 in Target, 9 -> 3 in DSpark)!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_kv_norm_rope_scatter(
+        ctx: &DeviceCtx,
+        kv_raw_bf16: &Tensor,    // [T, 512] BF16
+        gamma_bf16: &Tensor,     // [512] BF16
+        cos_f32: &Tensor,        // [T, 1, 1, 64] or [T, 64] F32
+        sin_f32: &Tensor,        // [T, 1, 1, 64] or [T, 64] F32
+        flat_slots_i32: &Tensor, // [T, 1] or [T] I32
+        kv_cache: &mut Tensor,   // [num_blocks, 128, 1, 512] BF16
+        eps: f32,
+    ) -> Result<()> {
+        let t = kv_raw_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            kv_raw: *mut c_void,
+            gamma: *mut c_void,
+            cos: *mut c_void,
+            sin: *mut c_void,
+            slots: *mut c_void,
+            kv_cache: *mut c_void,
+            t: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            kv_raw: kv_raw_bf16.buf.ptr,
+            gamma: gamma_bf16.buf.ptr,
+            cos: cos_f32.buf.ptr,
+            sin: sin_f32.buf.ptr,
+            slots: flat_slots_i32.buf.ptr,
+            kv_cache: kv_cache.buf.ptr,
+            t,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_kv_norm_rope_scatter,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_kv_norm_rope_scatter)",
+        )
+    }
+
+    /// Custom Ascend C single-pass `mhc_collapse(hidden, pre_mix) + rms_norm(gamma)`.
+    pub fn dsv41_fused_mhc_collapse_norm(
+        ctx: &DeviceCtx,
+        hidden_bf16: &Tensor,  // [T, 4, 5120] BF16
+        pre_mix_f32: &Tensor,  // [T, 4] F32
+        gamma_bf16: &Tensor,   // [5120] BF16
+        y_norm_out: &mut Tensor, // [T, 5120] BF16
+        eps: f32,
+    ) -> Result<()> {
+        let t = hidden_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            hidden: *mut c_void,
+            pre_mix: *mut c_void,
+            gamma: *mut c_void,
+            y_norm: *mut c_void,
+            t: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            hidden: hidden_bf16.buf.ptr,
+            pre_mix: pre_mix_f32.buf.ptr,
+            gamma: gamma_bf16.buf.ptr,
+            y_norm: y_norm_out.buf.ptr,
+            t,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_mhc_collapse_norm,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_mhc_collapse_norm)",
+        )
+    }
+
+    /// Custom Ascend C single-pass `mhc_post + mhc_collapse + rms_norm (+ optional dynamic_quant I8)`.
+    /// Enables hiding 100% of `aclnnMhcPreSinkhornV2` on `aux_stream` behind Attention & MoE!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_mhc_post_collapse_norm(
+        ctx: &DeviceCtx,
+        hidden_in_bf16: &Tensor,     // [T, 4, 5120] BF16
+        h_res_f32: &Tensor,          // [T, 4, 4] or [T, 16] F32
+        h_out_bf16: &Tensor,         // [T, 5120] BF16
+        h_post_f32: &Tensor,         // [T, 4] F32
+        pre_mix_next_f32: &Tensor,   // [T, 4] F32
+        gamma_bf16: &Tensor,         // [5120] BF16
+        hidden_next_bf16: &mut Tensor, // [T, 4, 5120] BF16
+        x_norm_bf16: &mut Tensor,    // [T, 5120] BF16
+        x_i8_and_sc: Option<(&mut Tensor, &mut Tensor)>, // Optional ([T, 5120] I8, [T] F32)
+        eps: f32,
+    ) -> Result<()> {
+        let t = hidden_in_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        let (x_i8_ptr, x_sc_ptr, emit_i8) = match x_i8_and_sc {
+            Some((xi8, xsc)) => (xi8.buf.ptr, xsc.buf.ptr, 1i64),
+            None => (ptr::null_mut(), ptr::null_mut(), 0i64),
+        };
+        #[repr(C)]
+        struct Args {
+            hidden_in: *mut c_void,
+            h_res: *mut c_void,
+            h_out: *mut c_void,
+            h_post: *mut c_void,
+            pre_mix_next: *mut c_void,
+            gamma: *mut c_void,
+            hidden_next: *mut c_void,
+            x_norm: *mut c_void,
+            x_i8: *mut c_void,
+            x_sc: *mut c_void,
+            t: i64,
+            emit_i8: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            hidden_in: hidden_in_bf16.buf.ptr,
+            h_res: h_res_f32.buf.ptr,
+            h_out: h_out_bf16.buf.ptr,
+            h_post: h_post_f32.buf.ptr,
+            pre_mix_next: pre_mix_next_f32.buf.ptr,
+            gamma: gamma_bf16.buf.ptr,
+            hidden_next: hidden_next_bf16.buf.ptr,
+            x_norm: x_norm_bf16.buf.ptr,
+            x_i8: x_i8_ptr,
+            x_sc: x_sc_ptr,
+            t,
+            emit_i8,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = (t as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_mhc_post_collapse_norm,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_mhc_post_collapse_norm)",
         )
     }
 }

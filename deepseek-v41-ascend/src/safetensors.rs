@@ -111,10 +111,12 @@ impl SafeTensorsStore {
             .with_context(|| format!("Failed reading {}", idx_path.display()))?;
         let parsed: IndexJson = serde_json::from_str(&text)
             .with_context(|| format!("Failed parsing {}", idx_path.display()))?;
-        // Pre-open all safetensors shard headers in parallel once (eliminates 192-thread RwLock/JSON stalls!)
+        // Pre-open all non-Engram safetensors shard headers in parallel once (eliminates 192-thread
+        // RwLock/JSON stalls AND skips duplicate 188.8 GiB Engram mmaps owned by `EngramTables`!).
         let unique_files: Vec<String> = parsed
             .weight_map
             .values()
+            .filter(|f| !f.contains("engram-1.safetensors") && !f.contains("engram-14.safetensors"))
             .cloned()
             .collect::<HashSet<_>>()
             .into_iter()
@@ -179,9 +181,10 @@ impl SafeTensorsStore {
         f(meta, bytes)
     }
 
-    /// Release all non-Engram shard mmaps after loading weights onto NPU HBM.
-    pub fn drop_non_engram_shards(&self) {
+    /// Drain all opened shard mmaps out of the store so the caller can release them asynchronously
+    /// without stalling cold boot on 350 GiB of synchronous Linux `munmap` TLB shootdowns!
+    pub fn take_all_shards(&self) -> Vec<Arc<MmapShard>> {
         let mut w = self.shards.write().unwrap();
-        w.retain(|k, _| k.contains("engram-1.safetensors") || k.contains("engram-14.safetensors"));
+        w.drain().map(|(_, v)| v).collect()
     }
 }

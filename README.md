@@ -33,9 +33,9 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模型 | Our framework | 对比方案 | 加速比 |
 |------|---------------|----------|--------|
-| **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput, Byte-Exact)** | **2,305.3 t/s** | vLLM-Ascend 744.0 t/s | **3.10x** |
-| **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Cold, Byte-Exact)** | **114.1 t/s** | vLLM-Ascend 48.1 t/s | **2.37x** |
-| **DeepSeek-V4.1-Flash (octos Agent C=8, Byte-Exact)** | **70.55 s (8/8 PASS, 402.9 t/s)** | vLLM-Ascend 125.08 s (8/8) | **1.77x** |
+| **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput, Byte-Exact)** | **2,453.4 t/s** (`2,622.8` warmed) | vLLM-Ascend 744.0 t/s | **3.30x** (`3.53x`) |
+| **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Shared, Byte-Exact)** | **138.2 t/s** (`126.2` Cold) | vLLM-Ascend 42.0 t/s | **3.29x** |
+| **DeepSeek-V4.1-Flash (octos Agent C=8, Byte-Exact)** | **8/8 PASS (47.31 s median, 418.1 t/s)** | vLLM-Ascend 125.08 s (65.52 s median, 246.5 t/s) | **1.70x tok/s** |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
 | Qwen3.5-9B | **28 t/s** | Torch-npu 8.9 t/s | 3.1x |
@@ -43,43 +43,46 @@ OminiX 框架支持多种模态的模型推理：
 
 ### DeepSeek-V4.1-Flash 8× Ascend 910B1 详细对比 (`OminiX-Ascend Pure Rust` vs `vLLM-Ascend`)
 
-硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920` + `1.5 TiB RAM`），模型：`DeepSeek-V4.1-Flash-1017-w4a8`（`492.49 GiB` = `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU INT8+E8M0 Engram），双引擎均开启 DSpark MTP 投机采样与前缀缓存（APC）。纯 Rust 引擎 v5 集成 **13 个自研 bit-exact Ascend C (`dav-c220-vec`) 融合 AIV 算子**、全链路异步 CPU–NPU 流水线（`PinnedBuf` 异步 DMA H2D/D2H + 并行双层 Engram + DSpark 与 CPU Detok/SSE/APC 异步重叠）、`3.8–4.1×` 极速权重加载（8 卡 `170.9s -> 41.6–45.1s`）、TP4 选择性 `bc<=12` 双 NZ `wo_a` 与 `aux_stream` 并发 QuaRot/Compressor 重叠、默认开启 `HCCL_DETERMINISTIC=true` 确保 **100% 字节级确定性推理**（重复运行、DSpark `K=5 == K=0` 无损投机采样、APC 冷/热缓存全链路字节一致）、Kunpeng ARM64 NEON + 软件预取 + 巨页 + Atlas 800T A2 真实 PCIe 本地 NUMA 绑核，零 Python、零 PyTorch、零 Docker。详细实现架构见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**、**[ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)**、**[ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)** 与 **[ADR-0003 异步流水线、TBO 实测分析与极速启动](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)**。
+硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920` + `1.5 TiB RAM`），模型：`DeepSeek-V4.1-Flash-1017-w4a8`（`492.49 GiB` = `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU INT8+E8M0 Engram），双引擎均开启 DSpark MTP 投机采样与前缀缓存（APC）。纯 Rust 引擎 **v6** 集成 **16 个活跃自研 bit-exact Ascend C (`dav-c220-vec`) 融合 AIV 算子**（含单趟 `kv_norm+RoPE+scatter` `5.85–12.24×` 与 `mhc_post+collapse+norm(+i8)` `3.30–5.65×`）、`aux_stream` **100% 隐藏全部 80 次 `mhc_pre_sinkhorn_v2`**、ZeroSync 后缀 Prefill（`t_ep <= 2048` 消除 40 次主机同步）与 1 步投机校验合并、自适应 `spec_k`（`b_dp <= 16: K=5`, `<= 24: K=4`, `> 24: K=3`）、**30s 内极速冷启动**（8 卡权重 `18.6–23.8s`，引擎就绪 `26.6–30.0s`，含 40 张 `AclGraph` 完整服启 `39s`）、默认开启 `HCCL_DETERMINISTIC=true` 确保 **100% 字节级确定性推理**（重复运行、DSpark `K=5 == K=0` 无损投机采样、跨拓扑 APC 冷/热缓存全链路字节一致）、零 Python、零 PyTorch、零 Docker。详细实现架构见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**、**[ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)**、**[ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)**、**[ADR-0003](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)** 与 **[ADR-0004 MC2 实测、ZeroSync Prefill、mHC/KV 深度融合与 30s 极速启动](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md)**。
 
 #### 1. `throughput` 模式（`DP2 / TP4 / EP8`，共享前缀 `~2,956` tokens，`max_tokens=256`，`effort=20`，100% Byte-Identical）
 
-| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v5 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v6 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **C=1** | 43.09 | **108.48** | **2.52x** | 46.60 | **112.10** | 444.1 ms | **85.1 ms** |
-| **C=4** | 170.61 | **324.59** | **1.90x** | 50.29 | **96.72** | 522.0 ms | **204.6 ms** |
-| **C=8** | 318.35 | **561.32** | **1.76x** | 52.73 | **82.40** | 644.4 ms | **252.3 ms** |
-| **C=16** | 587.31 | **923.16** | **1.57x** | 48.40 | **69.60** | 516.2 ms | **307.5 ms** |
-| **C=32** | 1,083.28 | **1,481.05** | **1.37x** | 43.36 | **55.20** | 567.0 ms | **399.0 ms** |
-| **C=64** | 744.04 | **2,305.34** | **3.10x** | 27.77 | **44.32** | 1,257.8 ms | **714.1 ms** |
+| **C=1** | 43.09 | **113.11** | **2.62x** | 46.60 | **116.16** | 444.1 ms | **67.8 ms** |
+| **C=4** | 170.61 | **353.23** | **2.07x** | 50.29 | **101.98** | 522.0 ms | **176.6 ms** |
+| **C=8** | 318.35 | **597.33** | **1.88x** | 52.73 | **93.08** | 644.4 ms | **195.3 ms** |
+| **C=16** | 587.31 | **1,005.76** | **1.71x** | 48.40 | **77.08** | 516.2 ms | **296.1 ms** |
+| **C=32** | 1,083.28 | **1,598.57** | **1.48x** | 43.36 | **58.00** | 567.0 ms | **412.1 ms** |
+| **C=48** | — | **2,114.57** | — | — | **53.36** | — | **409.6 ms** |
+| **C=64** | 744.04 | **2,453.42** (`2,622.78` warmed) | **3.30x** (`3.53x`) | 27.77 | **46.96** (`48.16`) | 1,257.8 ms | **706.5 ms** |
 
 #### 2. `perf` 模式（`DP1 / TP8 / EP8`，共享前缀 `~2,956` tokens，`max_tokens=256`，`effort=20`，100% Byte-Identical）
 
-| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v5 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v6 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **C=1** | 42.00 | **108.95** | **2.59x** | 45.08 | **114.16** | 414.8 ms | **115.8 ms** |
-| **C=4** | 164.46 | **328.18** | **2.00x** | 49.68 | **102.49** | 809.2 ms | **253.5 ms** |
-| **C=8** | 220.25 | **563.99** | **2.56x** | 49.97 | **82.20** | 3,656.9 ms | **297.7 ms** |
-| **C=16** | 631.09 | **848.32** | **1.34x** | 50.49 | **66.80** | 863.7 ms | **362.8 ms** |
-| **C=32** | 499.11 | **1,356.59** | **2.72x** | 36.74 | **51.04** | 3,279.3 ms | **617.9 ms** |
+| **C=1** | 42.00 | **138.20** | **3.29x** | 45.08 | **142.33** | 414.8 ms | **60.7 ms** |
+| **C=4** | 164.46 | **346.29** | **2.11x** | 49.68 | **101.63** | 809.2 ms | **167.4 ms** |
+| **C=8** | 220.25 | **585.19** | **2.66x** | 49.97 | **86.97** | 3,656.9 ms | **219.0 ms** |
+| **C=16** | 631.09 | **1,047.99** | **1.66x** | 50.49 | **75.52** | 863.7 ms | **320.3 ms** |
+| **C=24** | — | **1,301.33** | — | — | **65.97** | — | **300.5 ms** |
+| **C=32** | 499.11 | **1,467.96** | **2.94x** | 36.74 | **54.72** | 3,279.3 ms | **517.5 ms** |
 
 #### 3. 冷前缀测试（`APC = 0%`，`max_tokens=256`，`effort=20`，100% Byte-Identical）
 
-| 模式与并发 | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v5 聚合吞吐 (tok/s)** | **加速比** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| 模式与并发 | vLLM 聚合吞吐 (tok/s) | **OminiX Rust v6 聚合吞吐 (tok/s)** | **加速比** | vLLM TTFT p50 | **OminiX TTFT p50** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`throughput` Cold `C=1`** | 45.27 | **102.07** | **2.25x** | 439.1 ms | **56.7 ms** |
-| **`throughput` Cold `C=8`** | 210.46 | **598.96** | **2.85x** | 2,019.3 ms | **148.6 ms** |
-| **`perf` Cold `C=1`** | 48.09 | **114.08** | **2.37x** | 409.1 ms | **61.5 ms** |
-| **`perf` Cold `C=8`** | 171.13 | **577.27** | **3.37x** | 6,202.0 ms | **175.7 ms** |
+| **`throughput` Cold `C=1`** | 45.27 | **124.38** | **2.75x** | 439.1 ms | **49.8 ms** |
+| **`throughput` Cold `C=8`** | 210.46 | **658.15** | **3.13x** | 2,019.3 ms | **144.0 ms** |
+| **`perf` Cold `C=1`** | 48.09 | **126.20** | **2.62x** | 409.1 ms | **59.6 ms** |
+| **`perf` Cold `C=8`** | 171.13 | **641.46** | **3.75x** | 6,202.0 ms | **135.1 ms** |
 
 #### 4. 真实编码智能体测试：`octos` 2.1.0（OASP WebSocket，8 个端到端代码/测试/修复任务）
 
 | 测试项 | 模式 | 通过率 | 总耗时 (Wall) | 单任务中位耗时 | 吞吐 (tasks/min) | 聚合输出 (tok/s) | 加速比 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OminiX Pure-Rust v5 (Byte-Exact) `C=8`** | `throughput` | **8/8 (100%)** | **70.55 s** | **52.64 s** | **6.80** | **402.9** | **1.77x** |
+| **OminiX Pure-Rust v6 (Byte-Exact) `C=8`** | `throughput` | **8/8 (100%)** | **75.80 s** (`31.7K` tok) | **47.31 s** | **6.33** | **418.1** | **1.70x tok/s** |
+| OminiX Pure-Rust v5 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 70.55 s (`28.4K` tok) | 52.64 s | 6.80 | 402.9 | 1.77x wall |
 | OminiX Pure-Rust v4 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 76.95 s | 53.46 s | 6.24 | 381.6 | 1.63x |
 | OminiX Pure-Rust v3 `C=8` (non-det) | `throughput` | 8/8 (100%) | 68.97 s | 46.97 s | 6.96 | 400.6 | 1.81x |
 | vLLM-Ascend `C=8` | `throughput` | 8/8 (100%) | 125.08 s | 65.52 s | 3.84 | 246.5 | baseline |

@@ -123,9 +123,8 @@ fn main() -> Result<()> {
     for h in handles {
         results.push(h.join().expect("load thread panicked")?);
     }
-    store.drop_non_engram_shards();
-
     let total_load_s = t_load.elapsed().as_secs_f64();
+    let _shards = store.take_all_shards();
     println!("[4/4] ALL 8 NPUs LOADED in {total_load_s:.2}s (total wall {:.2}s):", t0.elapsed().as_secs_f64());
     for (rank, dt, used, free) in &results {
         println!(

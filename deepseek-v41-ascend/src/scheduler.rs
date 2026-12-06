@@ -239,14 +239,22 @@ fn verify_or_sample_from_logits(
     (cands.first().map_or(0, |&(id, _)| id as i32), false)
 }
 
-/// Choose optimal DSpark speculation length `K` based on max active decode batch per DP replica:
-/// `K=5` through `b_dp <= 16` (`C <= 32` DP2 -> 1,128 tok/s) and `K=3` at `b_dp = 32` (`C = 64` DP2 -> 1,303 tok/s!).
+/// Hardware-swept optimal DSpark speculation length `K` on 8× Ascend 910B1 (ADR-0004):
+/// - `b_dp <= 16` (`C <= 32` DP2 / `C <= 16` DP1): `K = 5` (lowest latency & highest per-user tok/s)
+/// - `16 < b_dp <= 24` (`C = 48` DP2 / `C = 24` DP1): `K = 4` (`+7.3%` agg & `+2.6%` per-user vs K=5)
+/// - `b_dp > 24` (`C = 64` DP2 / `C = 32` DP1): `K = 3` (`2,622.8 tok/s` at C=64, `+9.3%` vs K=5, `+13.8%` vs ADR-0003)
 #[inline]
 fn adaptive_spec_k(max_b_dp: usize, max_spec_k: usize) -> usize {
     if max_spec_k == 0 {
         return 0;
     }
-    let cap = if max_b_dp <= 32 { 5 } else { 3 };
+    let cap = if max_b_dp <= 16 {
+        5
+    } else if max_b_dp <= 24 {
+        4
+    } else {
+        3
+    };
     max_spec_k.min(cap)
 }
 
@@ -869,6 +877,7 @@ fn scheduler_loop(
 ) {
     let dp_size = engine.mode.dp_size();
     let use_dspark = engine.load_mtp && max_spec_k > 0;
+    let enable_verify_coalesce = std::env::var_os("DSV41_DISABLE_VERIFY_COALESCE").is_none();
     let mut replicas: Vec<DpReplicaState> = (0..dp_size)
         .map(|_| DpReplicaState::new(engine.num_kv_blocks, engine.max_seqs))
         .collect();
@@ -922,13 +931,51 @@ fn scheduler_loop(
             replicas[target_dp].waiting.push_back(req);
         }
 
-        // 2. Admit waiting requests on each DP replica
+        // 2. Admit waiting requests on each DP replica.
+        //    1-step speculative verify coalescing (ADR-0004 #2): if ALL currently active sequences
+        //    already have paid-for DSpark draft tokens ready, execute that 1 verify step FIRST
+        //    instead of discarding the drafts, and skip the next DSpark launch so waiting requests
+        //    admit + batch-prefill cleanly on the very next step!
+        let defer_admit_for_verify = use_dspark && enable_verify_coalesce && {
+            let any_active = replicas.iter().any(|r| !r.active.is_empty());
+            let any_admittable = replicas
+                .iter()
+                .any(|r| !r.waiting.is_empty() && r.active.len() < max_seqs_per_dp);
+            if any_active && any_admittable {
+                let mut k_all: Option<usize> = None;
+                let mut ok = true;
+                for rep in &replicas {
+                    if rep.active.is_empty() {
+                        continue;
+                    }
+                    if let Some(k) = rep.verify_ready_k() {
+                        if let Some(prev) = k_all {
+                            if prev != k {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            k_all = Some(k);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok && k_all.is_some()
+            } else {
+                false
+            }
+        };
+
         let mut total_running = 0usize;
         let mut total_waiting = 0usize;
         let mut total_apc_q = 0u64;
         let mut total_apc_h = 0u64;
         for rep in &mut replicas {
-            rep.admit_waiting(max_seqs_per_dp);
+            if !defer_admit_for_verify {
+                rep.admit_waiting(max_seqs_per_dp);
+            }
             total_running += rep.active.len();
             total_waiting += rep.waiting.len();
             total_apc_q += rep.blk_mgr.prefix_cache_queries;
@@ -1269,8 +1316,24 @@ fn scheduler_loop(
             let any_commit = dp_ctx_commit
                 .iter()
                 .any(|(c, _, _, cc)| *c || !cc.is_empty());
+            // If waiting requests can be admitted immediately on the next step, skip drafting new
+            // tokens (only commit DSpark ctx KV / C2 carries if needed!) so we don't waste a DSpark
+            // pass that would be discarded by the incoming prefill!
+            let waiting_admittable_next = enable_verify_coalesce
+                && replicas.iter().enumerate().any(|(dp, r)| {
+                    if r.waiting.is_empty() {
+                        return false;
+                    }
+                    let surviving = r
+                        .active
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, _)| !dp_finished[dp][idx])
+                        .count();
+                    surviving < max_seqs_per_dp
+                });
 
-            if max_dec_b > 0 || any_commit {
+            if (max_dec_b > 0 && !waiting_admittable_next) || any_commit {
                 let k_next = adaptive_spec_k(max_dec_b.max(1), max_spec_k);
                 let mut dp_props = Vec::with_capacity(dp_size);
                 let mut dp_target_idxs: Vec<Vec<usize>> = Vec::with_capacity(dp_size);
@@ -1282,9 +1345,10 @@ fn scheduler_loop(
                             (false, Vec::new(), Vec::new(), Vec::new()),
                         );
 
-                    // Only draft if ALL surviving active seqs on this replica are decode-ready!
+                    // Only draft if ALL surviving active seqs on this replica are decode-ready
+                    // AND no waiting request is about to be admitted on the next step!
                     let mut surviving = 0usize;
-                    let mut all_decode = true;
+                    let mut all_decode = !waiting_admittable_next;
                     for (idx, s) in rep.active.iter().enumerate() {
                         if dp_finished[dp][idx] {
                             continue;

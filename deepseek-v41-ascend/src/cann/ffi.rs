@@ -739,6 +739,99 @@ extern "C" {
         stream: AclrtStream,
     ) -> AclnnStatus;
 
+    // MC2 Fused Comm-Compute: MatmulReduceScatter / V2 & AllGatherMatmul / V2
+    pub fn aclnnMatmulReduceScatterGetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        group: *const c_char,
+        reduce_op: *const c_char,
+        comm_turn: i64,
+        stream_mode: i64,
+        output: *const AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnMatmulReduceScatter(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnMatmulReduceScatterV2GetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        x1_scale: *const AclTensor,
+        x2_scale: *const AclTensor,
+        quant_scale: *const AclTensor,
+        block_size: i64,
+        group: *const c_char,
+        reduce_op: *const c_char,
+        comm_turn: i64,
+        stream_mode: i64,
+        group_size: i64,
+        comm_mode: *const c_char,
+        output: *mut AclTensor,
+        amax_out_opt: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnMatmulReduceScatterV2(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnAllGatherMatmulGetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        group: *const c_char,
+        gather_index: i64,
+        comm_turn: i64,
+        stream_mode: i64,
+        output: *const AclTensor,
+        gather_out: *const AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnAllGatherMatmul(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnAllGatherMatmulV2GetWorkspaceSize(
+        x1: *const AclTensor,
+        x2: *const AclTensor,
+        bias: *const AclTensor,
+        x1_scale: *const AclTensor,
+        x2_scale: *const AclTensor,
+        quant_scale: *const AclTensor,
+        block_size: i64,
+        group: *const c_char,
+        gather_index: i64,
+        comm_turn: i64,
+        stream_mode: i64,
+        group_size: i64,
+        comm_mode: *const c_char,
+        output: *mut AclTensor,
+        gather_out: *mut AclTensor,
+        amax_out: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnAllGatherMatmulV2(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
     // Sparse Flash MLA & Quant Lightning Indexer V2
     pub fn aclnnSparseFlashMlaMetadataGetWorkspaceSize(
         cu_seqlens_q_opt: *const AclTensor,
@@ -1701,59 +1794,6 @@ extern "C" {
         executor: *mut *mut AclOpExecutor,
     ) -> AclnnStatus;
     pub fn aclnnDequantSwigluQuant(
-        workspace: *mut c_void,
-        workspace_size: u64,
-        executor: *mut AclOpExecutor,
-        stream: AclrtStream,
-    ) -> AclnnStatus;
-
-    pub fn aclnnAllGatherMatmulV2GetWorkspaceSize(
-        x1: *const AclTensor,
-        x2: *const AclTensor,
-        bias: *const AclTensor,
-        x1_scale: *const AclTensor,
-        x2_scale: *const AclTensor,
-        quant_scale: *const AclTensor,
-        block_size: i64,
-        group: *const c_char,
-        gather_index: i64,
-        comm_turn: i64,
-        stream_mode: i64,
-        group_size: i64,
-        comm_mode: *const c_char,
-        output: *mut AclTensor,
-        gather_out: *mut AclTensor,
-        amax_out: *mut AclTensor,
-        workspace_size: *mut u64,
-        executor: *mut *mut AclOpExecutor,
-    ) -> AclnnStatus;
-    pub fn aclnnAllGatherMatmulV2(
-        workspace: *mut c_void,
-        workspace_size: u64,
-        executor: *mut AclOpExecutor,
-        stream: AclrtStream,
-    ) -> AclnnStatus;
-
-    pub fn aclnnMatmulReduceScatterV2GetWorkspaceSize(
-        x1: *const AclTensor,
-        x2: *const AclTensor,
-        bias: *const AclTensor,
-        x1_scale: *const AclTensor,
-        x2_scale: *const AclTensor,
-        quant_scale: *const AclTensor,
-        block_size: i64,
-        group: *const c_char,
-        reduce_op: *const c_char,
-        comm_turn: i64,
-        stream_mode: i64,
-        group_size: i64,
-        comm_mode: *const c_char,
-        output: *mut AclTensor,
-        amax_out_optional: *mut AclTensor,
-        workspace_size: *mut u64,
-        executor: *mut *mut AclOpExecutor,
-    ) -> AclnnStatus;
-    pub fn aclnnMatmulReduceScatterV2(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut AclOpExecutor,
