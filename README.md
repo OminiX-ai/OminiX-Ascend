@@ -21,7 +21,7 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模态 | 支持的模型 |
 |------|-----------|
-| **LLM（大语言模型）** | 由 llama.cpp 原生支持，涵盖 LLaMA、Qwen、Mistral、ChatGLM等 |
+| **LLM（大语言模型）** | DeepSeek-V4.1-Flash（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎，零 Python，支持 W4A8 MoE + DSpark MTP + CPU Engram）；以及 llama.cpp 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
 | **图像生成** | Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
 | **视频生成 & 世界模型** | Wan2.2、Cosmos |
 | **VLM & VLA（视觉语言/动作模型）** | Moxin-VLA、OpenVLA、Qwen-VL、Vote、Pi-0.5、AntVLA |
@@ -33,10 +33,57 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模型 | Our framework | 对比方案 | 加速比 |
 |------|---------------|----------|--------|
+| **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput)** | **2,064.3 t/s** | vLLM-Ascend 744.0 t/s | **2.77x** |
+| **DeepSeek-V4.1-Flash (8×910B1, C=1 perf)** | **100.7 t/s** | vLLM-Ascend 42.0 t/s | **2.40x** |
+| **DeepSeek-V4.1-Flash (octos Agent C=8)** | **82.4 s (8/8 PASS)** | vLLM-Ascend 125.1 s (8/8) | **1.52x** |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
 | Qwen3.5-9B | **28 t/s** | Torch-npu 8.9 t/s | 3.1x |
 | Llama2-7B | **50 t/s** | vllm-ascend 31 t/s | 1.6x |
+
+### DeepSeek-V4.1-Flash 8× Ascend 910B1 详细对比 (`OminiX-Ascend Pure Rust` vs `vLLM-Ascend`)
+
+硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920` + `1.5 TiB RAM`），模型：`DeepSeek-V4.1-Flash-1017-w4a8`（`492.49 GiB` = `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU INT8+E8M0 Engram），双引擎均开启 DSpark MTP 投机采样与前缀缓存（APC），纯 Rust 引擎零 Python、零 PyTorch、零 Docker。详细实现架构见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**。
+
+#### 1. `throughput` 模式（`DP2 / TP4 / EP8`，共享前缀 `~2,956` tokens，`max_tokens=256`，`effort=20`）
+
+| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **C=1** | 43.09 | **85.88** | **1.99x** | 46.60 | **89.48** | 444.1 ms | **130.9 ms** |
+| **C=4** | 170.61 | **283.69** | **1.66x** | 50.29 | **83.73** | 522.0 ms | **266.6 ms** |
+| **C=8** | 318.35 | **466.47** | **1.47x** | 52.73 | **70.44** | 644.4 ms | **304.9 ms** |
+| **C=16** | 587.31 | **728.46** | **1.24x** | 48.40 | **57.55** | 516.2 ms | **378.5 ms** |
+| **C=32** | 1,083.28 | **1,298.40** | **1.20x** | 43.36 | **47.42** | 567.0 ms | **471.4 ms** |
+| **C=64** | 744.04 | **2,064.31** | **2.77x** | 27.77 | **38.81** | 1,257.8 ms | **807.9 ms** |
+
+#### 2. `perf` 模式（`DP1 / TP8 / EP8`，共享前缀 `~2,956` tokens，`max_tokens=256`，`effort=20`）
+
+| 并发 (C) | vLLM 聚合吞吐 (tok/s) | **OminiX Rust 聚合吞吐 (tok/s)** | **加速比** | vLLM 单用户 p50 (tok/s) | **OminiX 单用户 p50 (tok/s)** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **C=1** | 42.00 | **100.73** | **2.40x** | 45.08 | **105.94** | 414.8 ms | **134.3 ms** |
+| **C=4** | 164.46 | **284.30** | **1.73x** | 49.68 | **89.92** | 809.2 ms | **290.2 ms** |
+| **C=8** | 220.25 | **450.84** | **2.05x** | 49.97 | **65.62** | 3,656.9 ms | **356.1 ms** |
+| **C=16** | 631.09 | **752.23** | **1.19x** | 50.49 | **56.29** | 863.7 ms | **408.6 ms** |
+| **C=32** | 499.11 | **1,201.65** | **2.41x** | 36.74 | **44.14** | 3,279.3 ms | **673.3 ms** |
+
+#### 3. 冷前缀测试（`APC = 0%`，`max_tokens=256`，`effort=20`）
+
+| 模式与并发 | vLLM 聚合吞吐 (tok/s) | **OminiX Rust 聚合吞吐 (tok/s)** | **加速比** | vLLM TTFT p50 | **OminiX TTFT p50** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`throughput` Cold `C=1`** | 45.27 | **94.37** | **2.08x** | 439.1 ms | **79.8 ms** |
+| **`throughput` Cold `C=8`** | 210.46 | **495.53** | **2.35x** | 2,019.3 ms | **195.1 ms** |
+| **`perf` Cold `C=1`** | 48.09 | **99.55** | **2.07x** | 409.1 ms | **84.0 ms** |
+| **`perf` Cold `C=8`** | 171.13 | **498.44** | **2.91x** | 6,202.0 ms | **244.1 ms** |
+
+#### 4. 真实编码智能体测试：`octos` 2.1.0（OASP WebSocket，8 个端到端代码/测试/修复任务）
+
+| 测试项 | 模式 | 通过率 | 总耗时 (Wall) | 单任务中位耗时 | 吞吐 (tasks/min) | 聚合输出 (tok/s) | 平均投机接受 | 加速比 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **OminiX Pure-Rust `C=8`** | `throughput` | **8/8 (100%)** | **82.40 s** | **54.36 s** | **5.83** | **356.9** | **4.60 tok/step** | **1.52x** |
+| vLLM-Ascend `C=8` | `throughput` | 8/8 (100%) | 125.08 s | 65.52 s | 3.84 | 246.5 | — | baseline |
+| **OminiX Pure-Rust `C=4`** | `throughput` | **8/8 (100%)** | **95.45 s** | **39.83 s** | **5.03** | **305.3** | **4.60 tok/step** | **2.07x** (`1.51x` vs vLLM `perf`) |
+| vLLM-Ascend `C=4` | `throughput` | 8/8 (100%) | 197.26 s | 58.34 s | 2.43 | 168.9 | — | baseline |
+| vLLM-Ascend `C=4` | `perf` | 8/8 (100%) | 144.59 s | 62.59 s | 3.32 | 219.2 | — | baseline |
 
 ## CANN 后端
 
@@ -84,6 +131,17 @@ cmake --build build --config Release -j$(nproc)
 | `build/bin/qwen_asr` | 语音识别 (ASR) |
 
 ### 运行推理
+
+#### DeepSeek-V4.1-Flash 8×910B1 纯 Rust 推理服务（零 Python）
+
+```bash
+cd deepseek-v41-ascend
+cargo build --release --bin dsv41-ascend-serve --bin dsv41-bench --bin dsv41-parity-check
+
+# 启动 throughput (DP2/TP4/EP8) 或切换至 perf (DP1/TP8/EP8)
+./scripts/ominix-ascend-ctl.sh start throughput
+./scripts/ominix-ascend-ctl.sh switch perf
+```
 
 #### LLM 推理
 
@@ -183,6 +241,12 @@ GGML_CANN_ACL_GRAPH=1 GGML_CANN_QUANT_BF16=on \
 
 ```
 OminiX-Ascend/
+├── deepseek-v41-ascend/        # DeepSeek-V4.1-Flash 8×910B1 纯 Rust CANN 9.3 推理引擎（零 Python）
+│   ├── src/cann/               #   ├── CANN 9.3.0 C FFI / AclGraph / 双 Arena / Fractal-NZ
+│   ├── src/model.rs            #   ├── 40层 Sparse MLA + QLI + mHC-4 + 融合 W4A8 EP8 MoE
+│   ├── src/dspark.rs           #   ├── 3层 DSpark MTP + K=5 Markov 零同步 AclGraph
+│   ├── src/engram.rs           #   ├── 192核并行 CPU Engram + NEON BF16 反量化
+│   └── scripts/                #   └── ominix-ascend-ctl.sh 裸机模式切换控制脚本
 ├── ggml/                       # 统一 ggml 后端（LLM + SD + ASR 共享）
 │   └── src/ggml-cann/          #   └── CANN 后端实现（核心）
 ├── src/                        # llama 核心库
@@ -211,6 +275,8 @@ OminiX-Ascend/
 
 ## 相关文档
 
+- **[DeepSeek-V4.1-Flash 纯 Rust 8×910B1 架构设计详解](docs/deepseek_v41_architecture.md)**
+- **[deepseek-v41-ascend Crate 使用说明](deepseek-v41-ascend/README.md)**
 - [CANN 后端详细指南](docs/backend/CANN.md)
 - [构建文档](docs/build.md)
 - [多模态支持](docs/multimodal.md)
