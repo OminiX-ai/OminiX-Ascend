@@ -1,10 +1,11 @@
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct TensorMeta {
@@ -110,11 +111,33 @@ impl SafeTensorsStore {
             .with_context(|| format!("Failed reading {}", idx_path.display()))?;
         let parsed: IndexJson = serde_json::from_str(&text)
             .with_context(|| format!("Failed parsing {}", idx_path.display()))?;
+        // Pre-open all safetensors shard headers in parallel once (eliminates 192-thread RwLock/JSON stalls!)
+        let unique_files: Vec<String> = parsed
+            .weight_map
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let opened: Vec<(String, Arc<MmapShard>)> = unique_files
+            .into_par_iter()
+            .map(|fname| {
+                let full = root.join(&fname);
+                let shard = Arc::new(MmapShard::open(&full)?);
+                Ok((fname, shard))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let shards_map: HashMap<String, Arc<MmapShard>> = opened.into_iter().collect();
         Ok(Self {
             root,
             weight_map: parsed.weight_map,
-            shards: RwLock::new(HashMap::new()),
+            shards: RwLock::new(shards_map),
         })
+    }
+
+    /// Grab a lock-free read-only snapshot of all currently opened shards for parallel weight loading.
+    pub fn snapshot_shards(&self) -> HashMap<String, Arc<MmapShard>> {
+        self.shards.read().unwrap().clone()
     }
 
     pub fn root(&self) -> &Path {

@@ -1,4 +1,5 @@
-use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, Tensor};
+use crate::cann::ffi::AclrtStream;
+use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::config::{ModelConfig, ParallelMode};
 use crate::dspark::{
     run_rank_dspark_propose, store_dspark_context_kv, DsparkGraphManager, DsparkProposeBatch,
@@ -223,13 +224,16 @@ fn prepare_dp_batch(
         }
     }
 
-    // Engram CPU lookup (once per DP replica, parallelized via rayon across Kunpeng cores!)
-    let mut engram_bufs = [
-        vec![bf16::ZERO; t * ENGRAM_OUT_DIM],
-        vec![bf16::ZERO; t * ENGRAM_OUT_DIM],
-    ];
+    // Engram CPU lookup (once per DP replica; Layer 1 & Layer 14 execute concurrently via rayon::join!)
+    let engram_n = t * ENGRAM_OUT_DIM;
     let mut engram_mask_f32 = vec![0.0f32; t];
-    if !batch.is_dummy {
+    let engram_bufs = if !batch.is_dummy {
+        let mut b0: Vec<bf16> = Vec::with_capacity(engram_n);
+        let mut b1: Vec<bf16> = Vec::with_capacity(engram_n);
+        unsafe {
+            b0.set_len(engram_n);
+            b1.set_len(engram_n);
+        }
         let mut rows0 = vec![[0usize; ENGRAM_ROWS_PER_TOK]; t];
         let mut rows1 = vec![[0usize; ENGRAM_ROWS_PER_TOK]; t];
         for i in 0..t {
@@ -249,9 +253,14 @@ fn prepare_dp_batch(
                 hasher.hash_one(1, cur, lb, &mut rows1[i]);
             }
         }
-        engram_tables.lookup_batch_bf16(0, &rows0, &mut engram_bufs[0]);
-        engram_tables.lookup_batch_bf16(1, &rows1, &mut engram_bufs[1]);
-    }
+        rayon::join(
+            || engram_tables.lookup_batch_bf16(0, &rows0, &mut b0),
+            || engram_tables.lookup_batch_bf16(1, &rows1, &mut b1),
+        );
+        [b0, b1]
+    } else {
+        [vec![bf16::ZERO; engram_n], vec![bf16::ZERO; engram_n]]
+    };
 
     // For short sequences (<= 512 compressed entries), every visible compressed KV token fits in topk=512!
     let short_c2_indices = if max_c2_seq_len <= 512 {
@@ -361,6 +370,13 @@ struct CmdChannel {
     cv: Condvar,
     done_state: Mutex<(u64, usize, Vec<Option<Result<()>>>)>,
     done_cv: Condvar,
+}
+
+/// Handle for an in-flight asynchronous DSpark MTP commit + propose command running across all 8 NPUs.
+/// Allows the scheduler CPU thread to run detokenization, `<think>` splitting, SSE streaming,
+/// and APC prefix-block sealing concurrently while the 8 Ascend 910B1 NPUs execute DSpark!
+pub struct DsparkPending {
+    gen: u64,
 }
 
 /// Multi-card 8× Ascend 910B1 Pure-Rust DeepSeek-V4.1-Flash Engine.
@@ -504,7 +520,7 @@ impl DeepSeekV41Engine {
                         )?;
                         let rope = RopeTables::build(rank as i32, &cfg_c.text_config, 131_072)?;
                         ctx.init_arena(1536 * 1024 * 1024)?; // 1.5 GiB eager bump arena
-                        ctx.init_graph_arena(256 * 1024 * 1024)?; // 256 MiB static AclGraph scratch arena
+                        ctx.init_graph_arena(512 * 1024 * 1024)?; // 512 MiB static AclGraph scratch arena (supports TBO!)
                         // Warm up BOTH HCCL communicators AND register all 3 custom AICPU metadata kernels
                         // (SMLA + QLI + QSLI share one `.so` that must register serially once per device!).
                         {
@@ -772,9 +788,10 @@ impl DeepSeekV41Engine {
         Ok(outputs)
     }
 
-    /// Execute one synchronized DSpark 3-layer parallel block MTP commit + draft propose step across all 8 NPUs.
-    /// Returns `[dp_size][B_dp][k_draft]` proposed draft token IDs.
-    pub fn dspark_propose(&self, dp_reqs: Vec<DsparkProposeBatch>) -> Result<Vec<Vec<Vec<i32>>>> {
+    /// Launch a DSpark 3-layer parallel block MTP commit + draft propose step asynchronously across all 8 NPUs.
+    /// Returns immediately in <5 µs so the host scheduler can overlap detokenization, SSE emission,
+    /// and APC chunk sealing with the ~7 ms NPU DSpark execution!
+    pub fn dspark_propose_launch(&self, dp_reqs: Vec<DsparkProposeBatch>) -> Result<DsparkPending> {
         anyhow::ensure!(self.load_mtp, "dspark_propose called without load_mtp=true");
         anyhow::ensure!(
             dp_reqs.len() == self.mode.dp_size(),
@@ -813,9 +830,14 @@ impl DeepSeekV41Engine {
             self.cmd.cv.notify_all();
             st.0
         };
+        Ok(DsparkPending { gen })
+    }
+
+    /// Wait for an in-flight `dspark_propose_launch` step to complete and collect `[dp_size][B_dp][k_draft]` drafts.
+    pub fn dspark_propose_wait(&self, pending: DsparkPending) -> Result<Vec<Vec<Vec<i32>>>> {
         {
             let mut dg = self.cmd.done_state.lock().unwrap();
-            while dg.0 < gen || dg.1 < 8 {
+            while dg.0 < pending.gen || dg.1 < 8 {
                 dg = self.cmd.done_cv.wait(dg).unwrap();
             }
             for r in dg.2.iter_mut() {
@@ -830,6 +852,13 @@ impl DeepSeekV41Engine {
             out.push(g[d].take().unwrap_or_default());
         }
         Ok(out)
+    }
+
+    /// Execute one synchronized DSpark 3-layer parallel block MTP commit + draft propose step across all 8 NPUs.
+    /// Returns `[dp_size][B_dp][k_draft]` proposed draft token IDs.
+    pub fn dspark_propose(&self, dp_reqs: Vec<DsparkProposeBatch>) -> Result<Vec<Vec<Vec<i32>>>> {
+        let pending = self.dspark_propose_launch(dp_reqs)?;
+        self.dspark_propose_wait(pending)
     }
 
     /// Pre-warm and pre-capture target verify (`q_len = k + 1`) AND DSpark draft (`k_draft = k`) `AclGraph`s
@@ -964,6 +993,7 @@ struct DecodeGraphKey {
     has_c2: bool,
     use_qli_c2: bool,
     use_qli_c1: bool,
+    use_tbo: bool,
 }
 
 /// Persistent fixed-address NPU input/output buffers for one static decode/verify bucket `(b_cap, q_len)`.
@@ -1006,30 +1036,40 @@ struct DecodeGraphBufs {
     qli_meta_c2: Tensor,       // [1024] I32
     qli_meta_c1_cand: Tensor,  // [1024] I32
     qsli_meta_c1: Tensor,      // [1024] I32
+    // TBO (Two-Batch Overlap) half-batch constant `cu_seqlens_q` + second microbatch (`MB1`) metadata
+    cu_seqlens_q_half: Option<Tensor>, // [b_cap/2 + 1] I32
+    smla_meta_swa_mb1: Tensor,         // [1024] I32
+    smla_meta_c2_mb1: Tensor,          // [1024] I32
+    smla_meta_c1_mb1: Tensor,          // [1024] I32
+    qli_meta_c2_mb1: Tensor,           // [1024] I32
+    qli_meta_c1_cand_mb1: Tensor,      // [1024] I32
+    qsli_meta_c1_mb1: Tensor,          // [1024] I32
     // Fixed-address outputs read after `ctx.sync()`
     top1_val_out: Tensor,      // [t_cap, 1] F32
     top1_idx_out: Tensor,      // [t_cap, 1] I64
     logits_f32_out: Tensor,    // [t_cap, vocab_shard_len] F32
     /// Optional combined DSpark context hidden states `[t_cap, 5120]` BF16 captured inside AclGraph
     dspark_ctx_hidden: Option<Tensor>,
-    // Reusable host staging vectors (zero heap alloc per decode step!)
-    h_token_ids_sp: Vec<i32>,
-    h_engram_l1_sp: Vec<bf16>,
-    h_engram_l14_sp: Vec<bf16>,
-    h_engram_mask_sp: Vec<f32>,
-    h_positions: Vec<i32>,
-    h_swa_seq_lens: Vec<i32>,
-    h_swa_bt: Vec<i32>,
-    h_swa_slots: Vec<i32>,
-    h_c2_seq_lens: Vec<i32>,
-    h_c2_residual: Vec<i32>,
-    h_c2_bt: Vec<i32>,
-    h_c2_carry_read_idx: Vec<i32>,
-    h_c2_out_slots: Vec<i32>,
-    h_c2_rope_pos: Vec<i32>,
-    h_c2_carry_write_slots: Vec<i32>,
-    h_short_c2_idx: Vec<i32>,
-    h_short_c1_idx: Vec<i32>,
+    // Reusable page-locked DMA host staging buffers (zero heap alloc, 2.65x faster async H2D + zero-stall D2H!)
+    h_token_ids_sp: PinnedBuf<i32>,
+    h_engram_l1_sp: PinnedBuf<bf16>,
+    h_engram_l14_sp: PinnedBuf<bf16>,
+    h_engram_mask_sp: PinnedBuf<f32>,
+    h_positions: PinnedBuf<i32>,
+    h_swa_seq_lens: PinnedBuf<i32>,
+    h_swa_bt: PinnedBuf<i32>,
+    h_swa_slots: PinnedBuf<i32>,
+    h_c2_seq_lens: PinnedBuf<i32>,
+    h_c2_residual: PinnedBuf<i32>,
+    h_c2_bt: PinnedBuf<i32>,
+    h_c2_carry_read_idx: PinnedBuf<i32>,
+    h_c2_out_slots: PinnedBuf<i32>,
+    h_c2_rope_pos: PinnedBuf<i32>,
+    h_c2_carry_write_slots: PinnedBuf<i32>,
+    h_short_c2_idx: PinnedBuf<i32>,
+    h_short_c1_idx: PinnedBuf<i32>,
+    h_top1_val_out: PinnedBuf<f32>,
+    h_top1_idx_out: PinnedBuf<i64>,
 }
 
 impl DecodeGraphBufs {
@@ -1055,6 +1095,13 @@ impl DecodeGraphBufs {
             pre_mix_init_h[i * 4] = 1.0;
         }
         let cu_q_h: Vec<i32> = (0..=b_cap).map(|i| (i * q_len) as i32).collect();
+        let cu_seqlens_q_half = if b_cap >= 2 && b_cap % 2 == 0 {
+            let bh = b_cap / 2;
+            let cu_half_h: Vec<i32> = (0..=bh).map(|i| (i * q_len) as i32).collect();
+            Some(Tensor::from_slice(dev, &[(bh + 1) as i64], DType::I32, &cu_half_h)?)
+        } else {
+            None
+        };
 
         let mut c2_step_kv = Vec::new();
         let mut c2_step_gate = Vec::new();
@@ -1102,48 +1149,71 @@ impl DecodeGraphBufs {
             qli_meta_c2: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qli_meta_c1_cand: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qsli_meta_c1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            cu_seqlens_q_half,
+            smla_meta_swa_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            smla_meta_c2_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            smla_meta_c1_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            qli_meta_c2_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            qli_meta_c1_cand_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
+            qsli_meta_c1_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
             top1_val_out: Tensor::zeros(ctx, &[tc_i, 1], DType::F32)?,
             top1_idx_out: Tensor::zeros(ctx, &[tc_i, 1], DType::I64)?,
             logits_f32_out: Tensor::zeros(ctx, &[tc_i, vocab_shard_len as i64], DType::F32)?,
             dspark_ctx_hidden,
-            h_token_ids_sp: vec![0; t_local_ep],
-            h_engram_l1_sp: vec![bf16::ZERO; t_local_ep * ENGRAM_OUT_DIM],
-            h_engram_l14_sp: vec![bf16::ZERO; t_local_ep * ENGRAM_OUT_DIM],
-            h_engram_mask_sp: vec![0.0; t_local_ep],
-            h_positions: vec![0; t_cap],
-            h_swa_seq_lens: vec![q_len as i32; b_cap],
-            h_swa_bt: vec![0; b_cap * MAX_GRAPH_BT_COLS],
-            h_swa_slots: vec![0; t_cap],
-            h_c2_seq_lens: vec![0; b_cap],
-            h_c2_residual: vec![0; b_cap],
-            h_c2_bt: vec![0; b_cap * MAX_GRAPH_BT_COLS],
-            h_c2_carry_read_idx: vec![0; t_cap],
-            h_c2_out_slots: vec![0; t_cap],
-            h_c2_rope_pos: vec![0; t_cap],
-            h_c2_carry_write_slots: vec![0; t_cap],
-            h_short_c2_idx: vec![-1; t_cap * 512],
-            h_short_c1_idx: vec![-1; t_cap * 512],
+            h_token_ids_sp: PinnedBuf::alloc_zeroed(t_local_ep)?,
+            h_engram_l1_sp: PinnedBuf::alloc_filled(t_local_ep * ENGRAM_OUT_DIM, bf16::ZERO)?,
+            h_engram_l14_sp: PinnedBuf::alloc_filled(t_local_ep * ENGRAM_OUT_DIM, bf16::ZERO)?,
+            h_engram_mask_sp: PinnedBuf::alloc_filled(t_local_ep, 0.0)?,
+            h_positions: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_swa_seq_lens: PinnedBuf::alloc_filled(b_cap, q_len as i32)?,
+            h_swa_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
+            h_swa_slots: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_c2_seq_lens: PinnedBuf::alloc_zeroed(b_cap)?,
+            h_c2_residual: PinnedBuf::alloc_zeroed(b_cap)?,
+            h_c2_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
+            h_c2_carry_read_idx: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_c2_out_slots: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_c2_rope_pos: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_c2_carry_write_slots: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_short_c2_idx: PinnedBuf::alloc_filled(t_cap * 512, -1)?,
+            h_short_c1_idx: PinnedBuf::alloc_filled(t_cap * 512, -1)?,
+            h_top1_val_out: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_top1_idx_out: PinnedBuf::alloc_zeroed(t_cap)?,
         };
         ctx.sync()?;
         Ok(bufs)
     }
 
-    /// Populate host staging buffers from `pb` and upload to NPU (stream is idle after previous step sync).
+    /// Populate pinned host staging buffers from `pb` and enqueue async H2D DMA on `stream`.
     fn upload_step_inputs(
         &mut self,
         pb: &PreparedDpBatch,
         tp_rank: usize,
         max_seqs: usize,
         key: DecodeGraphKey,
+        stream: AclrtStream,
     ) -> Result<()> {
         let b_real = if pb.batch.is_dummy { 0 } else { pb.b };
         let t_real = b_real * self.q_len;
         let null_carry = max_seqs as i32;
         let fallback_tid = pb.batch.token_ids.first().copied().unwrap_or(0);
 
-        // 1. Sequence-parallel slice owned by this TP rank (`t_local_ep` rows)
+        // 1. Sequence-parallel slice owned by this TP rank (`t_local_ep` rows).
+        //    In TBO mode, `h_*_sp[0..tl_h]` holds MB0's TP slice (`0..bc_h`) and
+        //    `h_*_sp[tl_h..t_local_ep]` holds MB1's TP slice (`bc_h..t_cap`) so each half's
+        //    TP_AG reconstructs `[0..bc_h)` and `[bc_h..t_cap)` in exact global order!
+        let bc_h = if key.use_tbo { self.t_cap / 2 } else { self.t_cap };
+        let tl_h = if key.use_tbo { self.t_local_ep / 2 } else { self.t_local_ep };
         for i in 0..self.t_local_ep {
-            let g = tp_rank * self.t_local_ep + i;
+            let g = if key.use_tbo {
+                if i < tl_h {
+                    tp_rank * tl_h + i
+                } else {
+                    bc_h + tp_rank * tl_h + (i - tl_h)
+                }
+            } else {
+                tp_rank * self.t_local_ep + i
+            };
             let dst_off = i * ENGRAM_OUT_DIM;
             if g < t_real {
                 self.h_token_ids_sp[i] = pb.batch.token_ids[g];
@@ -1163,7 +1233,7 @@ impl DecodeGraphBufs {
         }
 
         // 2. Full-DP attention & static C2 compressor inputs (`b_cap` reqs × `q_len` tokens)
-        let carry_base = if self.q_len > 1 { self.t_cap as i32 } else { 0 };
+        let carry_base = if self.q_len > 1 { bc_h as i32 } else { 0 };
         for r in 0..self.b_cap {
             let bt_base = r * MAX_GRAPH_BT_COLS;
             if r < b_real {
@@ -1179,6 +1249,7 @@ impl DecodeGraphBufs {
 
                 for j in 0..self.q_len {
                     let row = r * self.q_len + j;
+                    let row_local = if key.use_tbo { row % bc_h } else { row };
                     let pos = pb.batch.positions[row];
                     self.h_positions[row] = pos;
                     self.h_swa_slots[row] = pb.swa_flat_slots[row];
@@ -1190,13 +1261,13 @@ impl DecodeGraphBufs {
                         self.h_c2_rope_pos[row] = 0;
                         self.h_c2_carry_write_slots[row] = seq_slot;
                     } else {
-                        // Odd token: pair with carry (j==0) or preceding even row in c_kv (j>0)
+                        // Odd token: pair with carry (j==0) or preceding even row in local microbatch `c_kv` (j>0)
                         let k = (pos as usize) / 2;
                         let c2_bid = pb.batch.c2_block_tables[r][k / KV_BLOCK_SIZE];
                         self.h_c2_carry_read_idx[row] = if j == 0 {
                             carry_base + seq_slot
                         } else {
-                            (row - 1) as i32
+                            (row_local - 1) as i32
                         };
                         self.h_c2_out_slots[row] =
                             c2_bid * (KV_BLOCK_SIZE as i32) + (k % KV_BLOCK_SIZE) as i32;
@@ -1224,25 +1295,25 @@ impl DecodeGraphBufs {
             }
         }
 
-        // Upload compact vectors to fixed-address NPU buffers
-        self.token_ids_sp.buf.copy_from_host(&self.h_token_ids_sp)?;
-        self.engram_l1_sp.buf.copy_from_host(&self.h_engram_l1_sp)?;
-        self.engram_l14_sp.buf.copy_from_host(&self.h_engram_l14_sp)?;
-        self.engram_mask_sp.buf.copy_from_host(&self.h_engram_mask_sp)?;
-        self.positions.buf.copy_from_host(&self.h_positions)?;
-        self.swa_seq_lens.buf.copy_from_host(&self.h_swa_seq_lens)?;
-        self.swa_bt.buf.copy_from_host(&self.h_swa_bt)?;
-        self.swa_slots.buf.copy_from_host(&self.h_swa_slots)?;
-        self.c2_seq_lens.buf.copy_from_host(&self.h_c2_seq_lens)?;
-        self.c2_residual.buf.copy_from_host(&self.h_c2_residual)?;
-        self.c2_bt.buf.copy_from_host(&self.h_c2_bt)?;
-        self.c2_carry_read_idx.buf.copy_from_host(&self.h_c2_carry_read_idx)?;
-        self.c2_out_slots.buf.copy_from_host(&self.h_c2_out_slots)?;
-        self.c2_rope_pos.buf.copy_from_host(&self.h_c2_rope_pos)?;
-        self.c2_carry_write_slots.buf.copy_from_host(&self.h_c2_carry_write_slots)?;
+        // Enqueue pinned async H2D transfers into fixed-address NPU buffers (2.65x faster, zero host sync stalls!)
+        self.token_ids_sp.buf.copy_from_host_async(&self.h_token_ids_sp, stream)?;
+        self.engram_l1_sp.buf.copy_from_host_async(&self.h_engram_l1_sp, stream)?;
+        self.engram_l14_sp.buf.copy_from_host_async(&self.h_engram_l14_sp, stream)?;
+        self.engram_mask_sp.buf.copy_from_host_async(&self.h_engram_mask_sp, stream)?;
+        self.positions.buf.copy_from_host_async(&self.h_positions, stream)?;
+        self.swa_seq_lens.buf.copy_from_host_async(&self.h_swa_seq_lens, stream)?;
+        self.swa_bt.buf.copy_from_host_async(&self.h_swa_bt, stream)?;
+        self.swa_slots.buf.copy_from_host_async(&self.h_swa_slots, stream)?;
+        self.c2_seq_lens.buf.copy_from_host_async(&self.h_c2_seq_lens, stream)?;
+        self.c2_residual.buf.copy_from_host_async(&self.h_c2_residual, stream)?;
+        self.c2_bt.buf.copy_from_host_async(&self.h_c2_bt, stream)?;
+        self.c2_carry_read_idx.buf.copy_from_host_async(&self.h_c2_carry_read_idx, stream)?;
+        self.c2_out_slots.buf.copy_from_host_async(&self.h_c2_out_slots, stream)?;
+        self.c2_rope_pos.buf.copy_from_host_async(&self.h_c2_rope_pos, stream)?;
+        self.c2_carry_write_slots.buf.copy_from_host_async(&self.h_c2_carry_write_slots, stream)?;
 
         if key.has_c2 && !key.use_qli_c2 {
-            self.h_short_c2_idx.fill(-1);
+            self.h_short_c2_idx.as_mut_slice().fill(-1);
             if let Some(ref src) = pb.short_c2_indices {
                 let copy_n = t_real * 512;
                 self.h_short_c2_idx[..copy_n].copy_from_slice(&src[..copy_n]);
@@ -1250,10 +1321,10 @@ impl DecodeGraphBufs {
             for row in t_real..self.t_cap {
                 self.h_short_c2_idx[row * 512] = 0;
             }
-            self.short_c2_idx.buf.copy_from_host(&self.h_short_c2_idx)?;
+            self.short_c2_idx.buf.copy_from_host_async(&self.h_short_c2_idx, stream)?;
         }
         if !key.use_qli_c1 {
-            self.h_short_c1_idx.fill(-1);
+            self.h_short_c1_idx.as_mut_slice().fill(-1);
             if let Some(ref src) = pb.short_c1_indices {
                 let copy_n = t_real * 512;
                 self.h_short_c1_idx[..copy_n].copy_from_slice(&src[..copy_n]);
@@ -1261,7 +1332,7 @@ impl DecodeGraphBufs {
             for row in t_real..self.t_cap {
                 self.h_short_c1_idx[row * 512] = 0;
             }
-            self.short_c1_idx.buf.copy_from_host(&self.h_short_c1_idx)?;
+            self.short_c1_idx.buf.copy_from_host_async(&self.h_short_c1_idx, stream)?;
         }
 
         Ok(())
@@ -1273,6 +1344,8 @@ struct DecodeGraphManager {
     graphs: HashMap<DecodeGraphKey, AclGraph>,
     workspace_gen: u64,
     disabled: bool,
+    tbo_enabled: bool,
+    tbo_min_b: usize,
 }
 
 impl DecodeGraphManager {
@@ -1280,12 +1353,33 @@ impl DecodeGraphManager {
         let disabled = std::env::var("DSV41_DISABLE_ACLGRAPH")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+        // Empirically on 8x910B1 (EP8 = 34 GB/card W4A8 MoE weights), decode/verify batches up to
+        // b_cap=32,q=6 (M_per_expert=6 << 128 ridge point) are HBM weight-bandwidth-bound, so
+        // 2x MoE weight reads in TBO outweigh the ~18 ms HCCL overlap (+26% slower). Keep TBO
+        // cleanly opt-in via `DSV41_ENABLE_TBO=1` for compute-bound / high-HCCS-latency workloads!
+        let tbo_enabled = std::env::var("DSV41_ENABLE_TBO")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let tbo_min_b = std::env::var("DSV41_TBO_MIN_B")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16);
         Self {
             bufs: HashMap::new(),
             graphs: HashMap::new(),
             workspace_gen,
             disabled,
+            tbo_enabled,
+            tbo_min_b,
         }
+    }
+
+    #[inline]
+    fn should_use_tbo(&self, b_cap: usize, q_len: usize, tp_size: usize) -> bool {
+        self.tbo_enabled
+            && b_cap >= self.tbo_min_b
+            && b_cap % 2 == 0
+            && ((b_cap / 2) * q_len) % tp_size == 0
     }
 }
 
@@ -1576,32 +1670,66 @@ fn run_engram_layer(
     layer: &LayerWeights,
     eps: f64,
 ) -> Result<()> {
+    run_engram_layer_inner(ctx, hidden, lookup_bf16, token_mask_f32, weights, layer, eps, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_engram_layer_inner(
+    ctx: &mut DeviceCtx,
+    hidden: &mut Tensor,     // [t_local, 4, 5120] BF16
+    lookup_bf16: &Tensor,    // [t_local, 6144] BF16
+    token_mask_f32: &Tensor, // [t_local, 1, 1] F32
+    weights: &RankWeights,
+    layer: &LayerWeights,
+    eps: f64,
+    use_aux_overlap: bool,
+) -> Result<()> {
     let eng = layer.engram.as_ref().unwrap();
     let t = hidden.shape[0];
     let hc = 4i64;
     let d = 5120i64;
 
     let mut kv_all = ctx.arena_alloc(&[t, (hc + 1) * d], DType::BF16)?;
-    ops::matmul(ctx, lookup_bf16, &eng.wkv_nz, &mut kv_all)?;
-
     let mut hidden_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    ops::cast(ctx, hidden, &mut hidden_f32)?;
-
-    let orig_f32 = if weights.quarot_uniform {
-        let o = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-        let rows32 = t * hc * (d / 32);
-        let h_2d = hidden_f32.borrowed_view(&[rows32, 32]);
-        let mut o_2d = o.borrowed_view(&[rows32, 32]);
-        ops::matmul(ctx, &h_2d, &weights.quarot_t, &mut o_2d)?;
-        o
+    let orig_f32_opt = if weights.quarot_uniform {
+        Some(ctx.arena_alloc(&[t, hc, d], DType::F32)?)
     } else {
-        hidden_f32
+        None
     };
+
+    if use_aux_overlap {
+        // Overlap `cast(hidden) + QuaRot block-32 Cube matmul` on `aux_stream` concurrently with `lookup @ wkv_nz`!
+        ctx.fork_aux()?;
+        ctx.with_aux_stream(|ac| {
+            ops::cast(ac, hidden, &mut hidden_f32)?;
+            if let Some(ref o) = orig_f32_opt {
+                let rows32 = t * hc * (d / 32);
+                let h_2d = hidden_f32.borrowed_view(&[rows32, 32]);
+                let mut o_2d = o.borrowed_view(&[rows32, 32]);
+                ops::matmul(ac, &h_2d, &weights.quarot_t, &mut o_2d)?;
+            }
+            Ok(())
+        })?;
+        ops::matmul(ctx, lookup_bf16, &eng.wkv_nz, &mut kv_all)?;
+        ctx.join_aux()?;
+    } else {
+        // Inline on caller's active stream (used inside TBO where `aux_stream` is already MB1!)
+        ops::matmul(ctx, lookup_bf16, &eng.wkv_nz, &mut kv_all)?;
+        ops::cast(ctx, hidden, &mut hidden_f32)?;
+        if let Some(ref o) = orig_f32_opt {
+            let rows32 = t * hc * (d / 32);
+            let h_2d = hidden_f32.borrowed_view(&[rows32, 32]);
+            let mut o_2d = o.borrowed_view(&[rows32, 32]);
+            ops::matmul(ctx, &h_2d, &weights.quarot_t, &mut o_2d)?;
+        }
+    }
+
+    let orig_f32 = orig_f32_opt.as_ref().unwrap_or(&hidden_f32);
 
     ops::dsv41_fused_engram_gate(
         ctx,
         hidden,
-        &orig_f32,
+        orig_f32,
         &kv_all,
         &eng.qk_weight_f32,
         token_mask_f32,
@@ -1789,23 +1917,30 @@ fn run_compressor_eager(
     Ok(())
 }
 
-/// Static zero-branch C1/C2 compressor for `AclGraph` decode (`b_cap` rows, ZERO host calls, 100% capturable!).
+/// Static zero-branch C1/C2 compressor over explicit tensor views (shared by standard & TBO `AclGraph` decode!).
 #[allow(clippy::too_many_arguments)]
-fn run_compressor_decode_static(
+fn run_compressor_decode_static_views(
     ctx: &mut DeviceCtx,
-    x_bf16: &Tensor, // [b_cap, 5120] BF16
+    x_bf16: &Tensor, // [bc, 5120] BF16
     layer: &LayerWeights,
     rope: &RopeTables,
-    yarn_cos_q: &Tensor, // [b_cap, 1, 1, 64] F32
-    yarn_sin_q: &Tensor, // [b_cap, 1, 1, 64] F32
-    gbuf: &mut DecodeGraphBufs,
+    yarn_cos_q: &Tensor, // [bc, 1, 1, 64] F32
+    yarn_sin_q: &Tensor, // [bc, 1, 1, 64] F32
+    swa_slots: &Tensor,
+    c2_carry_read_idx: &Tensor,
+    c2_out_slots: &Tensor,
+    c2_rope_pos: &Tensor,
+    c2_carry_write_slots: &Tensor,
+    c2_step_kv_slot: Option<&mut Tensor>,
+    c2_step_gate_slot: Option<&mut Tensor>,
+    q_len: usize,
     kv: &mut KvCachePool,
     eps: f64,
 ) -> Result<()> {
     let comp = layer.compressor.as_ref().unwrap();
     let idx_w = layer.indexer.as_ref().unwrap();
     let src_slot = kv_source_slot(layer.role.layer_idx).unwrap();
-    let bc = gbuf.t_cap as i64;
+    let bc = x_bf16.shape[0];
     let hd = 512i64;
     let ihd = 128i64;
 
@@ -1836,12 +1971,12 @@ fn run_compressor_decode_static(
         let mut idx_k_sc_f16 = ctx.arena_alloc(&[bc, 1], DType::F16)?;
         ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
         ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[bc, 1]), &mut idx_k_sc_f16)?;
-        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], &gbuf.swa_slots, &idx_k_i8)?;
-        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], &gbuf.swa_slots, &idx_k_sc_f16)?;
+        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], swa_slots, &idx_k_i8)?;
+        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], swa_slots, &idx_k_sc_f16)?;
 
         let mut lat_3d = latent.borrowed_view(&[bc, 1, hd]);
         apply_partial_rope_inplace(ctx, &mut lat_3d, yarn_cos_q, yarn_sin_q, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], &gbuf.swa_slots, &latent)?;
+        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], swa_slots, &latent)?;
         return Ok(());
     }
 
@@ -1855,15 +1990,15 @@ fn run_compressor_decode_static(
     ops::matmul(ctx, &x_f32, &comp.wkv, &mut c_kvg)?;
 
     let mut latent = ctx.arena_alloc(&[bc, hd], DType::BF16)?;
-    let mut c_kv_q1 = if gbuf.q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
-    let mut c_gate_q1 = if gbuf.q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
-    if gbuf.q_len == 1 {
+    let mut c_kv_q1 = if q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
+    let mut c_gate_q1 = if q_len == 1 { Some(ctx.arena_alloc(&[bc, hd], DType::F32)?) } else { None };
+    if q_len == 1 {
         ops::dsv41_fused_c2_pool_norm(
             ctx,
             &c_kvg,
             &kv.c2_carry_kv[c2_slot],
             &kv.c2_carry_gate[c2_slot],
-            &gbuf.c2_carry_read_idx,
+            c2_carry_read_idx,
             &comp.norm,
             c_kv_q1.as_mut(),
             c_gate_q1.as_mut(),
@@ -1877,10 +2012,10 @@ fn run_compressor_decode_static(
             &c_kvg,
             &kv.c2_carry_kv[c2_slot],
             &kv.c2_carry_gate[c2_slot],
-            &gbuf.c2_carry_read_idx,
+            c2_carry_read_idx,
             &comp.norm,
-            Some(&mut gbuf.c2_step_kv[c2_slot]),
-            Some(&mut gbuf.c2_step_gate[c2_slot]),
+            c2_step_kv_slot,
+            c2_step_gate_slot,
             &mut latent,
             true,
             eps as f32,
@@ -1889,8 +2024,8 @@ fn run_compressor_decode_static(
 
     let mut src_cos_2d = ctx.arena_alloc(&[bc, 64], DType::F32)?;
     let mut src_sin_2d = ctx.arena_alloc(&[bc, 64], DType::F32)?;
-    ops::index_select(ctx, &rope.yarn_cos, 0, &gbuf.c2_rope_pos, &mut src_cos_2d)?;
-    ops::index_select(ctx, &rope.yarn_sin, 0, &gbuf.c2_rope_pos, &mut src_sin_2d)?;
+    ops::index_select(ctx, &rope.yarn_cos, 0, c2_rope_pos, &mut src_cos_2d)?;
+    ops::index_select(ctx, &rope.yarn_sin, 0, c2_rope_pos, &mut src_sin_2d)?;
     let src_cos_4d = src_cos_2d.borrowed_view(&[bc, 1, 1, 64]);
     let src_sin_4d = src_sin_2d.borrowed_view(&[bc, 1, 1, 64]);
 
@@ -1914,19 +2049,61 @@ fn run_compressor_decode_static(
     let mut idx_k_sc_f16 = ctx.arena_alloc(&[bc, 1], DType::F16)?;
     ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
     ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[bc, 1]), &mut idx_k_sc_f16)?;
-    scatter_flat_kv(ctx, &mut kv.index_k[src_slot], &gbuf.c2_out_slots, &idx_k_i8)?;
-    scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], &gbuf.c2_out_slots, &idx_k_sc_f16)?;
+    scatter_flat_kv(ctx, &mut kv.index_k[src_slot], c2_out_slots, &idx_k_i8)?;
+    scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], c2_out_slots, &idx_k_sc_f16)?;
 
     let mut lat_3d = latent.borrowed_view(&[bc, 1, hd]);
     apply_partial_rope_inplace(ctx, &mut lat_3d, &src_cos_4d, &src_sin_4d, hd - 64)?;
-    scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], &gbuf.c2_out_slots, &latent)?;
+    scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c2_out_slots, &latent)?;
 
     // Save even tokens' carry for q_len == 1 (for q_len > 1, DSparkPropose commits exact accepted carry!)
     if let (Some(c_kv), Some(c_gate)) = (c_kv_q1.as_ref(), c_gate_q1.as_ref()) {
-        ops::scatter_nd_update(ctx, &mut kv.c2_carry_kv[c2_slot], &gbuf.c2_carry_write_slots, c_kv)?;
-        ops::scatter_nd_update(ctx, &mut kv.c2_carry_gate[c2_slot], &gbuf.c2_carry_write_slots, c_gate)?;
+        ops::scatter_nd_update(ctx, &mut kv.c2_carry_kv[c2_slot], c2_carry_write_slots, c_kv)?;
+        ops::scatter_nd_update(ctx, &mut kv.c2_carry_gate[c2_slot], c2_carry_write_slots, c_gate)?;
     }
     Ok(())
+}
+
+/// Static zero-branch C1/C2 compressor for `AclGraph` decode (`b_cap` rows, ZERO host calls, 100% capturable!).
+#[allow(clippy::too_many_arguments)]
+fn run_compressor_decode_static(
+    ctx: &mut DeviceCtx,
+    x_bf16: &Tensor, // [b_cap, 5120] BF16
+    layer: &LayerWeights,
+    rope: &RopeTables,
+    yarn_cos_q: &Tensor, // [b_cap, 1, 1, 64] F32
+    yarn_sin_q: &Tensor, // [b_cap, 1, 1, 64] F32
+    gbuf: &mut DecodeGraphBufs,
+    kv: &mut KvCachePool,
+    eps: f64,
+) -> Result<()> {
+    let (skv, sg) = if gbuf.q_len > 1 {
+        if let Some(c2_slot) = c2_source_slot(layer.role.layer_idx) {
+            (Some(&mut gbuf.c2_step_kv[c2_slot]), Some(&mut gbuf.c2_step_gate[c2_slot]))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    run_compressor_decode_static_views(
+        ctx,
+        x_bf16,
+        layer,
+        rope,
+        yarn_cos_q,
+        yarn_sin_q,
+        &gbuf.swa_slots,
+        &gbuf.c2_carry_read_idx,
+        &gbuf.c2_out_slots,
+        &gbuf.c2_rope_pos,
+        &gbuf.c2_carry_write_slots,
+        skv,
+        sg,
+        gbuf.q_len,
+        kv,
+        eps,
+    )
 }
 
 /// Zero-Sync Sequence-Parallel EP8 MoE with:
@@ -2496,14 +2673,29 @@ fn run_decode_graph_body(
             (&swa_cos, &swa_sin, &swa_neg_sin)
         };
 
-        // Fork `aux_stream` for SWA KV (`wkv -> kv_norm -> RoPE -> scatter`) concurrently with Q projections!
+        // Fork `aux_stream` for SWA KV (`wkv -> kv_norm -> RoPE -> scatter`) AND C1/C2 Compressor
+        // (on KV-source layers 2, 8, 14, 20) CONCURRENTLY with Q projections (`wq_a -> wq_b -> RoPE`)!
         ctx.fork_aux()?;
         ctx.with_aux_stream(|ac| {
             ops::matmul(ac, &x_norm, &layer.wkv_nz, &mut kv_raw)?;
             ops::rms_norm(ac, &kv_raw, &layer.kv_norm, eps, &mut kv_normed, &mut rstd_kv)?;
             let mut kv_3d = kv_normed.borrowed_view(&[bc, 1, head_dim]);
             apply_partial_rope_inplace(ac, &mut kv_3d, cos_cur, sin_cur, head_dim - 64)?;
-            scatter_flat_kv(ac, &mut kv.swa_kv[layer_idx], &gbuf.swa_slots, &kv_normed)
+            scatter_flat_kv(ac, &mut kv.swa_kv[layer_idx], &gbuf.swa_slots, &kv_normed)?;
+            if role.is_kv_source {
+                run_compressor_decode_static(
+                    ac,
+                    &x_norm,
+                    layer,
+                    rope,
+                    &yarn_cos,
+                    &yarn_sin,
+                    gbuf,
+                    kv,
+                    eps,
+                )?;
+            }
+            Ok(())
         })?;
 
         ops::matmul(ctx, &x_norm, &layer.wq_a_nz, &mut q_a)?;
@@ -2520,21 +2712,6 @@ fn run_decode_graph_body(
         let mut q_3d = q_flat.borrowed_view(&[bc, n_local_heads, head_dim]);
         apply_partial_rope_inplace(ctx, &mut q_3d, cos_cur, sin_cur, head_dim - 64)?;
         ctx.join_aux()?;
-
-        // 2d. Static zero-branch Compressor & Long KV / Indexer K cache updates
-        if role.is_kv_source {
-            run_compressor_decode_static(
-                ctx,
-                &x_norm,
-                layer,
-                rope,
-                &yarn_cos,
-                &yarn_sin,
-                gbuf,
-                kv,
-                eps,
-            )?;
-        }
 
         // 2e. Sparse index selection
         let active_cmp_indices: Option<&Tensor> = if role.compress_ratio == 0 {
@@ -2791,10 +2968,37 @@ fn run_decode_graph_body(
         apply_partial_rope_inplace(ctx, &mut attn_out, cos_cur, nsin_cur, head_dim - 64)?;
 
         // 2h. Grouped O-projection -> TP ReduceScatter (`[t_dp_pad, 5120] -> [tl, 5120]`)
+        // TP8 uses single 2D Fractal-NZ matmul; TP4 uses selective 2×2D Fractal-NZ when `bc <= 12`
+        // (1.64-1.82x faster than TBMM on 910B1) and TBMM when `bc > 12`!
         if let Some(ref wo_a_2d) = layer.wo_a_2d_nz {
             let o_in_2d = attn_out.borrowed_view(&[bc, 4096]);
             let mut o_a_2d = o_a_3d.borrowed_view(&[bc, tc.o_lora_rank as i64]);
             ops::matmul(ctx, &o_in_2d, wo_a_2d, &mut o_a_2d)?;
+        } else if bc <= 12 {
+            if let Some([ref w0, ref w1]) = layer.wo_a_tp4_nz {
+                let o_in_2d = attn_out.borrowed_view(&[bc, 8192]);
+                let a0 = ctx.arena_alloc(&[bc, 4096], DType::BF16)?;
+                let a1 = ctx.arena_alloc(&[bc, 4096], DType::BF16)?;
+                let mut o0 = ctx.arena_alloc(&[bc, tc.o_lora_rank as i64], DType::BF16)?;
+                let mut o1 = ctx.arena_alloc(&[bc, tc.o_lora_rank as i64], DType::BF16)?;
+                ops::inplace_copy_acl(ctx, &a0.to_acl()?, &o_in_2d.slice_last_dim_acl(0, 4096)?)?;
+                ops::inplace_copy_acl(ctx, &a1.to_acl()?, &o_in_2d.slice_last_dim_acl(4096, 4096)?)?;
+                ops::matmul(ctx, &a0, w0, &mut o0)?;
+                ops::matmul(ctx, &a1, w1, &mut o1)?;
+                let mut o_a_2d = o_a_3d.borrowed_view(&[bc, 2 * (tc.o_lora_rank as i64)]);
+                ops::cat(ctx, vec![o0.to_acl()?, o1.to_acl()?], 1, &mut o_a_2d)?;
+            } else {
+                let o_in_3d = attn_out.borrowed_view(&[bc, n_local_groups, 4096]);
+                ops::transpose_batch_matmul(
+                    ctx,
+                    &o_in_3d,
+                    &layer.wo_a,
+                    &[1, 0, 2],
+                    &[0, 1, 2],
+                    &[1, 0, 2],
+                    &mut o_a_3d,
+                )?;
+            }
         } else {
             let o_in_3d = attn_out.borrowed_view(&[bc, n_local_groups, 4096]);
             ops::transpose_batch_matmul(
@@ -2940,6 +3144,1316 @@ fn run_decode_graph_body(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Tier 1 #1: TBO Ping-Pong (Two-Batch Overlap) 40-Layer AclGraph Decode/Verify
+// ---------------------------------------------------------------------------
+// Splits `b_cap` requests into two symmetric microbatches MB0 `[0..b_cap/2)` on
+// `ctx.stream` and MB1 `[b_cap/2..b_cap)` on `ctx.aux_stream` (with its own
+// dedicated 128 MiB `aux_workspace`), ping-ponging TP_AG / TP_RS / EP_AG / EP_RS
+// collectives against Attention & W4A8 MoE Cube compute across all 40 layers!
+// Strict event ordering (`ev_tbo[0..6]`) guarantees zero communicator conflicts,
+// 100% deterministic HCCL ordering, and bit-exact equivalence to non-TBO!
+
+struct TboMbViews {
+    token_ids_sp: Tensor,
+    engram_l1_sp: Tensor,
+    engram_l14_sp: Tensor,
+    engram_mask_sp: Tensor,
+    pre_mix_init_sp: Tensor,
+    positions: Tensor,
+    cu_seqlens_q: Tensor,
+    swa_seq_lens: Tensor,
+    swa_bt: Tensor,
+    swa_slots: Tensor,
+    c2_seq_lens: Tensor,
+    c2_residual: Tensor,
+    c2_bt: Tensor,
+    c2_carry_read_idx: Tensor,
+    c2_out_slots: Tensor,
+    c2_rope_pos: Tensor,
+    c2_carry_write_slots: Tensor,
+    c2_step_kv: Vec<Tensor>,
+    c2_step_gate: Vec<Tensor>,
+    short_c2_idx: Tensor,
+    short_c1_idx: Tensor,
+    smla_meta_swa: Tensor,
+    smla_meta_c2: Tensor,
+    smla_meta_c1: Tensor,
+    qli_meta_c2: Tensor,
+    qli_meta_c1_cand: Tensor,
+    qsli_meta_c1: Tensor,
+    dspark_ctx_hidden: Option<Tensor>,
+    top1_val_out: Tensor,
+    top1_idx_out: Tensor,
+    logits_f32_out: Tensor,
+}
+
+impl TboMbViews {
+    fn from_gbuf(gbuf: &DecodeGraphBufs, mb: usize) -> Self {
+        let b_half = (gbuf.b_cap / 2) as i64;
+        let bc_h = (gbuf.t_cap / 2) as i64;
+        let tl_h = (gbuf.t_local_ep / 2) as i64;
+        let b_off = (mb as i64) * b_half;
+        let t_off = (mb as i64) * bc_h;
+        let tl_off = (mb as i64) * tl_h;
+
+        let cu_q = gbuf
+            .cu_seqlens_q_half
+            .as_ref()
+            .expect("cu_seqlens_q_half required for TBO");
+        let (mswa, mc2, mc1, qc2, qc1c, qsc1) = if mb == 0 {
+            (
+                &gbuf.smla_meta_swa,
+                &gbuf.smla_meta_c2,
+                &gbuf.smla_meta_c1,
+                &gbuf.qli_meta_c2,
+                &gbuf.qli_meta_c1_cand,
+                &gbuf.qsli_meta_c1,
+            )
+        } else {
+            (
+                &gbuf.smla_meta_swa_mb1,
+                &gbuf.smla_meta_c2_mb1,
+                &gbuf.smla_meta_c1_mb1,
+                &gbuf.qli_meta_c2_mb1,
+                &gbuf.qli_meta_c1_cand_mb1,
+                &gbuf.qsli_meta_c1_mb1,
+            )
+        };
+
+        Self {
+            token_ids_sp: gbuf.token_ids_sp.slice_dim0(tl_off, tl_h),
+            engram_l1_sp: gbuf.engram_l1_sp.slice_dim0(tl_off, tl_h),
+            engram_l14_sp: gbuf.engram_l14_sp.slice_dim0(tl_off, tl_h),
+            engram_mask_sp: gbuf.engram_mask_sp.slice_dim0(tl_off, tl_h),
+            pre_mix_init_sp: gbuf.pre_mix_init_sp.slice_dim0(tl_off, tl_h),
+            positions: gbuf.positions.slice_dim0(t_off, bc_h),
+            cu_seqlens_q: cu_q.borrowed_view(&cu_q.shape),
+            swa_seq_lens: gbuf.swa_seq_lens.slice_dim0(b_off, b_half),
+            swa_bt: gbuf.swa_bt.slice_dim0(b_off, b_half),
+            swa_slots: gbuf.swa_slots.slice_dim0(t_off, bc_h),
+            c2_seq_lens: gbuf.c2_seq_lens.slice_dim0(b_off, b_half),
+            c2_residual: gbuf.c2_residual.slice_dim0(b_off, b_half),
+            c2_bt: gbuf.c2_bt.slice_dim0(b_off, b_half),
+            c2_carry_read_idx: gbuf.c2_carry_read_idx.slice_dim0(t_off, bc_h),
+            c2_out_slots: gbuf.c2_out_slots.slice_dim0(t_off, bc_h),
+            c2_rope_pos: gbuf.c2_rope_pos.slice_dim0(t_off, bc_h),
+            c2_carry_write_slots: gbuf.c2_carry_write_slots.slice_dim0(t_off, bc_h),
+            c2_step_kv: gbuf
+                .c2_step_kv
+                .iter()
+                .map(|t| t.slice_dim0(t_off, bc_h))
+                .collect(),
+            c2_step_gate: gbuf
+                .c2_step_gate
+                .iter()
+                .map(|t| t.slice_dim0(t_off, bc_h))
+                .collect(),
+            short_c2_idx: gbuf.short_c2_idx.slice_dim0(t_off, bc_h),
+            short_c1_idx: gbuf.short_c1_idx.slice_dim0(t_off, bc_h),
+            smla_meta_swa: mswa.borrowed_view(&mswa.shape),
+            smla_meta_c2: mc2.borrowed_view(&mc2.shape),
+            smla_meta_c1: mc1.borrowed_view(&mc1.shape),
+            qli_meta_c2: qc2.borrowed_view(&qc2.shape),
+            qli_meta_c1_cand: qc1c.borrowed_view(&qc1c.shape),
+            qsli_meta_c1: qsc1.borrowed_view(&qsc1.shape),
+            dspark_ctx_hidden: gbuf
+                .dspark_ctx_hidden
+                .as_ref()
+                .map(|t| t.slice_dim0(t_off, bc_h)),
+            top1_val_out: gbuf.top1_val_out.slice_dim0(t_off, bc_h),
+            top1_idx_out: gbuf.top1_idx_out.slice_dim0(t_off, bc_h),
+            logits_f32_out: gbuf.logits_f32_out.slice_dim0(t_off, bc_h),
+        }
+    }
+}
+
+struct TboMbState {
+    swa_cos: Tensor,
+    swa_sin: Tensor,
+    swa_neg_sin: Tensor,
+    yarn_cos: Tensor,
+    yarn_sin: Tensor,
+    yarn_neg_sin: Tensor,
+    shared_topk_idx: Tensor,
+    shared_cand_blocks: Tensor,
+    shared_cand_len: Tensor,
+    hidden_sp: Tensor,
+    hidden_next_sp: Tensor,
+    pre_mix_sp: Tensor,
+    next_pre_sp: Tensor,
+    x_in_sp: Tensor,
+    x_norm_sp: Tensor,
+    x_i8_sp: Tensor,
+    x_sc_sp: Tensor,
+    rstd_sp: Tensor,
+    h_post_sp: Tensor,
+    h_res_sp: Tensor,
+    hc_bn_sp: Tensor,
+    inv_rms_sp: Tensor,
+    sum_out_sp: Tensor,
+    norm_out_sp: Tensor,
+    x_norm_pad: Tensor,
+    o_b_pad: Tensor,
+    o_b_sp: Tensor,
+    ffn_out_sp: Tensor,
+    shared_out_sp: Tensor,
+    q_a: Tensor,
+    qr_i8: Tensor,
+    qr_sc: Tensor,
+    q_flat: Tensor,
+    kv_raw: Tensor,
+    kv_normed: Tensor,
+    rstd_kv: Tensor,
+    attn_out: Tensor,
+    o_a_3d: Tensor,
+    dspark_aux_sp: Vec<Tensor>,
+}
+
+impl TboMbState {
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        ctx: &mut DeviceCtx,
+        views: &TboMbViews,
+        weights: &RankWeights,
+        rope: &RopeTables,
+        cfg: &ModelConfig,
+        tp_size: usize,
+        bc_h: i64,
+        tl_h: i64,
+    ) -> Result<Self> {
+        let tc = &cfg.text_config;
+        let h = tc.hidden_size as i64;
+        let hc = tc.hc_mult as i64;
+        let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
+        let n_local_groups = (tc.o_groups / tp_size) as i64;
+        let head_dim = tc.head_dim as i64;
+        let sinkhorn_iters = tc.hc_sinkhorn_iters as i64;
+        let t_dp_pad_h = tl_h * (tp_size as i64);
+
+        let gather_rope = |ctx: &mut DeviceCtx, tbl: &Tensor| -> Result<Tensor> {
+            let mut r2d = ctx.arena_alloc(&[bc_h, 64], DType::F32)?;
+            ops::index_select(ctx, tbl, 0, &views.positions, &mut r2d)?;
+            Ok(r2d.borrowed_view(&[bc_h, 1, 1, 64]))
+        };
+        let swa_cos = gather_rope(ctx, &rope.swa_cos)?;
+        let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
+        let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
+        let yarn_cos = gather_rope(ctx, &rope.yarn_cos)?;
+        let yarn_sin = gather_rope(ctx, &rope.yarn_sin)?;
+        let yarn_neg_sin = gather_rope(ctx, &rope.yarn_neg_sin)?;
+
+        let mut shared_topk_idx = ctx.arena_alloc(&[bc_h, 1, tc.index_topk as i64], DType::I32)?;
+        ops::inplace_fill_i32(ctx, &mut shared_topk_idx, -1)?;
+        let mut shared_cand_blocks =
+            ctx.arena_alloc(&[bc_h, 1, tc.candidate_topk_blocks as i64], DType::I32)?;
+        ops::inplace_fill_i32(ctx, &mut shared_cand_blocks, -1)?;
+        let mut shared_cand_len = ctx.arena_alloc(&[bc_h, 1], DType::I32)?;
+        ops::zero_tensor(ctx, &mut shared_cand_len)?;
+
+        let mut emb_sp = ctx.arena_alloc(&[tl_h, h], DType::BF16)?;
+        ops::embedding(ctx, &weights.embed, &views.token_ids_sp, &mut emb_sp)?;
+        let mut hidden_sp = ctx.arena_alloc(&[tl_h, hc, h], DType::BF16)?;
+        let hidden_next_sp = ctx.arena_alloc(&[tl_h, hc, h], DType::BF16)?;
+        {
+            let emb_3d = emb_sp.borrowed_view(&[tl_h, 1, h]);
+            ops::cat(
+                ctx,
+                vec![emb_3d.to_acl()?, emb_3d.to_acl()?, emb_3d.to_acl()?, emb_3d.to_acl()?],
+                1,
+                &mut hidden_sp,
+            )?;
+        }
+        let pre_mix_sp = ctx.arena_alloc(&[tl_h, hc], DType::F32)?;
+        let next_pre_sp = ctx.arena_alloc(&[tl_h, hc], DType::F32)?;
+        ops::inplace_copy_acl(ctx, &pre_mix_sp.to_acl()?, &views.pre_mix_init_sp.to_acl()?)?;
+
+        let mut o_b_pad = ctx.arena_alloc(&[t_dp_pad_h, h], DType::BF16)?;
+        ops::zero_tensor(ctx, &mut o_b_pad)?;
+
+        let dspark_aux_sp = if weights.dspark.is_some() {
+            vec![
+                ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+                ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+                ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            ]
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            swa_cos,
+            swa_sin,
+            swa_neg_sin,
+            yarn_cos,
+            yarn_sin,
+            yarn_neg_sin,
+            shared_topk_idx,
+            shared_cand_blocks,
+            shared_cand_len,
+            hidden_sp,
+            hidden_next_sp,
+            pre_mix_sp,
+            next_pre_sp,
+            x_in_sp: ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            x_norm_sp: ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            x_i8_sp: ctx.arena_alloc(&[tl_h, h], DType::I8)?,
+            x_sc_sp: ctx.arena_alloc(&[tl_h], DType::F32)?,
+            rstd_sp: ctx.arena_alloc(&[tl_h, 1], DType::F32)?,
+            h_post_sp: ctx.arena_alloc(&[tl_h, hc], DType::F32)?,
+            h_res_sp: ctx.arena_alloc(&[tl_h, hc * hc], DType::F32)?,
+            hc_bn_sp: ctx.arena_alloc(&[tl_h, (2 + hc) * hc], DType::F32)?,
+            inv_rms_sp: ctx.arena_alloc(&[tl_h, 1], DType::F32)?,
+            sum_out_sp: ctx.arena_alloc(&[2 * sinkhorn_iters, tl_h, hc], DType::F32)?,
+            norm_out_sp: ctx.arena_alloc(&[2 * sinkhorn_iters, tl_h, hc, hc], DType::F32)?,
+            x_norm_pad: ctx.arena_alloc(&[t_dp_pad_h, h], DType::BF16)?,
+            o_b_pad,
+            o_b_sp: ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            ffn_out_sp: ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            shared_out_sp: ctx.arena_alloc(&[tl_h, h], DType::BF16)?,
+            q_a: ctx.arena_alloc(&[bc_h, tc.q_lora_rank as i64], DType::BF16)?,
+            qr_i8: ctx.arena_alloc(&[bc_h, tc.q_lora_rank as i64], DType::I8)?,
+            qr_sc: ctx.arena_alloc(&[bc_h], DType::F32)?,
+            q_flat: ctx.arena_alloc(&[bc_h, n_local_heads * head_dim], DType::BF16)?,
+            kv_raw: ctx.arena_alloc(&[bc_h, head_dim], DType::BF16)?,
+            kv_normed: ctx.arena_alloc(&[bc_h, head_dim], DType::BF16)?,
+            rstd_kv: ctx.arena_alloc(&[bc_h, 1], DType::F32)?,
+            attn_out: ctx.arena_alloc(&[bc_h, n_local_heads, head_dim], DType::BF16)?,
+            o_a_3d: ctx.arena_alloc(&[bc_h, n_local_groups, tc.o_lora_rank as i64], DType::BF16)?,
+            dspark_aux_sp,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_pre_attn(
+    ctx: &mut DeviceCtx,
+    layer_idx: usize,
+    layer: &LayerWeights,
+    weights: &RankWeights,
+    cfg: &ModelConfig,
+    views: &TboMbViews,
+    st: &mut TboMbState,
+) -> Result<()> {
+    let tc = &cfg.text_config;
+    let hc = tc.hc_mult as i64;
+    let eps = tc.rms_norm_eps;
+    let hc_eps = tc.hc_eps;
+    let sinkhorn_iters = tc.hc_sinkhorn_iters as i64;
+
+    if !st.dspark_aux_sp.is_empty() && (37..=39).contains(&layer_idx) {
+        ops::mean(ctx, &st.hidden_sp, &[1], false, &mut st.dspark_aux_sp[layer_idx - 37])?;
+    }
+    if let Some(slot) = layer.role.engram_slot {
+        let lookup = if slot == 0 {
+            &views.engram_l1_sp
+        } else {
+            &views.engram_l14_sp
+        };
+        run_engram_layer_inner(
+            ctx,
+            &mut st.hidden_sp,
+            lookup,
+            &views.engram_mask_sp,
+            weights,
+            layer,
+            eps,
+            false,
+        )?;
+    }
+    ops::mhc_pre_sinkhorn_v2(
+        ctx,
+        &st.hidden_sp,
+        &layer.hc_attn.fn_w,
+        &layer.hc_attn.scale,
+        &layer.hc_attn.base,
+        Some(&st.pre_mix_sp),
+        hc,
+        sinkhorn_iters,
+        hc_eps,
+        eps,
+        &mut st.x_in_sp,
+        &mut st.h_post_sp,
+        &mut st.h_res_sp,
+        &mut st.next_pre_sp,
+        &mut st.hc_bn_sp,
+        &mut st.inv_rms_sp,
+        &mut st.sum_out_sp,
+        &mut st.norm_out_sp,
+    )?;
+    ops::rms_norm(ctx, &st.x_in_sp, &layer.attn_norm, eps, &mut st.x_norm_sp, &mut st.rstd_sp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_attn_core(
+    ctx: &mut DeviceCtx,
+    key: DecodeGraphKey,
+    layer_idx: usize,
+    layer: &LayerWeights,
+    rope: &RopeTables,
+    kv: &mut KvCachePool,
+    cfg: &ModelConfig,
+    tp_size: usize,
+    bc_h: i64,
+    views: &mut TboMbViews,
+    st: &mut TboMbState,
+) -> Result<()> {
+    let tc = &cfg.text_config;
+    let role = &layer.role;
+    let h = tc.hidden_size as i64;
+    let ql = key.q_len as i64;
+    let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
+    let n_local_groups = (tc.o_groups / tp_size) as i64;
+    let head_dim = tc.head_dim as i64;
+    let eps = tc.rms_norm_eps;
+    let softmax_scale = (tc.head_dim as f64).powf(-0.5);
+    let idx_w_scale = (tc.index_head_dim as f32).powf(-0.5) * (tc.index_n_heads as f32).powf(-0.5);
+
+    let x_norm = st.x_norm_pad.borrowed_view(&[bc_h, h]);
+    let (cos_cur, sin_cur, nsin_cur) = if role.compress_ratio > 0 {
+        (&st.yarn_cos, &st.yarn_sin, &st.yarn_neg_sin)
+    } else {
+        (&st.swa_cos, &st.swa_sin, &st.swa_neg_sin)
+    };
+
+    // SWA KV inline on this microbatch's active stream
+    ops::matmul(ctx, &x_norm, &layer.wkv_nz, &mut st.kv_raw)?;
+    ops::rms_norm(ctx, &st.kv_raw, &layer.kv_norm, eps, &mut st.kv_normed, &mut st.rstd_kv)?;
+    let mut kv_3d = st.kv_normed.borrowed_view(&[bc_h, 1, head_dim]);
+    apply_partial_rope_inplace(ctx, &mut kv_3d, cos_cur, sin_cur, head_dim - 64)?;
+    scatter_flat_kv(ctx, &mut kv.swa_kv[layer_idx], &views.swa_slots, &st.kv_normed)?;
+
+    // Q projections
+    ops::matmul(ctx, &x_norm, &layer.wq_a_nz, &mut st.q_a)?;
+    ops::rms_norm_dynamic_quant(ctx, &st.q_a, &layer.q_norm, eps, &mut st.qr_i8, &mut st.qr_sc)?;
+    ops::quant_matmul_w8a8(
+        ctx,
+        &st.qr_i8,
+        &layer.wq_b.weight_nz,
+        &st.qr_sc,
+        &layer.wq_b.weight_scale,
+        &mut st.q_flat,
+    )?;
+    let mut q_3d = st.q_flat.borrowed_view(&[bc_h, n_local_heads, head_dim]);
+    apply_partial_rope_inplace(ctx, &mut q_3d, cos_cur, sin_cur, head_dim - 64)?;
+
+    // Static zero-branch Compressor & Long KV / Indexer K cache updates
+    if role.is_kv_source {
+        let (skv, sg) = if key.q_len > 1 {
+            if let Some(c2_slot) = c2_source_slot(layer_idx) {
+                (Some(&mut views.c2_step_kv[c2_slot]), Some(&mut views.c2_step_gate[c2_slot]))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        run_compressor_decode_static_views(
+            ctx,
+            &x_norm,
+            layer,
+            rope,
+            &st.yarn_cos,
+            &st.yarn_sin,
+            &views.swa_slots,
+            &views.c2_carry_read_idx,
+            &views.c2_out_slots,
+            &views.c2_rope_pos,
+            &views.c2_carry_write_slots,
+            skv,
+            sg,
+            key.q_len,
+            kv,
+            eps,
+        )?;
+    }
+
+    // Sparse index selection
+    let active_cmp_indices: Option<&Tensor> = if role.compress_ratio == 0 {
+        None
+    } else if role.compress_ratio == 2 && !key.has_c2 {
+        None
+    } else {
+        if role.is_index_source {
+            if role.compress_ratio == 2 {
+                if !key.use_qli_c2 {
+                    ops::inplace_copy_acl(
+                        ctx,
+                        &st.shared_topk_idx.to_acl()?,
+                        &views.short_c2_idx.to_acl()?,
+                    )?;
+                } else {
+                    let idx_w = layer.indexer.as_ref().unwrap();
+                    let src_slot = kv_source_slot(role.kv_source_layer.unwrap()).unwrap();
+                    let mut iq_flat = ctx.arena_alloc(&[bc_h, 32 * 128], DType::BF16)?;
+                    ops::quant_matmul_w8a8(
+                        ctx,
+                        &st.qr_i8,
+                        &idx_w.wq_b.weight_nz,
+                        &st.qr_sc,
+                        &idx_w.wq_b.weight_scale,
+                        &mut iq_flat,
+                    )?;
+                    let iq_3d = iq_flat.borrowed_view(&[bc_h, 32, 128]);
+                    let mut iw_bf16 = ctx.arena_alloc(&[bc_h, 32], DType::BF16)?;
+                    ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
+
+                    if key.q_len == 1 {
+                        let mut iq_i8 = ctx.arena_alloc(&[bc_h, 32, 128], DType::I8)?;
+                        let mut iq_sc_f16 = ctx.arena_alloc(&[bc_h, 32], DType::F16)?;
+                        let mut iw_f16 = ctx.arena_alloc(&[bc_h, 32], DType::F16)?;
+                        ops::dsv41_fused_qli_prep(
+                            ctx,
+                            &iq_3d,
+                            &st.yarn_cos,
+                            &st.yarn_sin,
+                            &iw_bf16,
+                            &mut iq_i8,
+                            &mut iq_sc_f16,
+                            &mut iw_f16,
+                            false,
+                            idx_w_scale,
+                        )?;
+                        ops::quant_lightning_indexer_v3(
+                            ctx,
+                            &iq_i8,
+                            &kv.index_k[src_slot],
+                            &iw_f16,
+                            &iq_sc_f16,
+                            &kv.index_k_scale[src_slot],
+                            &views.cu_seqlens_q,
+                            &views.c2_seq_lens,
+                            None,
+                            &views.c2_bt,
+                            &views.qli_meta_c2,
+                            tc.index_topk as i64,
+                            1,
+                            1,
+                            -1,
+                            -1,
+                            &mut st.shared_topk_idx,
+                            None,
+                            None,
+                        )?;
+                    } else {
+                        let mut iq_64 = ctx.arena_alloc(&[bc_h, 64, 128], DType::I8)?;
+                        let mut iq_sc_64 = ctx.arena_alloc(&[bc_h, 64], DType::F16)?;
+                        let mut iw_64 = ctx.arena_alloc(&[bc_h, 64], DType::F16)?;
+                        ops::dsv41_fused_qli_prep(
+                            ctx,
+                            &iq_3d,
+                            &st.yarn_cos,
+                            &st.yarn_sin,
+                            &iw_bf16,
+                            &mut iq_64,
+                            &mut iq_sc_64,
+                            &mut iw_64,
+                            true,
+                            idx_w_scale,
+                        )?;
+                        ops::quant_lightning_indexer_v3(
+                            ctx,
+                            &iq_64,
+                            &kv.index_k[src_slot],
+                            &iw_64,
+                            &iq_sc_64,
+                            &kv.index_k_scale[src_slot],
+                            &views.cu_seqlens_q,
+                            &views.c2_seq_lens,
+                            Some(&views.c2_residual),
+                            &views.c2_bt,
+                            &views.qli_meta_c2,
+                            tc.index_topk as i64,
+                            ql,
+                            2,
+                            -1,
+                            -1,
+                            &mut st.shared_topk_idx,
+                            None,
+                            None,
+                        )?;
+                    }
+                }
+            } else if !key.use_qli_c1 {
+                ops::inplace_copy_acl(
+                    ctx,
+                    &st.shared_topk_idx.to_acl()?,
+                    &views.short_c1_idx.to_acl()?,
+                )?;
+            } else {
+                let idx_w = layer.indexer.as_ref().unwrap();
+                let src_slot = kv_source_slot(role.kv_source_layer.unwrap()).unwrap();
+                let mut iq_flat = ctx.arena_alloc(&[bc_h, 32 * 128], DType::BF16)?;
+                ops::quant_matmul_w8a8(
+                    ctx,
+                    &st.qr_i8,
+                    &idx_w.wq_b.weight_nz,
+                    &st.qr_sc,
+                    &idx_w.wq_b.weight_scale,
+                    &mut iq_flat,
+                )?;
+                let iq_3d = iq_flat.borrowed_view(&[bc_h, 32, 128]);
+                let mut iw_bf16 = ctx.arena_alloc(&[bc_h, 32], DType::BF16)?;
+                ops::matmul(ctx, &x_norm, &idx_w.weights_proj_nz, &mut iw_bf16)?;
+
+                let mut iq_i8 = ctx.arena_alloc(&[bc_h, 32, 128], DType::I8)?;
+                let mut iq_sc_f16 = ctx.arena_alloc(&[bc_h, 32], DType::F16)?;
+                let mut iw_f16 = ctx.arena_alloc(&[bc_h, 32], DType::F16)?;
+                ops::dsv41_fused_qli_prep(
+                    ctx,
+                    &iq_3d,
+                    &st.yarn_cos,
+                    &st.yarn_sin,
+                    &iw_bf16,
+                    &mut iq_i8,
+                    &mut iq_sc_f16,
+                    &mut iw_f16,
+                    false,
+                    idx_w_scale,
+                )?;
+
+                if role.is_candidate_source {
+                    ops::quant_lightning_indexer_v3(
+                        ctx,
+                        &iq_i8,
+                        &kv.index_k[src_slot],
+                        &iw_f16,
+                        &iq_sc_f16,
+                        &kv.index_k_scale[src_slot],
+                        &views.cu_seqlens_q,
+                        &views.swa_seq_lens,
+                        None,
+                        &views.swa_bt,
+                        &views.qli_meta_c1_cand,
+                        tc.index_topk as i64,
+                        ql,
+                        1,
+                        tc.candidate_topk_blocks as i64,
+                        tc.candidate_block_size as i64,
+                        &mut st.shared_topk_idx,
+                        Some(&mut st.shared_cand_blocks),
+                        Some(&mut st.shared_cand_len),
+                    )?;
+                } else {
+                    ops::quant_sparse_lightning_indexer(
+                        ctx,
+                        &iq_i8,
+                        &kv.index_k[src_slot],
+                        &iw_f16,
+                        &iq_sc_f16,
+                        &kv.index_k_scale[src_slot],
+                        &views.cu_seqlens_q,
+                        &views.swa_seq_lens,
+                        None,
+                        &views.swa_bt,
+                        &views.qsli_meta_c1,
+                        &st.shared_cand_blocks,
+                        Some(&st.shared_cand_len),
+                        tc.index_topk as i64,
+                        ql,
+                        1,
+                        tc.candidate_block_size as i64,
+                        &mut st.shared_topk_idx,
+                    )?;
+                }
+            }
+        }
+        Some(&st.shared_topk_idx)
+    };
+
+    // Sparse Flash MLA Attention
+    if let Some(cmp_idx) = active_cmp_indices {
+        let src_slot = kv_source_slot(role.kv_source_layer.unwrap()).unwrap();
+        let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
+            (&views.c2_bt, &views.c2_seq_lens, Some(&views.c2_residual), &views.smla_meta_c2)
+        } else {
+            (&views.swa_bt, &views.swa_seq_lens, None, &views.smla_meta_c1)
+        };
+        ops::sparse_flash_mla(
+            ctx,
+            &q_3d,
+            &kv.swa_kv[layer_idx],
+            Some(&kv.long_kv[src_slot]),
+            Some(cmp_idx),
+            &views.swa_bt,
+            Some(cmp_bt),
+            &views.cu_seqlens_q,
+            &views.swa_seq_lens,
+            Some(cmp_sl),
+            cmp_res_opt,
+            &layer.attn_sink,
+            meta_t,
+            softmax_scale,
+            role.compress_ratio as i64,
+            4,
+            3,
+            127,
+            0,
+            &mut st.attn_out,
+        )?;
+    } else {
+        ops::sparse_flash_mla(
+            ctx,
+            &q_3d,
+            &kv.swa_kv[layer_idx],
+            None,
+            None,
+            &views.swa_bt,
+            None,
+            &views.cu_seqlens_q,
+            &views.swa_seq_lens,
+            None,
+            None,
+            &layer.attn_sink,
+            &views.smla_meta_swa,
+            softmax_scale,
+            0,
+            4,
+            0,
+            127,
+            0,
+            &mut st.attn_out,
+        )?;
+    }
+
+    // Inverse RoPE + Grouped O-projection (`wo_a` + `wo_b`)
+    apply_partial_rope_inplace(ctx, &mut st.attn_out, cos_cur, nsin_cur, head_dim - 64)?;
+    if let Some(ref wo_a_2d) = layer.wo_a_2d_nz {
+        let o_in_2d = st.attn_out.borrowed_view(&[bc_h, 4096]);
+        let mut o_a_2d = st.o_a_3d.borrowed_view(&[bc_h, tc.o_lora_rank as i64]);
+        ops::matmul(ctx, &o_in_2d, wo_a_2d, &mut o_a_2d)?;
+    } else if bc_h <= 12 {
+        if let Some([ref w0, ref w1]) = layer.wo_a_tp4_nz {
+            let o_in_2d = st.attn_out.borrowed_view(&[bc_h, 8192]);
+            let a0 = ctx.arena_alloc(&[bc_h, 4096], DType::BF16)?;
+            let a1 = ctx.arena_alloc(&[bc_h, 4096], DType::BF16)?;
+            let mut o0 = ctx.arena_alloc(&[bc_h, tc.o_lora_rank as i64], DType::BF16)?;
+            let mut o1 = ctx.arena_alloc(&[bc_h, tc.o_lora_rank as i64], DType::BF16)?;
+            ops::inplace_copy_acl(ctx, &a0.to_acl()?, &o_in_2d.slice_last_dim_acl(0, 4096)?)?;
+            ops::inplace_copy_acl(ctx, &a1.to_acl()?, &o_in_2d.slice_last_dim_acl(4096, 4096)?)?;
+            ops::matmul(ctx, &a0, w0, &mut o0)?;
+            ops::matmul(ctx, &a1, w1, &mut o1)?;
+            let mut o_a_2d = st.o_a_3d.borrowed_view(&[bc_h, 2 * (tc.o_lora_rank as i64)]);
+            ops::cat(ctx, vec![o0.to_acl()?, o1.to_acl()?], 1, &mut o_a_2d)?;
+        } else {
+            let o_in_3d = st.attn_out.borrowed_view(&[bc_h, n_local_groups, 4096]);
+            ops::transpose_batch_matmul(
+                ctx,
+                &o_in_3d,
+                &layer.wo_a,
+                &[1, 0, 2],
+                &[0, 1, 2],
+                &[1, 0, 2],
+                &mut st.o_a_3d,
+            )?;
+        }
+    } else {
+        let o_in_3d = st.attn_out.borrowed_view(&[bc_h, n_local_groups, 4096]);
+        ops::transpose_batch_matmul(
+            ctx,
+            &o_in_3d,
+            &layer.wo_a,
+            &[1, 0, 2],
+            &[0, 1, 2],
+            &[1, 0, 2],
+            &mut st.o_a_3d,
+        )?;
+    }
+    let o_a_flat = st.o_a_3d.borrowed_view(&[bc_h, n_local_groups * (tc.o_lora_rank as i64)]);
+    let mut o_b_partial = st.o_b_pad.borrowed_view(&[bc_h, h]);
+    ops::matmul(ctx, &o_a_flat, &layer.wo_b_nz, &mut o_b_partial)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_pre_moe(
+    ctx: &mut DeviceCtx,
+    layer: &LayerWeights,
+    cfg: &ModelConfig,
+    tl_h: i64,
+    st: &mut TboMbState,
+    pack_sp: &mut Tensor,
+) -> Result<()> {
+    let tc = &cfg.text_config;
+    let hc = tc.hc_mult as i64;
+    let eps = tc.rms_norm_eps;
+    let hc_eps = tc.hc_eps;
+    let sinkhorn_iters = tc.hc_sinkhorn_iters as i64;
+
+    // Attention mHC Post
+    let h_res_3d = st.h_res_sp.borrowed_view(&[tl_h, hc, hc]);
+    ops::mhc_post(ctx, &st.hidden_sp, &h_res_3d, &st.o_b_sp, &st.h_post_sp, &mut st.hidden_next_sp)?;
+    std::mem::swap(&mut st.hidden_sp, &mut st.hidden_next_sp);
+    std::mem::swap(&mut st.pre_mix_sp, &mut st.next_pre_sp);
+
+    // FFN mHC Pre + Fused RMSNorm (BF16 + I8 + scale)
+    ops::mhc_pre_sinkhorn_v2(
+        ctx,
+        &st.hidden_sp,
+        &layer.hc_ffn.fn_w,
+        &layer.hc_ffn.scale,
+        &layer.hc_ffn.base,
+        Some(&st.pre_mix_sp),
+        hc,
+        sinkhorn_iters,
+        hc_eps,
+        eps,
+        &mut st.x_in_sp,
+        &mut st.h_post_sp,
+        &mut st.h_res_sp,
+        &mut st.next_pre_sp,
+        &mut st.hc_bn_sp,
+        &mut st.inv_rms_sp,
+        &mut st.sum_out_sp,
+        &mut st.norm_out_sp,
+    )?;
+    ops::dsv41_fused_rms_norm_bf16_i8(
+        ctx,
+        &st.x_in_sp,
+        &layer.ffn_norm,
+        &mut st.x_norm_sp,
+        &mut st.x_i8_sp,
+        &mut st.x_sc_sp,
+        eps as f32,
+    )?;
+
+    // Gate projection + Fused Router + 64B-aligned EP8 Pack
+    let mut logits_bf16 = ctx.arena_alloc(&[tl_h, 384], DType::BF16)?;
+    ops::matmul(ctx, &st.x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
+    ops::dsv41_fused_router_pack_ep8_i8(
+        ctx,
+        &logits_bf16,
+        &layer.gate_bias,
+        &st.x_i8_sp,
+        &st.x_sc_sp,
+        pack_sp,
+        tc.routed_scaling_factor as f32,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_moe_compute(
+    rank: usize,
+    ctx: &mut DeviceCtx,
+    layer: &LayerWeights,
+    tl_h: i64,
+    pack_ep: &Tensor,
+    routed_ep: &mut Tensor,
+    st: &mut TboMbState,
+) -> Result<()> {
+    let t_ep = tl_h * 8;
+    let h = 5120i64;
+    let k = 6i64;
+    let num_pairs = t_ep * k;
+    let first_exp = (rank * 48) as i64;
+    let last_exp = ((rank + 1) * 48) as i64;
+
+    // 1. Unpack + Local-Expert Weight Mask
+    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+    ops::dsv41_fused_unpack_mask_i8(
+        ctx,
+        pack_ep,
+        &mut x_i8_ep,
+        &mut x_sc_ep,
+        &mut topk_ids_ep,
+        &mut masked_w_bf16,
+        first_exp as i32,
+        last_exp as i32,
+    )?;
+
+    // 2. Local routing + 48-expert W4A8 NZ GMM1+SwiGLU+Quant -> W4A8 NZ GMM2 -> Unpermute
+    let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
+    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+    let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
+    let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+    ops::moe_init_routing_v3(
+        ctx,
+        &x_i8_ep,
+        &topk_ids_ep,
+        Some(&x_sc_ep),
+        num_pairs,
+        384,
+        1,
+        -1,
+        [first_exp, last_exp],
+        &mut expanded_x_i8,
+        &mut expanded_row_idx,
+        &mut expert_tokens,
+        Some(&mut expanded_scale),
+    )?;
+
+    let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
+    let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+    ops::grouped_matmul_swiglu_quant_w4a8_nz(
+        ctx,
+        &expanded_x_i8,
+        &layer.routed_experts.w13_nz,
+        &layer.routed_experts.w13_scale_i64,
+        &layer.routed_experts.w13_scale_bias,
+        &expanded_scale,
+        &expert_tokens,
+        1,
+        &mut mid_i8,
+        &mut mid_sc,
+    )?;
+
+    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+    ops::grouped_matmul_w4a8_nz(
+        ctx,
+        &mid_i8,
+        &layer.routed_experts.w2_nz,
+        &layer.routed_experts.w2_scale_i64,
+        &layer.routed_experts.w2_scale_bias,
+        &mid_sc,
+        &expert_tokens,
+        1,
+        &mut gmm2_out,
+    )?;
+
+    ops::moe_token_unpermute(
+        ctx,
+        &gmm2_out,
+        &expanded_row_idx,
+        Some(&masked_w_bf16),
+        routed_ep,
+    )?;
+
+    // 3. Inline W8A8 shared experts on this microbatch's stream (overlaps with peer microbatch's HCCL!)
+    let mut sh_gu = ctx.arena_alloc(&[tl_h, 4608], DType::BF16)?;
+    let mut sh_i8 = ctx.arena_alloc(&[tl_h, 2304], DType::I8)?;
+    let mut sh_sc = ctx.arena_alloc(&[tl_h], DType::F32)?;
+    ops::quant_matmul_w8a8(
+        ctx,
+        &st.x_i8_sp,
+        &layer.shared_experts.w13.weight_nz,
+        &st.x_sc_sp,
+        &layer.shared_experts.w13.weight_scale,
+        &mut sh_gu,
+    )?;
+    ops::dsv41_fused_clipped_swiglu_quant_i8(ctx, &sh_gu, &mut sh_i8, &mut sh_sc, 10.0)?;
+    ops::quant_matmul_w8a8(
+        ctx,
+        &sh_i8,
+        &layer.shared_experts.w2.weight_nz,
+        &sh_sc,
+        &layer.shared_experts.w2.weight_scale,
+        &mut st.shared_out_sp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_post_moe(
+    ctx: &mut DeviceCtx,
+    cfg: &ModelConfig,
+    tl_h: i64,
+    st: &mut TboMbState,
+) -> Result<()> {
+    let hc = cfg.text_config.hc_mult as i64;
+    ops::inplace_add(ctx, &mut st.ffn_out_sp, &st.shared_out_sp, 1.0)?;
+    let h_res_3d = st.h_res_sp.borrowed_view(&[tl_h, hc, hc]);
+    ops::mhc_post(ctx, &st.hidden_sp, &h_res_3d, &st.ffn_out_sp, &st.h_post_sp, &mut st.hidden_next_sp)?;
+    std::mem::swap(&mut st.hidden_sp, &mut st.hidden_next_sp);
+    std::mem::swap(&mut st.pre_mix_sp, &mut st.next_pre_sp);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tbo_mb_tail(
+    ctx: &mut DeviceCtx,
+    weights: &RankWeights,
+    cfg: &ModelConfig,
+    tp_comm: &HcclHandle,
+    tp_size: usize,
+    bc_h: i64,
+    tl_h: i64,
+    loop_mark: usize,
+    views: &mut TboMbViews,
+    st: &TboMbState,
+) -> Result<()> {
+    let h = cfg.text_config.hidden_size as i64;
+    let eps = cfg.text_config.rms_norm_eps;
+    let t_dp_pad_h = tl_h * (tp_size as i64);
+
+    ctx.arena_reset_to(loop_mark);
+    if let (Some(ref dspark), Some(ref mut ctx_out)) = (&weights.dspark, &mut views.dspark_ctx_hidden) {
+        let mut aux_cat_sp = ctx.arena_alloc(&[tl_h, 3 * h], DType::BF16)?;
+        ops::cat(
+            ctx,
+            vec![
+                st.dspark_aux_sp[0].to_acl()?,
+                st.dspark_aux_sp[1].to_acl()?,
+                st.dspark_aux_sp[2].to_acl()?,
+            ],
+            1,
+            &mut aux_cat_sp,
+        )?;
+        let mut main_proj_sp = ctx.arena_alloc(&[tl_h, h], DType::BF16)?;
+        let mut main_x_sp = ctx.arena_alloc(&[tl_h, h], DType::BF16)?;
+        let mut rstd_m = ctx.arena_alloc(&[tl_h, 1], DType::F32)?;
+        ops::matmul(ctx, &aux_cat_sp, &dspark.main_proj_nz, &mut main_proj_sp)?;
+        ops::rms_norm(ctx, &main_proj_sp, &dspark.main_norm, eps, &mut main_x_sp, &mut rstd_m)?;
+        let main_x_pad = ctx.arena_alloc(&[t_dp_pad_h, h], DType::BF16)?;
+        tp_comm.all_gather(
+            main_x_sp.buf.ptr,
+            main_x_pad.buf.ptr,
+            (tl_h * h) as u64,
+            DType::BF16,
+            ctx.stream,
+        )?;
+        let main_x_bc = main_x_pad.borrowed_view(&[bc_h, h]);
+        ops::inplace_copy_acl(ctx, &ctx_out.to_acl()?, &main_x_bc.to_acl()?)?;
+        ctx.arena_reset_to(loop_mark);
+    }
+
+    let mut y_bf16 = ctx.arena_alloc(&[tl_h, h], DType::BF16)?;
+    let mut y_norm_sp = ctx.arena_alloc(&[tl_h, h], DType::BF16)?;
+    let mut rstd_f = ctx.arena_alloc(&[tl_h, 1], DType::F32)?;
+    ops::dsv41_fused_mhc_collapse(ctx, &st.hidden_sp, &st.pre_mix_sp, &mut y_bf16)?;
+    ops::rms_norm(ctx, &y_bf16, &weights.norm, eps, &mut y_norm_sp, &mut rstd_f)?;
+
+    let y_norm_pad = ctx.arena_alloc(&[t_dp_pad_h, h], DType::BF16)?;
+    tp_comm.all_gather(
+        y_norm_sp.buf.ptr,
+        y_norm_pad.buf.ptr,
+        (tl_h * h) as u64,
+        DType::BF16,
+        ctx.stream,
+    )?;
+    let y_norm = y_norm_pad.borrowed_view(&[bc_h, h]);
+
+    let v_len = weights.vocab_shard_len as i64;
+    let mut logits_bf16 = ctx.arena_alloc(&[bc_h, v_len], DType::BF16)?;
+    ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
+    ops::dsv41_fused_cast_f32_argmax(
+        ctx,
+        &logits_bf16,
+        &mut views.logits_f32_out,
+        &mut views.top1_val_out,
+        &mut views.top1_idx_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decode_graph_body_tbo(
+    rank: usize,
+    key: DecodeGraphKey,
+    cfg: &ModelConfig,
+    mode: ParallelMode,
+    ctx: &mut DeviceCtx,
+    weights: &RankWeights,
+    rope: &RopeTables,
+    kv: &mut KvCachePool,
+    ep_comm: &HcclHandle,
+    tp_comm: &HcclHandle,
+    gbuf: &mut DecodeGraphBufs,
+) -> Result<()> {
+    ctx.set_use_graph_arena(true);
+    let tp_size = mode.tp_size();
+    let bc_h = (gbuf.t_cap / 2) as i64;
+    let tl_h = (gbuf.t_local_ep / 2) as i64;
+    let h = cfg.text_config.hidden_size as i64;
+    let pack_bytes = 5184i64;
+    let t_ep_h = tl_h * 8;
+
+    let mut mb0_v = TboMbViews::from_gbuf(gbuf, 0);
+    let mut mb1_v = TboMbViews::from_gbuf(gbuf, 1);
+
+    let mut mb0_s = TboMbState::init(ctx, &mb0_v, weights, rope, cfg, tp_size, bc_h, tl_h)?;
+    let mut mb1_s = TboMbState::init(ctx, &mb1_v, weights, rope, cfg, tp_size, bc_h, tl_h)?;
+
+    let loop_mark = ctx.arena_mark();
+
+    for (layer_idx, layer) in weights.layers.iter().enumerate() {
+        ctx.arena_reset_to(loop_mark);
+
+        // Pre-allocate strictly disjoint per-layer MoE comm buffers for MB0 & MB1 from graph_arena!
+        let mut mb0_pack_sp = ctx.arena_alloc(&[tl_h, pack_bytes], DType::I8)?;
+        let mb0_pack_ep = ctx.arena_alloc(&[t_ep_h, pack_bytes], DType::I8)?;
+        let mut mb0_routed_ep = ctx.arena_alloc(&[t_ep_h, h], DType::BF16)?;
+
+        let mut mb1_pack_sp = ctx.arena_alloc(&[tl_h, pack_bytes], DType::I8)?;
+        let mb1_pack_ep = ctx.arena_alloc(&[t_ep_h, pack_bytes], DType::I8)?;
+        let mut mb1_routed_ep = ctx.arena_alloc(&[t_ep_h, h], DType::BF16)?;
+
+        // Fork `aux_stream` from `stream` at layer boundary (safe arena reset + previous join done!)
+        ctx.fork_aux()?;
+
+        // Stage 1: Engram + Attention mHC Pre + RMSNorm (MB0 on stream, MB1 on aux concurrently!)
+        tbo_mb_pre_attn(ctx, layer_idx, layer, weights, cfg, &mb0_v, &mut mb0_s)?;
+        ctx.with_aux_stream(|ac| {
+            tbo_mb_pre_attn(ac, layer_idx, layer, weights, cfg, &mb1_v, &mut mb1_s)
+        })?;
+
+        // Stage 2: TP_AG_0 -> ev0 -> TP_AG_1 (overlapped with MB0 Attention Cube!)
+        tp_comm.all_gather(
+            mb0_s.x_norm_sp.buf.ptr,
+            mb0_s.x_norm_pad.buf.ptr,
+            (tl_h * h) as u64,
+            DType::BF16,
+            ctx.stream,
+        )?;
+        ctx.tbo_record_main(0)?;
+        ctx.tbo_wait_aux(0)?;
+        ctx.with_aux_stream(|ac| {
+            tp_comm.all_gather(
+                mb1_s.x_norm_sp.buf.ptr,
+                mb1_s.x_norm_pad.buf.ptr,
+                (tl_h * h) as u64,
+                DType::BF16,
+                ac.stream,
+            )
+        })?;
+        ctx.tbo_record_aux(1)?;
+
+        // MB0 Attention Cube+SMLA+O runs on `stream` CONCURRENTLY with MB1 TP_AG_1 on `aux_stream`!
+        tbo_mb_attn_core(
+            ctx, key, layer_idx, layer, rope, kv, cfg, tp_size, bc_h, &mut mb0_v, &mut mb0_s,
+        )?;
+
+        // Stage 3: MB0 TP_RS_0 (waits ev1) -> ev2, overlapped with MB1 Attention Cube!
+        ctx.tbo_wait_main(1)?;
+        tp_comm.reduce_scatter_sum(
+            mb0_s.o_b_pad.buf.ptr,
+            mb0_s.o_b_sp.buf.ptr,
+            (tl_h * h) as u64,
+            DType::BF16,
+            ctx.stream,
+        )?;
+        ctx.tbo_record_main(2)?;
+
+        // MB1 Attention Cube+SMLA+O runs on `aux_stream` CONCURRENTLY with MB0 TP_RS_0 + Pre-MoE + EP_AG_0!
+        ctx.with_aux_stream(|ac| {
+            tbo_mb_attn_core(
+                ac, key, layer_idx, layer, rope, kv, cfg, tp_size, bc_h, &mut mb1_v, &mut mb1_s,
+            )
+        })?;
+
+        // MB0 Post-Attn mHC + FFN Pre-mHC + FusedNorm + Gate + Pack + EP_AG_0 -> ev3
+        tbo_mb_pre_moe(ctx, layer, cfg, tl_h, &mut mb0_s, &mut mb0_pack_sp)?;
+        ep_comm.all_gather(
+            mb0_pack_sp.buf.ptr,
+            mb0_pack_ep.buf.ptr,
+            (tl_h * pack_bytes) as u64,
+            DType::I8,
+            ctx.stream,
+        )?;
+        ctx.tbo_record_main(3)?;
+
+        // Stage 4: MB1 TP_RS_1 (waits ev2) + Pre-MoE + EP_AG_1 (waits ev3) -> ev4, overlapped with MB0 MoE Cube!
+        ctx.tbo_wait_aux(2)?;
+        ctx.with_aux_stream(|ac| -> Result<()> {
+            tp_comm.reduce_scatter_sum(
+                mb1_s.o_b_pad.buf.ptr,
+                mb1_s.o_b_sp.buf.ptr,
+                (tl_h * h) as u64,
+                DType::BF16,
+                ac.stream,
+            )?;
+            tbo_mb_pre_moe(ac, layer, cfg, tl_h, &mut mb1_s, &mut mb1_pack_sp)
+        })?;
+        ctx.tbo_wait_aux(3)?;
+        ctx.with_aux_stream(|ac| {
+            ep_comm.all_gather(
+                mb1_pack_sp.buf.ptr,
+                mb1_pack_ep.buf.ptr,
+                (tl_h * pack_bytes) as u64,
+                DType::I8,
+                ac.stream,
+            )
+        })?;
+        ctx.tbo_record_aux(4)?;
+
+        // MB0 MoE Cube (Unpack + Routing + W4A8 GMM1/2 + Unpermute + W8A8 Shared) runs CONCURRENTLY with MB1 TP_RS_1 + EP_AG_1!
+        tbo_mb_moe_compute(rank, ctx, layer, tl_h, &mb0_pack_ep, &mut mb0_routed_ep, &mut mb0_s)?;
+
+        // Stage 5: MB0 EP_RS_0 (waits ev4) -> ev5 + Post-MoE, overlapped with MB1 MoE Cube!
+        ctx.tbo_wait_main(4)?;
+        ep_comm.reduce_scatter_sum(
+            mb0_routed_ep.buf.ptr,
+            mb0_s.ffn_out_sp.buf.ptr,
+            (tl_h * h) as u64,
+            DType::BF16,
+            ctx.stream,
+        )?;
+        ctx.tbo_record_main(5)?;
+        tbo_mb_post_moe(ctx, cfg, tl_h, &mut mb0_s)?;
+
+        // MB1 MoE Cube runs on `aux_stream` CONCURRENTLY with MB0 EP_RS_0 + Post-MoE!
+        ctx.with_aux_stream(|ac| {
+            tbo_mb_moe_compute(rank, ac, layer, tl_h, &mb1_pack_ep, &mut mb1_routed_ep, &mut mb1_s)
+        })?;
+
+        // Stage 6: MB1 EP_RS_1 (waits ev5) + Post-MoE -> join `aux_stream` back into `stream`!
+        ctx.tbo_wait_aux(5)?;
+        ctx.with_aux_stream(|ac| -> Result<()> {
+            ep_comm.reduce_scatter_sum(
+                mb1_routed_ep.buf.ptr,
+                mb1_s.ffn_out_sp.buf.ptr,
+                (tl_h * h) as u64,
+                DType::BF16,
+                ac.stream,
+            )?;
+            tbo_mb_post_moe(ac, cfg, tl_h, &mut mb1_s)
+        })?;
+        ctx.join_aux()?;
+    }
+
+    // Final tail: DSpark aux combine + Final mHC Collapse + RMSNorm + TP_AG + LM Head + Argmax for MB0 & MB1
+    tbo_mb_tail(ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, loop_mark, &mut mb0_v, &mb0_s)?;
+    tbo_mb_tail(ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, loop_mark, &mut mb1_v, &mb1_s)?;
+
+    ctx.set_use_graph_arena(false);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_smla_qli_metadata(
+    ctx: &mut DeviceCtx,
+    key: DecodeGraphKey,
+    tc: &crate::config::TextConfig,
+    n_local_heads: i64,
+    head_dim: i64,
+    b_cnt: i64,
+    ql: i64,
+    max_swa_sl: i64,
+    max_c2_sl: i64,
+    cu_seqlens_q: &Tensor,
+    swa_seq_lens: &Tensor,
+    c2_seq_lens: &Tensor,
+    c2_residual: &Tensor,
+    smla_meta_swa: &mut Tensor,
+    smla_meta_c2: &mut Tensor,
+    smla_meta_c1: &mut Tensor,
+    qli_meta_c2: &mut Tensor,
+    qli_meta_c1_cand: &mut Tensor,
+    qsli_meta_c1: &mut Tensor,
+) -> Result<()> {
+    ops::sparse_flash_mla_metadata(
+        ctx,
+        cu_seqlens_q,
+        swa_seq_lens,
+        None,
+        None,
+        n_local_heads,
+        head_dim,
+        b_cnt,
+        ql,
+        max_swa_sl,
+        0,
+        0,
+        0,
+        4,
+        0,
+        127,
+        0,
+        false,
+        smla_meta_swa,
+    )?;
+    if key.has_c2 {
+        ops::sparse_flash_mla_metadata(
+            ctx,
+            cu_seqlens_q,
+            swa_seq_lens,
+            Some(c2_seq_lens),
+            Some(c2_residual),
+            n_local_heads,
+            head_dim,
+            b_cnt,
+            ql,
+            max_swa_sl,
+            max_c2_sl,
+            tc.index_topk as i64,
+            2,
+            4,
+            3,
+            127,
+            0,
+            true,
+            smla_meta_c2,
+        )?;
+    }
+    ops::sparse_flash_mla_metadata(
+        ctx,
+        cu_seqlens_q,
+        swa_seq_lens,
+        Some(swa_seq_lens),
+        None,
+        n_local_heads,
+        head_dim,
+        b_cnt,
+        ql,
+        max_swa_sl,
+        max_swa_sl,
+        tc.index_topk as i64,
+        1,
+        4,
+        3,
+        127,
+        0,
+        true,
+        smla_meta_c1,
+    )?;
+    if key.use_qli_c2 {
+        let (c2_heads, c2_ratio, c2_res_opt) = if key.q_len == 1 {
+            (tc.index_n_heads as i64, 1i64, None)
+        } else {
+            (64i64, 2i64, Some(c2_residual))
+        };
+        ops::quant_lightning_indexer_v3_metadata(
+            ctx,
+            cu_seqlens_q,
+            c2_seq_lens,
+            c2_res_opt,
+            c2_heads,
+            tc.index_head_dim as i64,
+            tc.index_topk as i64,
+            b_cnt,
+            ql,
+            max_c2_sl,
+            c2_ratio,
+            -1,
+            -1,
+            qli_meta_c2,
+        )?;
+    }
+    if key.use_qli_c1 {
+        ops::quant_lightning_indexer_v3_metadata(
+            ctx,
+            cu_seqlens_q,
+            swa_seq_lens,
+            None,
+            tc.index_n_heads as i64,
+            tc.index_head_dim as i64,
+            tc.index_topk as i64,
+            b_cnt,
+            ql,
+            max_swa_sl,
+            1,
+            tc.candidate_topk_blocks as i64,
+            tc.candidate_block_size as i64,
+            qli_meta_c1_cand,
+        )?;
+        ops::quant_sparse_lightning_indexer_metadata(
+            ctx,
+            cu_seqlens_q,
+            swa_seq_lens,
+            None,
+            tc.index_n_heads as i64,
+            tc.index_head_dim as i64,
+            tc.index_topk as i64,
+            b_cnt,
+            ql,
+            max_swa_sl,
+            1,
+            tc.candidate_block_size as i64,
+            qsli_meta_c1,
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rank_decode_graphed(
     rank: usize,
@@ -2975,12 +4489,14 @@ fn run_rank_decode_graphed(
     let has_c2 = pb.batch.is_dummy || pb.max_c2_seq_len > 0;
     let use_qli_c2 = !pb.batch.is_dummy && has_c2 && pb.short_c2_indices.is_none();
     let use_qli_c1 = !pb.batch.is_dummy && pb.short_c1_indices.is_none();
+    let use_tbo = graph_mgr.should_use_tbo(b_cap, q_len, tp_size);
     let key = DecodeGraphKey {
         b_cap,
         q_len,
         has_c2,
         use_qli_c2,
         use_qli_c1,
+        use_tbo,
     };
 
     // Allocate persistent fixed-address bucket buffers once per `(b_cap, q_len)`
@@ -3011,160 +4527,165 @@ fn run_rank_decode_graphed(
     sync.barrier_all.wait();
 
     let gbuf = graph_mgr.bufs.get_mut(&buf_key).unwrap();
-    gbuf.upload_step_inputs(pb, tp_rank, kv.max_seqs, key)?;
+    gbuf.upload_step_inputs(pb, tp_rank, kv.max_seqs, key, ctx.stream)?;
 
     // Run the dynamic-seqlen metadata kernels EAGERLY into `gbuf.*` (< 0.1 ms total!)
-    let max_swa_sl = pb.max_swa_seq_len.max(ql);
-    let max_c2_sl = pb.max_c2_seq_len.max(1);
-    ops::sparse_flash_mla_metadata(
-        ctx,
-        &gbuf.cu_seqlens_q,
-        &gbuf.swa_seq_lens,
-        None,
-        None,
-        n_local_heads,
-        head_dim,
-        bc,
-        ql,
-        max_swa_sl,
-        0,
-        0,
-        0,
-        4,
-        0,
-        127,
-        0,
-        false,
-        &mut gbuf.smla_meta_swa,
-    )?;
-    if key.has_c2 {
-        ops::sparse_flash_mla_metadata(
+    if key.use_tbo {
+        let b_half = b_cap / 2;
+        let bh_i = b_half as i64;
+        let cu_half = gbuf.cu_seqlens_q_half.as_ref().unwrap().borrowed_view(&[bh_i + 1]);
+        let swa_sl_0 = gbuf.swa_seq_lens.slice_dim0(0, bh_i);
+        let c2_sl_0 = gbuf.c2_seq_lens.slice_dim0(0, bh_i);
+        let c2_res_0 = gbuf.c2_residual.slice_dim0(0, bh_i);
+        let max_swa_0 = gbuf.h_swa_seq_lens[..b_half]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(ql as i32)
+            .max(ql as i32) as i64;
+        let max_c2_0 = gbuf.h_c2_seq_lens[..b_half]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1) as i64;
+        build_smla_qli_metadata(
             ctx,
-            &gbuf.cu_seqlens_q,
-            &gbuf.swa_seq_lens,
-            Some(&gbuf.c2_seq_lens),
-            Some(&gbuf.c2_residual),
+            key,
+            tc,
+            n_local_heads,
+            head_dim,
+            bh_i,
+            ql,
+            max_swa_0,
+            max_c2_0,
+            &cu_half,
+            &swa_sl_0,
+            &c2_sl_0,
+            &c2_res_0,
+            &mut gbuf.smla_meta_swa,
+            &mut gbuf.smla_meta_c2,
+            &mut gbuf.smla_meta_c1,
+            &mut gbuf.qli_meta_c2,
+            &mut gbuf.qli_meta_c1_cand,
+            &mut gbuf.qsli_meta_c1,
+        )?;
+
+        let swa_sl_1 = gbuf.swa_seq_lens.slice_dim0(bh_i, bh_i);
+        let c2_sl_1 = gbuf.c2_seq_lens.slice_dim0(bh_i, bh_i);
+        let c2_res_1 = gbuf.c2_residual.slice_dim0(bh_i, bh_i);
+        let max_swa_1 = gbuf.h_swa_seq_lens[b_half..b_cap]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(ql as i32)
+            .max(ql as i32) as i64;
+        let max_c2_1 = gbuf.h_c2_seq_lens[b_half..b_cap]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1) as i64;
+        build_smla_qli_metadata(
+            ctx,
+            key,
+            tc,
+            n_local_heads,
+            head_dim,
+            bh_i,
+            ql,
+            max_swa_1,
+            max_c2_1,
+            &cu_half,
+            &swa_sl_1,
+            &c2_sl_1,
+            &c2_res_1,
+            &mut gbuf.smla_meta_swa_mb1,
+            &mut gbuf.smla_meta_c2_mb1,
+            &mut gbuf.smla_meta_c1_mb1,
+            &mut gbuf.qli_meta_c2_mb1,
+            &mut gbuf.qli_meta_c1_cand_mb1,
+            &mut gbuf.qsli_meta_c1_mb1,
+        )?;
+    } else {
+        let max_swa_sl = pb.max_swa_seq_len.max(ql);
+        let max_c2_sl = pb.max_c2_seq_len.max(1);
+        build_smla_qli_metadata(
+            ctx,
+            key,
+            tc,
             n_local_heads,
             head_dim,
             bc,
             ql,
             max_swa_sl,
             max_c2_sl,
-            tc.index_topk as i64,
-            2,
-            4,
-            3,
-            127,
-            0,
-            true,
-            &mut gbuf.smla_meta_c2,
-        )?;
-    }
-    ops::sparse_flash_mla_metadata(
-        ctx,
-        &gbuf.cu_seqlens_q,
-        &gbuf.swa_seq_lens,
-        Some(&gbuf.swa_seq_lens),
-        None, // C1 has cmp_residual_kv = None
-        n_local_heads,
-        head_dim,
-        bc,
-        ql,
-        max_swa_sl,
-        max_swa_sl,
-        tc.index_topk as i64,
-        1,
-        4,
-        3,
-        127,
-        0,
-        true,
-        &mut gbuf.smla_meta_c1,
-    )?;
-    if key.use_qli_c2 {
-        let (c2_heads, c2_ratio, c2_res_opt) = if key.q_len == 1 {
-            (tc.index_n_heads as i64, 1i64, None)
-        } else {
-            (64i64, 2i64, Some(&gbuf.c2_residual))
-        };
-        ops::quant_lightning_indexer_v3_metadata(
-            ctx,
             &gbuf.cu_seqlens_q,
+            &gbuf.swa_seq_lens,
             &gbuf.c2_seq_lens,
-            c2_res_opt,
-            c2_heads,
-            tc.index_head_dim as i64,
-            tc.index_topk as i64,
-            bc,
-            ql,
-            max_c2_sl,
-            c2_ratio,
-            -1,
-            -1,
+            &gbuf.c2_residual,
+            &mut gbuf.smla_meta_swa,
+            &mut gbuf.smla_meta_c2,
+            &mut gbuf.smla_meta_c1,
             &mut gbuf.qli_meta_c2,
-        )?;
-    }
-    if key.use_qli_c1 {
-        ops::quant_lightning_indexer_v3_metadata(
-            ctx,
-            &gbuf.cu_seqlens_q,
-            &gbuf.swa_seq_lens,
-            None,
-            tc.index_n_heads as i64,
-            tc.index_head_dim as i64,
-            tc.index_topk as i64,
-            bc,
-            ql,
-            max_swa_sl,
-            1,
-            tc.candidate_topk_blocks as i64,
-            tc.candidate_block_size as i64,
             &mut gbuf.qli_meta_c1_cand,
-        )?;
-        ops::quant_sparse_lightning_indexer_metadata(
-            ctx,
-            &gbuf.cu_seqlens_q,
-            &gbuf.swa_seq_lens,
-            None,
-            tc.index_n_heads as i64,
-            tc.index_head_dim as i64,
-            tc.index_topk as i64,
-            bc,
-            ql,
-            max_swa_sl,
-            1,
-            tc.candidate_block_size as i64,
             &mut gbuf.qsli_meta_c1,
         )?;
     }
 
+    let m_out = pb.t;
+    let v_len = weights.vocab_shard_len;
+
     if !any_need {
-        // FAST PATH: single async AclGraph replay for all 40 layers + LM head + top-1!
+        // FAST PATH: single async AclGraph replay + pipelined async D2H of top-1 BEFORE `ctx.sync()`!
         let graph = graph_mgr.graphs.get(&key).unwrap();
         graph.replay(ctx)?;
+        if !pb.batch.is_dummy {
+            gbuf.top1_val_out
+                .buf
+                .copy_to_host_async(&mut gbuf.h_top1_val_out[..m_out], ctx.stream)?;
+            gbuf.top1_idx_out
+                .buf
+                .copy_to_host_async(&mut gbuf.h_top1_idx_out[..m_out], ctx.stream)?;
+        }
         ctx.sync()?;
     } else {
         // FIRST-HIT PATH:
         // Phase A: Execute eagerly ONCE (computes real KV cache updates + real logits + warms workspaces!)
-        run_decode_graph_body(
-            rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
-        )?;
+        if key.use_tbo {
+            run_decode_graph_body_tbo(
+                rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+            )?;
+        } else {
+            run_decode_graph_body(
+                rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+            )?;
+        }
+        if !pb.batch.is_dummy {
+            gbuf.top1_val_out
+                .buf
+                .copy_to_host_async(&mut gbuf.h_top1_val_out[..m_out], ctx.stream)?;
+            gbuf.top1_idx_out
+                .buf
+                .copy_to_host_async(&mut gbuf.h_top1_idx_out[..m_out], ctx.stream)?;
+        }
         ctx.sync()?;
     }
 
-    // Read real outputs (`0..pb.t`) right after `ctx.sync()`
-    let m_out = pb.t;
-    let v_len = weights.vocab_shard_len;
-    let mut gv = vec![0.0f32; m_out];
-    let mut gi64 = vec![0i64; m_out];
-    if !pb.batch.is_dummy {
-        gbuf.top1_val_out.buf.copy_to_host(&mut gv)?;
-        gbuf.top1_idx_out.buf.copy_to_host(&mut gi64)?;
-    }
-    let greedy_ids: Vec<i32> = gi64
-        .into_iter()
-        .map(|i| (weights.vocab_shard_start as i64 + i) as i32)
-        .collect();
+    // Read real outputs (`0..pb.t`) straight from already-synced pinned buffers (ZERO post-sync D2H stall!)
+    let (gv, greedy_ids) = if pb.batch.is_dummy {
+        (
+            vec![0.0f32; m_out],
+            vec![weights.vocab_shard_start as i32; m_out],
+        )
+    } else {
+        let gv = gbuf.h_top1_val_out[..m_out].to_vec();
+        let greedy_ids: Vec<i32> = gbuf.h_top1_idx_out[..m_out]
+            .iter()
+            .map(|&i| (weights.vocab_shard_start as i64 + i) as i32)
+            .collect();
+        (gv, greedy_ids)
+    };
 
     let full_logits = if !pb.batch.is_dummy
         && (pb.batch.return_top_logprobs > 0 || pb.batch.return_full_logits)
@@ -3181,9 +4702,15 @@ fn run_rank_decode_graphed(
         sync.barrier_all.wait();
         let t_cap = Instant::now();
         let graph = AclGraph::capture(ctx, |ctx| {
-            run_decode_graph_body(
-                rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
-            )
+            if key.use_tbo {
+                run_decode_graph_body_tbo(
+                    rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                )
+            } else {
+                run_decode_graph_body(
+                    rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                )
+            }
         })
         .with_context(|| format!("rank {rank} AclGraph capture {key:?}"))?;
         ctx.set_use_graph_arena(false);

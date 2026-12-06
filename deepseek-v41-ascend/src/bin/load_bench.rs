@@ -16,6 +16,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "/data/models/DeepSeek-V4.1-Flash-1017-w4a8".to_string());
     let mode_str = args.get(2).map(|s| s.as_str()).unwrap_or("throughput");
     let load_mtp = args.get(3).map(|s| s != "nomtp").unwrap_or(true);
+    let only_rank0 = args.get(4).map(|s| s == "rank0").unwrap_or(false);
     let mode = ParallelMode::from_str_name(mode_str)?;
 
     println!("=== Pure-Rust DeepSeek-V4.1-Flash 8x910B1 Weight Loader Bench ===");
@@ -85,8 +86,9 @@ fn main() -> Result<()> {
     let store = Arc::new(SafeTensorsStore::open(&model_dir)?);
     let t_load = Instant::now();
 
-    let mut handles = Vec::with_capacity(8);
-    for rank in 0..8usize {
+    let n_ranks = if only_rank0 { 1usize } else { 8usize };
+    let mut handles = Vec::with_capacity(n_ranks);
+    for rank in 0..n_ranks {
         let store_c = Arc::clone(&store);
         let cfg_c = Arc::clone(&cfg);
         let eng_c = Arc::clone(&engram_tables);

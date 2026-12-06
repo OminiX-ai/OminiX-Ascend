@@ -4,7 +4,7 @@ use crate::cann::ffi::{
     ACL_FORMAT_ND,
 };
 use crate::cann::{
-    check_aclnn, contiguous_strides, last_acl_err, DType, DeviceBuf, DeviceCtx, Tensor,
+    check_aclnn, contiguous_strides, last_acl_err, DType, DeviceBuf, DeviceCtx, PinnedBuf, Tensor,
 };
 use crate::config::{LayerRole, ModelConfig, ParallelMode};
 use crate::engram::EngramTables;
@@ -94,6 +94,8 @@ pub struct LayerWeights {
     pub wo_a: Tensor,
     /// Optional `[4096, 1024]` BF16 NZ when `n_local_groups == 1` (TP8 fast 2D path)
     pub wo_a_2d_nz: Option<Tensor>,
+    /// Optional 2× `[4096, 1024]` BF16 NZ when `n_local_groups == 2` (TP4 selective `bc <= 12` fast path: 1.64-1.82x!)
+    pub wo_a_tp4_nz: Option<[Tensor; 2]>,
     /// `[8192/TP, 5120]` BF16 NZ (row-parallel across TP)
     pub wo_b_nz: Tensor,
     pub compressor: Option<CompressorWeights>,
@@ -213,16 +215,33 @@ fn decode_f32_slice(meta: &TensorMeta, bytes: &[u8]) -> Result<Vec<f32>> {
     }
 }
 
-/// Cache-tiled 2D transpose `[rows, cols] -> [cols, rows]`.
+/// Cache-tiled 2D transpose `[rows, cols] -> [cols, rows]` (parallelized across Kunpeng cores for large matrices).
 #[inline]
-fn transpose_2d<T: Copy + Default>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
-    let mut dst = vec![T::default(); rows * cols];
-    transpose_2d_into(src, rows, cols, &mut dst);
+fn transpose_2d<T: Copy + Default + Send + Sync>(src: &[T], rows: usize, cols: usize) -> Vec<T> {
+    let n = rows * cols;
+    let mut dst = Vec::with_capacity(n);
+    unsafe { dst.set_len(n) };
+    transpose_2d_par_into(src, rows, cols, &mut dst);
     dst
 }
 
 #[inline]
 fn transpose_2d_into<T: Copy>(src: &[T], rows: usize, cols: usize, dst: &mut [T]) {
+    transpose_2d_strided_into(src, rows, cols, cols, dst, rows, 0);
+}
+
+/// Cache-tiled strided 2D transpose: reads `src[r * src_stride + c]` (`0..rows, 0..cols`)
+/// and writes `dst[c * dst_stride + dst_col_off + r]`.
+#[inline]
+fn transpose_2d_strided_into<T: Copy>(
+    src: &[T],
+    rows: usize,
+    cols: usize,
+    src_stride: usize,
+    dst: &mut [T],
+    dst_stride: usize,
+    dst_col_off: usize,
+) {
     const TILE: usize = 32;
     let mut r0 = 0;
     while r0 < rows {
@@ -231,10 +250,11 @@ fn transpose_2d_into<T: Copy>(src: &[T], rows: usize, cols: usize, dst: &mut [T]
         while c0 < cols {
             let c_end = (c0 + TILE).min(cols);
             for r in r0..r_end {
-                let src_row = r * cols;
+                let s_row = r * src_stride;
+                let d_col = dst_col_off + r;
                 for c in c0..c_end {
                     unsafe {
-                        *dst.get_unchecked_mut(c * rows + r) = *src.get_unchecked(src_row + c);
+                        *dst.get_unchecked_mut(c * dst_stride + d_col) = *src.get_unchecked(s_row + c);
                     }
                 }
             }
@@ -244,27 +264,89 @@ fn transpose_2d_into<T: Copy>(src: &[T], rows: usize, cols: usize, dst: &mut [T]
     }
 }
 
-/// Reusable NPU staging buffer so `to_fractal_nz` causes ZERO temporary HBM allocations/fragmentation.
+/// Parallel cache-tiled strided transpose `[rows, cols]` -> `[cols, dst_stride]` across `rayon`.
+fn transpose_2d_par_strided<T: Copy + Send + Sync>(
+    src: &[T],
+    rows: usize,
+    cols: usize,
+    src_stride: usize,
+    dst: &mut [T],
+    dst_stride: usize,
+    dst_col_off: usize,
+) {
+    if rows * cols < 262_144 || cols < 64 {
+        transpose_2d_strided_into(src, rows, cols, src_stride, dst, dst_stride, dst_col_off);
+        return;
+    }
+    use rayon::prelude::*;
+    const C_BLOCK: usize = 64;
+    dst.par_chunks_mut(C_BLOCK * dst_stride)
+        .enumerate()
+        .for_each(|(bi, dst_blk)| {
+            let c_start = bi * C_BLOCK;
+            let c_len = (cols - c_start).min(C_BLOCK);
+            const TILE: usize = 32;
+            let mut r0 = 0;
+            while r0 < rows {
+                let r_end = (r0 + TILE).min(rows);
+                let mut c0 = 0;
+                while c0 < c_len {
+                    let c_end = (c0 + TILE).min(c_len);
+                    for r in r0..r_end {
+                        let s_row = r * src_stride + c_start;
+                        let d_col = dst_col_off + r;
+                        for c in c0..c_end {
+                            unsafe {
+                                *dst_blk.get_unchecked_mut(c * dst_stride + d_col) =
+                                    *src.get_unchecked(s_row + c);
+                            }
+                        }
+                    }
+                    c0 += TILE;
+                }
+                r0 += TILE;
+            }
+        });
+}
+
+#[inline]
+fn transpose_2d_par_into<T: Copy + Send + Sync>(src: &[T], rows: usize, cols: usize, dst: &mut [T]) {
+    transpose_2d_par_strided(src, rows, cols, cols, dst, rows, 0);
+}
+
+/// Reusable NPU staging buffer with overlapped `aclnnNpuFormatCast` (syncs lazily before next overwrite!).
 struct StagingUploader {
     buf: DeviceBuf,
+    in_flight: bool,
 }
 
 impl StagingUploader {
     fn new(device_id: i32, initial_bytes: usize) -> Result<Self> {
         Ok(Self {
             buf: DeviceBuf::alloc(device_id, initial_bytes)?,
+            in_flight: false,
         })
     }
 
-    fn ensure(&mut self, bytes: usize) -> Result<()> {
+    fn sync_if_needed(&mut self, ctx: &DeviceCtx) -> Result<()> {
+        if self.in_flight {
+            ctx.sync()?;
+            self.in_flight = false;
+        }
+        Ok(())
+    }
+
+    fn ensure(&mut self, ctx: &DeviceCtx, bytes: usize) -> Result<()> {
         if bytes > self.buf.bytes {
+            self.sync_if_needed(ctx)?;
             let new_cap = bytes.next_power_of_two();
             self.buf = DeviceBuf::alloc(self.buf.device_id, new_cap)?;
         }
         Ok(())
     }
 
-    /// Upload host slice to staging HBM and convert to `FRACTAL_NZ` directly on NPU.
+    /// Upload host slice to staging HBM and launch `FRACTAL_NZ` conversion asynchronously on `ctx.stream`.
+    /// Overlaps NPU `aclnnNpuFormatCast` with CPU transpose of the next weight!
     fn upload_to_nz<T>(
         &mut self,
         ctx: &mut DeviceCtx,
@@ -273,9 +355,39 @@ impl StagingUploader {
         additional_dtype: DType,
         data: &[T],
     ) -> Result<Tensor> {
+        self.upload_to_nz_inner(ctx, shape, dtype, additional_dtype, data, false)
+    }
+
+    /// Async DMA variant for page-locked (`PinnedBuf`) host buffers that remain alive and unmodified
+    /// until `self.sync_if_needed(ctx)` completes (~2.08x faster PCIe H2D on 910B1!).
+    fn upload_to_nz_pinned<T>(
+        &mut self,
+        ctx: &mut DeviceCtx,
+        shape: &[i64],
+        dtype: DType,
+        additional_dtype: DType,
+        data: &[T],
+    ) -> Result<Tensor> {
+        self.upload_to_nz_inner(ctx, shape, dtype, additional_dtype, data, true)
+    }
+
+    fn upload_to_nz_inner<T>(
+        &mut self,
+        ctx: &mut DeviceCtx,
+        shape: &[i64],
+        dtype: DType,
+        additional_dtype: DType,
+        data: &[T],
+        pinned_async: bool,
+    ) -> Result<Tensor> {
         let nbytes = std::mem::size_of_val(data);
-        self.ensure(nbytes)?;
-        self.buf.copy_from_host(data)?;
+        self.sync_if_needed(ctx)?;
+        self.ensure(ctx, nbytes)?;
+        if pinned_async {
+            self.buf.copy_from_host_async(data, ctx.stream)?;
+        } else {
+            self.buf.copy_from_host(data)?;
+        }
 
         let strides = contiguous_strides(shape);
         let src_acl = unsafe {
@@ -349,25 +461,36 @@ impl StagingUploader {
         let run_rc = unsafe { aclnnNpuFormatCast(ws_ptr, ws_len, exec, ctx.stream) };
         unsafe { aclDestroyTensor(src_acl) };
         check_aclnn(run_rc, "aclnnNpuFormatCast")?;
-        // Sync before reusing staging buffer on the next upload!
-        ctx.sync()?;
+        // Lazy sync before next reuse so NPU FormatCast overlaps with CPU transpose of next tensor!
+        self.in_flight = true;
         Ok(dst)
     }
 }
 
 fn load_bf16_1d(store: &SafeTensorsStore, name: &str, device_id: i32) -> Result<Tensor> {
     store.with_tensor(name, |meta, bytes| {
-        let data = decode_bf16_slice(meta, bytes)?;
         let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
-        Tensor::from_slice(device_id, &shape, DType::BF16, &data)
+        if meta.dtype == "BF16" {
+            // Zero-copy direct DMA from mmap (saves 2.64 GB/card alloc+copy on embed & mtp.embed!)
+            let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, bytes.len() / 2) };
+            Tensor::from_slice(device_id, &shape, DType::BF16, raw)
+        } else {
+            let data = decode_bf16_slice(meta, bytes)?;
+            Tensor::from_slice(device_id, &shape, DType::BF16, &data)
+        }
     })
 }
 
 fn load_f32_tensor(store: &SafeTensorsStore, name: &str, device_id: i32) -> Result<Tensor> {
     store.with_tensor(name, |meta, bytes| {
-        let data = decode_f32_slice(meta, bytes)?;
         let shape: Vec<i64> = meta.shape.iter().map(|&d| d as i64).collect();
-        Tensor::from_slice(device_id, &shape, DType::F32, &data)
+        if meta.dtype == "F32" {
+            let raw = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, bytes.len() / 4) };
+            Tensor::from_slice(device_id, &shape, DType::F32, raw)
+        } else {
+            let data = decode_f32_slice(meta, bytes)?;
+            Tensor::from_slice(device_id, &shape, DType::F32, &data)
+        }
     })
 }
 
@@ -390,18 +513,19 @@ fn load_bf16_linear_nz(
         let (r0, rn) = row_slice.unwrap_or((0, n_full));
         let (c0, cn) = col_slice.unwrap_or((0, k_full));
 
-        let full_u16 = decode_bf16_slice(meta, bytes)?;
-        let mut sub = Vec::with_capacity(rn * cn);
-        if c0 == 0 && cn == k_full {
-            sub.extend_from_slice(&full_u16[r0 * k_full..(r0 + rn) * k_full]);
+        let mut dst = Vec::with_capacity(rn * cn);
+        unsafe { dst.set_len(rn * cn) };
+        if meta.dtype == "BF16" {
+            // Zero-copy strided transpose straight from mmap slice (no full_u16 / sub copies!)
+            let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, n_full * k_full) };
+            let start = r0 * k_full + c0;
+            transpose_2d_par_strided(&src[start..], rn, cn, k_full, &mut dst, rn, 0);
         } else {
-            for r in r0..(r0 + rn) {
-                let base = r * k_full + c0;
-                sub.extend_from_slice(&full_u16[base..base + cn]);
-            }
+            let full_u16 = decode_bf16_slice(meta, bytes)?;
+            let start = r0 * k_full + c0;
+            transpose_2d_par_strided(&full_u16[start..], rn, cn, k_full, &mut dst, rn, 0);
         }
-        let t = transpose_2d(&sub, rn, cn);
-        Ok((cn, rn, t))
+        Ok((cn, rn, dst))
     })?;
     staging.upload_to_nz(
         ctx,
@@ -484,24 +608,22 @@ fn load_w8a8_shared_experts(
     ctx: &mut DeviceCtx,
     staging: &mut StagingUploader,
 ) -> Result<SharedExpertsWeights> {
-    let (k, n_half, w1_bytes_kn) = store.with_tensor(&format!("{prefix}.w1.weight"), |meta, bytes| {
-        let n = meta.shape[0];
-        let k = meta.shape[1];
-        let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n * k) };
-        Ok((k, n, src.to_vec()))
+    let (k, n_half) = store.with_tensor(&format!("{prefix}.w1.weight"), |meta, _| {
+        Ok((meta.shape[1], meta.shape[0]))
     })?;
-    let w3_bytes = store.with_tensor(&format!("{prefix}.w3.weight"), |meta, bytes| {
-        let n = meta.shape[0];
-        let k = meta.shape[1];
-        let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n * k) };
-        Ok(src.to_vec())
-    })?;
-    // Concatenate w1 and w3 along dim 0 -> [2*n_half, k], then transpose -> [k, 2*n_half]
     let n_full = n_half * 2;
-    let mut w13_nk = Vec::with_capacity(n_full * k);
-    w13_nk.extend_from_slice(&w1_bytes_kn);
-    w13_nk.extend_from_slice(&w3_bytes);
-    let w13_kn = transpose_2d(&w13_nk, n_full, k);
+    let mut w13_kn = Vec::with_capacity(k * n_full);
+    unsafe { w13_kn.set_len(k * n_full) };
+    store.with_tensor(&format!("{prefix}.w1.weight"), |_meta, bytes| {
+        let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
+        transpose_2d_par_strided(src, n_half, k, k, &mut w13_kn, n_full, 0);
+        Ok(())
+    })?;
+    store.with_tensor(&format!("{prefix}.w3.weight"), |_meta, bytes| {
+        let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
+        transpose_2d_par_strided(src, n_half, k, k, &mut w13_kn, n_full, n_half);
+        Ok(())
+    })?;
     let w13_nz = staging.upload_to_nz(ctx, &[k as i64, n_full as i64], DType::I8, DType::I8, &w13_kn)?;
 
     let mut s13 = store.with_tensor(&format!("{prefix}.w1.weight_scale"), |m, b| decode_f32_slice(m, b))?;
@@ -520,14 +642,42 @@ fn load_w8a8_shared_experts(
     })
 }
 
+/// Reusable per-rank pinned host scratch buffers for routed experts (avoids 320× 566MB mmap/munmap TLB storms + 2.08x faster DMA!).
+struct RoutedHostScratch {
+    w13_ekn: PinnedBuf<i8>,
+    w13_scale: Vec<i64>,
+    w13_bias: Vec<f32>,
+    w2_ekn: PinnedBuf<i8>,
+    w2_scale: Vec<i64>,
+    w2_bias: Vec<f32>,
+}
+
+impl RoutedHostScratch {
+    fn new(n_local: usize, hidden_size: usize, inter_size: usize) -> Result<Self> {
+        let n13_packed = inter_size;
+        let n13_full = 2 * inter_size;
+        let n2_packed = hidden_size / 2;
+        Ok(Self {
+            w13_ekn: PinnedBuf::alloc_uninit(n_local * hidden_size * n13_packed)?,
+            w13_scale: vec![0i64; n_local * n13_full],
+            w13_bias: vec![0.0f32; n_local * n13_full],
+            w2_ekn: PinnedBuf::alloc_uninit(n_local * inter_size * n2_packed)?,
+            w2_scale: vec![0i64; n_local * hidden_size],
+            w2_bias: vec![0.0f32; n_local * hidden_size],
+        })
+    }
+}
+
 #[inline]
 fn f32_to_cann_scale_i64(v: f32) -> i64 {
     v.to_bits() as i64
 }
 
 /// Load `n_local` W4A8_DYNAMIC routed experts (`e_start..e_start+n_local`) for one layer onto one NPU.
+#[allow(clippy::too_many_arguments)]
 fn load_w4a8_routed_experts(
     store: &SafeTensorsStore,
+    shards: &std::collections::HashMap<String, std::sync::Arc<crate::safetensors::MmapShard>>,
     layer_idx: usize,
     e_start: usize,
     n_local: usize,
@@ -535,142 +685,138 @@ fn load_w4a8_routed_experts(
     inter_size: usize,
     ctx: &mut DeviceCtx,
     staging: &mut StagingUploader,
+    scratch: &mut RoutedHostScratch,
 ) -> Result<W4A8GroupedExperts> {
-    let n13_packed = inter_size; // w1: [inter/2, K], w3: [inter/2, K] -> concat: [inter, K] -> transpose: [K, inter] (2*inter INT4!)
+    let n13_packed = inter_size;
+    let n13_half = inter_size / 2;
     let n13_full = 2 * inter_size;
-    let n2_packed = hidden_size / 2; // w2: [K/2, inter] -> transpose: [inter, K/2] (K INT4!)
-
-    let mut w13_ekn = vec![0i8; n_local * hidden_size * n13_packed];
-    let mut w13_scale = vec![0i64; n_local * n13_full];
-    let mut w13_bias = vec![0.0f32; n_local * n13_full];
-
-    let mut w2_ekn = vec![0i8; n_local * inter_size * n2_packed];
-    let mut w2_scale = vec![0i64; n_local * hidden_size];
-    let mut w2_bias = vec![0.0f32; n_local * hidden_size];
+    let n2_packed = hidden_size / 2;
 
     use rayon::prelude::*;
     let w13_stride = hidden_size * n13_packed;
     let w2_stride = inter_size * n2_packed;
 
-    // Parallelize across all 48 local experts using rayon (leverages all 192 Kunpeng cores!)
-    w13_ekn
+    let get_tensor = |name: &str| -> Result<(&TensorMeta, &[u8])> {
+        let fname = store.shard_file_of(name)?;
+        let sh = shards
+            .get(fname)
+            .ok_or_else(|| anyhow::anyhow!("Shard '{fname}' missing from snapshot"))?;
+        sh.get_bytes(name)
+    };
+
+    // Ensure any previous layer's async DMA from `scratch` has completed before overwriting!
+    staging.sync_if_needed(ctx)?;
+
+    // Parallelize across all 48 local experts with ZERO locks, ZERO tmp_w13_nk allocs, ZERO mmap/munmap!
+    scratch
+        .w13_ekn
         .par_chunks_exact_mut(w13_stride)
-        .zip(w13_scale.par_chunks_exact_mut(n13_full))
-        .zip(w13_bias.par_chunks_exact_mut(n13_full))
-        .zip(w2_ekn.par_chunks_exact_mut(w2_stride))
-        .zip(w2_scale.par_chunks_exact_mut(hidden_size))
-        .zip(w2_bias.par_chunks_exact_mut(hidden_size))
+        .zip(scratch.w13_scale.par_chunks_exact_mut(n13_full))
+        .zip(scratch.w13_bias.par_chunks_exact_mut(n13_full))
+        .zip(scratch.w2_ekn.par_chunks_exact_mut(w2_stride))
+        .zip(scratch.w2_scale.par_chunks_exact_mut(hidden_size))
+        .zip(scratch.w2_bias.par_chunks_exact_mut(hidden_size))
         .enumerate()
         .try_for_each(|(local_e, (((((dst_w13, dst_s13), dst_b13), dst_w2), dst_s2), dst_b2))| -> Result<()> {
             let e = e_start + local_e;
             let base = format!("layers.{layer_idx}.ffn.experts.{e}");
-            let half_bytes = (inter_size / 2) * hidden_size;
-            let mut tmp_w13_nk = vec![0i8; n13_packed * hidden_size];
 
-            store.with_tensor(&format!("{base}.w1.weight"), |meta, bytes| {
-                if meta.shape != [inter_size / 2, hidden_size] || meta.dtype != "I8" {
-                    bail!("{base}.w1.weight unexpected: {} {:?}", meta.dtype, meta.shape);
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(bytes.as_ptr(), tmp_w13_nk.as_mut_ptr() as *mut u8, half_bytes);
-                }
-                Ok(())
-            })?;
-            store.with_tensor(&format!("{base}.w3.weight"), |meta, bytes| {
-                if meta.shape != [inter_size / 2, hidden_size] || meta.dtype != "I8" {
-                    bail!("{base}.w3.weight unexpected: {} {:?}", meta.dtype, meta.shape);
-                }
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        tmp_w13_nk.as_mut_ptr().add(half_bytes) as *mut u8,
-                        half_bytes,
-                    );
-                }
-                Ok(())
-            })?;
-            transpose_2d_into(&tmp_w13_nk, n13_packed, hidden_size, dst_w13);
+            // Direct-from-mmap strided transpose of w1 (0..n13_half) and w3 (n13_half..n13_packed)!
+            let (m1, b1_bytes) = get_tensor(&format!("{base}.w1.weight"))?;
+            if m1.shape != [n13_half, hidden_size] || m1.dtype != "I8" {
+                bail!("{base}.w1.weight unexpected: {} {:?}", m1.dtype, m1.shape);
+            }
+            let w1_src = unsafe { std::slice::from_raw_parts(b1_bytes.as_ptr() as *const i8, n13_half * hidden_size) };
+            transpose_2d_strided_into(w1_src, n13_half, hidden_size, hidden_size, dst_w13, n13_packed, 0);
 
-            let s1 = store.with_tensor(&format!("{base}.w1.weight_scale"), |m, b| decode_f32_slice(m, b))?;
-            let s3 = store.with_tensor(&format!("{base}.w3.weight_scale"), |m, b| decode_f32_slice(m, b))?;
+            let (m3, b3_bytes) = get_tensor(&format!("{base}.w3.weight"))?;
+            if m3.shape != [n13_half, hidden_size] || m3.dtype != "I8" {
+                bail!("{base}.w3.weight unexpected: {} {:?}", m3.dtype, m3.shape);
+            }
+            let w3_src = unsafe { std::slice::from_raw_parts(b3_bytes.as_ptr() as *const i8, n13_half * hidden_size) };
+            transpose_2d_strided_into(w3_src, n13_half, hidden_size, hidden_size, dst_w13, n13_packed, n13_half);
+
+            let (ms1, bs1) = get_tensor(&format!("{base}.w1.weight_scale"))?;
+            let s1 = decode_f32_slice(ms1, bs1)?;
+            let (ms3, bs3) = get_tensor(&format!("{base}.w3.weight_scale"))?;
+            let s3 = decode_f32_slice(ms3, bs3)?;
             for i in 0..inter_size {
                 dst_s13[i] = f32_to_cann_scale_i64(s1[i]);
                 dst_s13[inter_size + i] = f32_to_cann_scale_i64(s3[i]);
             }
 
-            let b1 = store.with_tensor(&format!("{base}.w1.scale_bias"), |m, b| decode_f32_slice(m, b))?;
-            let b3 = store.with_tensor(&format!("{base}.w3.scale_bias"), |m, b| decode_f32_slice(m, b))?;
+            let (mb1, bb1) = get_tensor(&format!("{base}.w1.scale_bias"))?;
+            let b1 = decode_f32_slice(mb1, bb1)?;
+            let (mb3, bb3) = get_tensor(&format!("{base}.w3.scale_bias"))?;
+            let b3 = decode_f32_slice(mb3, bb3)?;
             dst_b13[..inter_size].copy_from_slice(&b1[..inter_size]);
             dst_b13[inter_size..].copy_from_slice(&b3[..inter_size]);
 
-            store.with_tensor(&format!("{base}.w2.weight"), |meta, bytes| {
-                if meta.shape != [n2_packed, inter_size] || meta.dtype != "I8" {
-                    bail!("{base}.w2.weight unexpected: {} {:?}", meta.dtype, meta.shape);
-                }
-                let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n2_packed * inter_size) };
-                transpose_2d_into(src, n2_packed, inter_size, dst_w2);
-                Ok(())
-            })?;
+            let (m2, b2_bytes) = get_tensor(&format!("{base}.w2.weight"))?;
+            if m2.shape != [n2_packed, inter_size] || m2.dtype != "I8" {
+                bail!("{base}.w2.weight unexpected: {} {:?}", m2.dtype, m2.shape);
+            }
+            let w2_src = unsafe { std::slice::from_raw_parts(b2_bytes.as_ptr() as *const i8, n2_packed * inter_size) };
+            transpose_2d_into(w2_src, n2_packed, inter_size, dst_w2);
 
-            let s2 = store.with_tensor(&format!("{base}.w2.weight_scale"), |m, b| decode_f32_slice(m, b))?;
+            let (ms2, bs2) = get_tensor(&format!("{base}.w2.weight_scale"))?;
+            let s2 = decode_f32_slice(ms2, bs2)?;
             for i in 0..hidden_size {
                 dst_s2[i] = f32_to_cann_scale_i64(s2[i]);
             }
 
-            store.with_tensor(&format!("{base}.w2.scale_bias"), |meta, bytes| {
-                let b2 = decode_f32_slice(meta, bytes)?;
-                let cols = if meta.shape.len() == 2 { meta.shape[1] } else { 1 };
-                for r in 0..hidden_size {
-                    let mut acc = 0.0f32;
-                    let off = r * cols;
-                    for c in 0..cols {
-                        acc += b2[off + c];
-                    }
-                    dst_b2[r] = acc;
+            let (mb2, bb2) = get_tensor(&format!("{base}.w2.scale_bias"))?;
+            let b2 = decode_f32_slice(mb2, bb2)?;
+            let cols = if mb2.shape.len() == 2 { mb2.shape[1] } else { 1 };
+            for r in 0..hidden_size {
+                let mut acc = 0.0f32;
+                let off = r * cols;
+                for c in 0..cols {
+                    acc += b2[off + c];
                 }
-                Ok(())
-            })?;
+                dst_b2[r] = acc;
+            }
             Ok(())
         })?;
 
-    let w13_nz = staging.upload_to_nz(
+    let w13_nz = staging.upload_to_nz_pinned(
         ctx,
         &[n_local as i64, hidden_size as i64, n13_packed as i64],
         DType::I8,
         DType::I8,
-        &w13_ekn,
+        scratch.w13_ekn.as_slice(),
     )?;
     let w13_scale_i64 = Tensor::from_slice(
         ctx.device_id,
         &[n_local as i64, n13_full as i64],
         DType::I64,
-        &w13_scale,
+        &scratch.w13_scale,
     )?;
     let w13_scale_bias = Tensor::from_slice(
         ctx.device_id,
         &[n_local as i64, n13_full as i64],
         DType::F32,
-        &w13_bias,
+        &scratch.w13_bias,
     )?;
 
-    let w2_nz = staging.upload_to_nz(
+    let w2_nz = staging.upload_to_nz_pinned(
         ctx,
         &[n_local as i64, inter_size as i64, n2_packed as i64],
         DType::I8,
         DType::I8,
-        &w2_ekn,
+        scratch.w2_ekn.as_slice(),
     )?;
     let w2_scale_i64 = Tensor::from_slice(
         ctx.device_id,
         &[n_local as i64, 1, hidden_size as i64],
         DType::I64,
-        &w2_scale,
+        &scratch.w2_scale,
     )?;
     let w2_scale_bias = Tensor::from_slice(
         ctx.device_id,
         &[n_local as i64, hidden_size as i64],
         DType::F32,
-        &w2_bias,
+        &scratch.w2_bias,
     )?;
 
     Ok(W4A8GroupedExperts {
@@ -692,7 +838,8 @@ fn load_mhc(store: &SafeTensorsStore, prefix: &str, device_id: i32) -> Result<Mh
 }
 
 /// Load `wo_a` `[8192, 4096]` BF16 -> TP-sharded `[n_local_groups, 4096, 1024]` BF16 ND
-/// (plus optional 2D NZ `[4096, 1024]` when `n_local_groups == 1`).
+/// (plus optional 2D NZ when `n_local_groups == 1` [TP8], or 2× 2D NZ when `n_local_groups == 2` [TP4 `bc <= 12` fast path]).
+#[allow(clippy::too_many_arguments)]
 fn load_wo_a(
     store: &SafeTensorsStore,
     name: &str,
@@ -700,22 +847,34 @@ fn load_wo_a(
     tp_size: usize,
     o_groups: usize,
     o_lora_rank: usize,
+    build_tp4_nz: bool,
     ctx: &mut DeviceCtx,
     staging: &mut StagingUploader,
-) -> Result<(Tensor, Option<Tensor>)> {
+) -> Result<(Tensor, Option<Tensor>, Option<[Tensor; 2]>)> {
     let n_local_groups = o_groups / tp_size;
     let group_rows = n_local_groups * o_lora_rank;
     let row_start = tp_rank * group_rows;
 
     let (group_hidden, data_gkn) = store.with_tensor(name, |meta, bytes| {
         let k_group = meta.shape[1]; // 4096
-        let full = decode_bf16_slice(meta, bytes)?;
-        let mut out = vec![0u16; n_local_groups * k_group * o_lora_rank];
-        for g in 0..n_local_groups {
-            let r_off = (row_start + g * o_lora_rank) * k_group;
-            let src_g = &full[r_off..r_off + o_lora_rank * k_group];
-            let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
-            transpose_2d_into(src_g, o_lora_rank, k_group, dst_g);
+        let mut out = Vec::with_capacity(n_local_groups * k_group * o_lora_rank);
+        unsafe { out.set_len(n_local_groups * k_group * o_lora_rank) };
+        if meta.dtype == "BF16" {
+            let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, meta.shape[0] * k_group) };
+            for g in 0..n_local_groups {
+                let r_off = (row_start + g * o_lora_rank) * k_group;
+                let src_g = &src[r_off..r_off + o_lora_rank * k_group];
+                let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
+                transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
+            }
+        } else {
+            let full = decode_bf16_slice(meta, bytes)?;
+            for g in 0..n_local_groups {
+                let r_off = (row_start + g * o_lora_rank) * k_group;
+                let src_g = &full[r_off..r_off + o_lora_rank * k_group];
+                let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
+                transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
+            }
         }
         Ok((k_group, out))
     })?;
@@ -737,7 +896,27 @@ fn load_wo_a(
     } else {
         None
     };
-    Ok((wo_a, wo_a_2d_nz))
+    let wo_a_tp4_nz = if build_tp4_nz && n_local_groups == 2 {
+        let half = group_hidden * o_lora_rank;
+        let w0 = staging.upload_to_nz(
+            ctx,
+            &[group_hidden as i64, o_lora_rank as i64],
+            DType::BF16,
+            DType::BF16,
+            &data_gkn[..half],
+        )?;
+        let w1 = staging.upload_to_nz(
+            ctx,
+            &[group_hidden as i64, o_lora_rank as i64],
+            DType::BF16,
+            DType::BF16,
+            &data_gkn[half..],
+        )?;
+        Some([w0, w1])
+    } else {
+        None
+    };
+    Ok((wo_a, wo_a_2d_nz, wo_a_tp4_nz))
 }
 
 fn load_dspark(
@@ -784,6 +963,10 @@ fn load_dspark(
 
     let n_local_experts = tc.dspark_n_routed_experts / 8; // 128 / 8 = 16
     let e_start = global_rank * n_local_experts;
+    let n13_dspark = 2 * tc.moe_intermediate_size;
+    // Reusable page-locked DMA buffers across all 3 DSpark layers (eliminates 3x 1.13 GB mmap/munmap storms + 2.08x H2D!)
+    let mut dspark_w13_ekn = PinnedBuf::<u16>::alloc_uninit(n_local_experts * tc.hidden_size * n13_dspark)?;
+    let mut dspark_w2_ekn = PinnedBuf::<u16>::alloc_uninit(n_local_experts * tc.moe_intermediate_size * tc.hidden_size)?;
 
     let mut layers = Vec::with_capacity(tc.num_nextn_predict_layers);
     for stage in 0..tc.num_nextn_predict_layers {
@@ -813,13 +996,14 @@ fn load_dspark(
                 &full[head_start..head_start + local_heads],
             )
         })?;
-        let (wo_a, wo_a_2d_nz) = load_wo_a(
+        let (wo_a, wo_a_2d_nz, _) = load_wo_a(
             store,
             &format!("{p}.attn.wo_a.weight"),
             tp_rank,
             tp_size,
             tc.o_groups,
             tc.o_lora_rank,
+            false,
             ctx,
             staging,
         )?;
@@ -836,19 +1020,28 @@ fn load_dspark(
 
         // BF16 shared experts (packed [w1; w3] -> [5120, 4608] NZ, w2 -> [2304, 5120] NZ)
         let n13 = 2 * tc.moe_intermediate_size;
-        let half = tc.moe_intermediate_size * tc.hidden_size;
-        let mut sh_tmp_nk = vec![0u16; n13 * tc.hidden_size];
+        let mut sh_w13_kn = Vec::with_capacity(tc.hidden_size * n13);
+        unsafe { sh_w13_kn.set_len(tc.hidden_size * n13) };
         store.with_tensor(&format!("{p}.ffn.shared_experts.w1.weight"), |m, b| {
-            let v = decode_bf16_slice(m, b)?;
-            sh_tmp_nk[..half].copy_from_slice(&v);
+            if m.dtype == "BF16" {
+                let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, &mut sh_w13_kn, n13, 0);
+            } else {
+                let v = decode_bf16_slice(m, b)?;
+                transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, &mut sh_w13_kn, n13, 0);
+            }
             Ok(())
         })?;
         store.with_tensor(&format!("{p}.ffn.shared_experts.w3.weight"), |m, b| {
-            let v = decode_bf16_slice(m, b)?;
-            sh_tmp_nk[half..].copy_from_slice(&v);
+            if m.dtype == "BF16" {
+                let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, &mut sh_w13_kn, n13, tc.moe_intermediate_size);
+            } else {
+                let v = decode_bf16_slice(m, b)?;
+                transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, &mut sh_w13_kn, n13, tc.moe_intermediate_size);
+            }
             Ok(())
         })?;
-        let sh_w13_kn = transpose_2d(&sh_tmp_nk, n13, tc.hidden_size);
         let shared_w13_nz = staging.upload_to_nz(
             ctx,
             &[tc.hidden_size as i64, n13 as i64],
@@ -865,54 +1058,64 @@ fn load_dspark(
             None,
         )?;
 
-        // BF16 routed experts (16 local experts)
-        let mut w13_ekn = vec![0u16; n_local_experts * tc.hidden_size * n13];
-        let mut w2_ekn = vec![0u16; n_local_experts * tc.moe_intermediate_size * tc.hidden_size];
-        let mut tmp_nk = vec![0u16; n13 * tc.hidden_size];
-        for le in 0..n_local_experts {
-            let e = e_start + le;
-            let ep = format!("{p}.ffn.experts.{e}");
-            let half = tc.moe_intermediate_size * tc.hidden_size;
-            store.with_tensor(&format!("{ep}.w1.weight"), |m, b| {
-                let v = decode_bf16_slice(m, b)?;
-                tmp_nk[..half].copy_from_slice(&v);
-                Ok(())
-            })?;
-            store.with_tensor(&format!("{ep}.w3.weight"), |m, b| {
-                let v = decode_bf16_slice(m, b)?;
-                tmp_nk[half..].copy_from_slice(&v);
-                Ok(())
-            })?;
-            transpose_2d_into(
-                &tmp_nk,
-                n13,
-                tc.hidden_size,
-                &mut w13_ekn[le * tc.hidden_size * n13..(le + 1) * tc.hidden_size * n13],
-            );
-            store.with_tensor(&format!("{ep}.w2.weight"), |m, b| {
-                let v = decode_bf16_slice(m, b)?;
-                transpose_2d_into(
-                    &v,
-                    tc.hidden_size,
-                    tc.moe_intermediate_size,
-                    &mut w2_ekn[le * tc.moe_intermediate_size * tc.hidden_size..(le + 1) * tc.moe_intermediate_size * tc.hidden_size],
-                );
-                Ok(())
-            })?;
+        // BF16 routed experts (16 local experts) — parallelized via rayon into reusable PinnedBuf + async DMA!
+        staging.sync_if_needed(ctx)?;
+        {
+            use rayon::prelude::*;
+            let shards = store.snapshot_shards();
+            let w13_stride = tc.hidden_size * n13;
+            let w2_stride = tc.moe_intermediate_size * tc.hidden_size;
+            dspark_w13_ekn
+                .par_chunks_exact_mut(w13_stride)
+                .zip(dspark_w2_ekn.par_chunks_exact_mut(w2_stride))
+                .enumerate()
+                .try_for_each(|(le, (dst_w13, dst_w2))| -> Result<()> {
+                    let e = e_start + le;
+                    let ep = format!("{p}.ffn.experts.{e}");
+                    let fetch = |name: &str| -> Result<(&TensorMeta, &[u8])> {
+                        let fname = store.shard_file_of(name)?;
+                        shards.get(fname).ok_or_else(|| anyhow::anyhow!("missing shard {fname}"))?.get_bytes(name)
+                    };
+                    let (m1, b1) = fetch(&format!("{ep}.w1.weight"))?;
+                    if m1.dtype == "BF16" {
+                        let src = unsafe { std::slice::from_raw_parts(b1.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                        transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
+                    } else {
+                        let v = decode_bf16_slice(m1, b1)?;
+                        transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
+                    }
+                    let (m3, b3) = fetch(&format!("{ep}.w3.weight"))?;
+                    if m3.dtype == "BF16" {
+                        let src = unsafe { std::slice::from_raw_parts(b3.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                        transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
+                    } else {
+                        let v = decode_bf16_slice(m3, b3)?;
+                        transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
+                    }
+                    let (m2, b2) = fetch(&format!("{ep}.w2.weight"))?;
+                    if m2.dtype == "BF16" {
+                        let src = unsafe { std::slice::from_raw_parts(b2.as_ptr() as *const u16, tc.hidden_size * tc.moe_intermediate_size) };
+                        transpose_2d_into(src, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
+                    } else {
+                        let v = decode_bf16_slice(m2, b2)?;
+                        transpose_2d_into(&v, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
+                    }
+                    Ok(())
+                })?;
         }
-        let experts_w13_nz = staging.upload_to_nz(
+        let experts_w13_nz = staging.upload_to_nz_pinned(
             ctx,
             &[n_local_experts as i64, tc.hidden_size as i64, n13 as i64],
             DType::BF16,
             DType::BF16,
-            &w13_ekn,
+            dspark_w13_ekn.as_slice(),
         )?;
-        let experts_w2_nz = staging.upload_to_nz(
+        let experts_w2_nz = staging.upload_to_nz_pinned(
             ctx,
             &[n_local_experts as i64, tc.moe_intermediate_size as i64, tc.hidden_size as i64],
             DType::BF16,
             DType::BF16,
-            &w2_ekn,
+            dspark_w2_ekn.as_slice(),
         )?;
 
         layers.push(DsparkLayerWeights {
@@ -937,6 +1140,10 @@ fn load_dspark(
             experts_w2_nz,
         });
     }
+    // Sync before dropping pinned `dspark_w13_ekn` / `dspark_w2_ekn`!
+    staging.sync_if_needed(ctx)?;
+    drop(dspark_w13_ekn);
+    drop(dspark_w2_ekn);
 
     let last = tc.num_nextn_predict_layers - 1;
     let norm = load_bf16_1d(store, &format!("mtp.{last}.norm.weight"), ctx.device_id)?;
@@ -993,9 +1200,11 @@ pub fn load_rank_weights(
     let tp_rank = mode.tp_rank_of(global_rank);
     let dp_rank = mode.dp_rank_of(global_rank);
 
-    // 576 MiB staging buffer covers the largest single W4A8 grouped tensor (48 * 5120 * 2304 = 566.2 MB)!
-    let mut staging = StagingUploader::new(ctx.device_id, 600 * 1024 * 1024)?;
+    // 780 MiB staging buffer covers both 48-exp W4A8 w13 (566 MB) and 16-exp BF16 DSpark w13 (755 MB) with zero realloc!
+    let mut staging = StagingUploader::new(ctx.device_id, 780 * 1024 * 1024)?;
 
+    let prof = global_rank == 0 && std::env::var_os("DSV41_PROFILE_LOAD").is_some();
+    let t_start = std::time::Instant::now();
     let vocab_shard_len = tc.vocab_size / tp_size;
     let vocab_shard_start = tp_rank * vocab_shard_len;
 
@@ -1009,6 +1218,9 @@ pub fn load_rank_weights(
         Some((vocab_shard_start, vocab_shard_len)),
         None,
     )?;
+    if prof {
+        eprintln!("[LOAD-PROF r0] embed+norm+head: {:.2}s", t_start.elapsed().as_secs_f64());
+    }
 
     // Upload pre-transposed QuaRot block32 matrix (`rotation_block.T`) to NPU for `engram_gate`
     let quarot_t = if engram_tables.quarot_uniform {
@@ -1037,8 +1249,15 @@ pub fn load_rank_weights(
     let n_local_experts = tc.n_routed_experts / 8; // 384 / 8 = 48
     let e_start = global_rank * n_local_experts;
 
+    // Reusable routed host scratch + lock-free shard snapshot (zero RwLock, zero 320x mmap/munmap!)
+    let shards_snap = store.snapshot_shards();
+    let mut routed_scratch = RoutedHostScratch::new(n_local_experts, tc.hidden_size, tc.moe_intermediate_size)?;
+
+    let mut t_non_routed = 0.0f64;
+    let mut t_routed = 0.0f64;
     let mut layers = Vec::with_capacity(tc.num_hidden_layers);
     for role in roles {
+        let t_l0 = std::time::Instant::now();
         let i = role.layer_idx;
         let p = format!("layers.{i}");
 
@@ -1069,13 +1288,14 @@ pub fn load_rank_weights(
                 &full[head_start..head_start + local_heads],
             )
         })?;
-        let (wo_a, wo_a_2d_nz) = load_wo_a(
+        let (wo_a, wo_a_2d_nz, wo_a_tp4_nz) = load_wo_a(
             store,
             &format!("{p}.attn.wo_a.weight"),
             tp_rank,
             tp_size,
             tc.o_groups,
             tc.o_lora_rank,
+            true,
             ctx,
             &mut staging,
         )?;
@@ -1156,8 +1376,11 @@ pub fn load_rank_weights(
         let gate_w_nz = load_bf16_linear_nz(store, &format!("{p}.ffn.gate.weight"), ctx, &mut staging, None, None)?;
         let gate_bias = load_f32_tensor(store, &format!("{p}.ffn.gate.bias"), ctx.device_id)?;
         let shared_experts = load_w8a8_shared_experts(store, &format!("{p}.ffn.shared_experts"), ctx, &mut staging)?;
+        t_non_routed += t_l0.elapsed().as_secs_f64();
+        let t_r0 = std::time::Instant::now();
         let routed_experts = load_w4a8_routed_experts(
             store,
+            &shards_snap,
             i,
             e_start,
             n_local_experts,
@@ -1165,8 +1388,10 @@ pub fn load_rank_weights(
             tc.moe_intermediate_size,
             ctx,
             &mut staging,
+            &mut routed_scratch,
         )
         .with_context(|| format!("rank {global_rank} layer {i} routed_experts"))?;
+        t_routed += t_r0.elapsed().as_secs_f64();
 
         layers.push(LayerWeights {
             role,
@@ -1182,6 +1407,7 @@ pub fn load_rank_weights(
             attn_sink,
             wo_a,
             wo_a_2d_nz,
+            wo_a_tp4_nz,
             wo_b_nz,
             compressor,
             indexer,
@@ -1193,6 +1419,12 @@ pub fn load_rank_weights(
         });
     }
 
+    // Ensure final routed layer's async DMA from `routed_scratch` completes before DSpark / drop!
+    staging.sync_if_needed(ctx)?;
+    if prof {
+        eprintln!("[LOAD-PROF r0] 40L non-routed={t_non_routed:.2}s | 40L routed={t_routed:.2}s");
+    }
+    let t_ds0 = std::time::Instant::now();
     let dspark = if load_mtp {
         Some(load_dspark(
             store,
@@ -1208,8 +1440,13 @@ pub fn load_rank_weights(
     } else {
         None
     };
+    if prof {
+        eprintln!("[LOAD-PROF r0] dspark={:.2}s | total={:.2}s", t_ds0.elapsed().as_secs_f64(), t_start.elapsed().as_secs_f64());
+    }
 
-    // Explicitly drop staging buffer so HBM mem_info reflects only persistent model weights!
+    // Ensure final async FormatCast completes before dropping staging buffer!
+    staging.sync_if_needed(ctx)?;
+    drop(routed_scratch);
     drop(staging);
     ctx.sync()?;
 

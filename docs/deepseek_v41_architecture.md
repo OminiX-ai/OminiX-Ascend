@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash Pure-Rust CANN 9.3 Architecture (`deepseek-v41-ascend`)
 
-This document describes the implementation architecture of **`deepseek-v41-ascend`**, a standalone pure-Rust + Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) running across **8× Huawei Ascend 910B1 (64 GiB HBM)** NPUs and a 192-core Kunpeng-920 host with **zero Python, zero PyTorch, zero Triton, and zero Docker** at runtime. See [ADR-0001](adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) and [ADR-0002](adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) for the **13 custom bit-exact Ascend C AIV kernels**, byte-identical determinism design (`HCCL_DETERMINISTIC=true`), and op-level microbenchmarks.
+This document describes the implementation architecture of **`deepseek-v41-ascend`**, a standalone pure-Rust + Ascend C (`dav-c220-vec`) inference engine for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) running across **8× Huawei Ascend 910B1 (64 GiB HBM)** NPUs and a 192-core Kunpeng-920 host with **zero Python, zero PyTorch, zero Triton, and zero Docker** at runtime. See [ADR-0001](adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md), [ADR-0002](adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md), and [ADR-0003](adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) for the custom bit-exact Ascend C AIV kernels, byte-identical determinism design (`HCCL_DETERMINISTIC=true`), async CPU–NPU pipelining, `3.8–4.1×` fast startup, and TBO Ping-Pong hardware roofline study.
 
 ---
 
@@ -91,11 +91,12 @@ Implemented in [src/cann/ffi.rs](../deepseek-v41-ascend/src/cann/ffi.rs) and [sr
   - Primary compute stream (`stream`) + secondary overlap stream (`aux_stream`) synchronized via lightweight device `aclrtEvent`s (`fork_aux` / `join_aux`).
   - **Dual Bump Arenas**:
     - **Eager bump arena (`1.5 GiB`)**: Used for variable-length prefill and eager ops; reset in `O(1)` (`arena_reset_to`) per layer/step with zero `aclrtMalloc` calls during inference.
-    - **Static `AclGraph` scratch arena (`256 MiB`)**: Fixed device addresses used exclusively during `AclGraph::capture` (`ctx.set_use_graph_arena(true)`), guaranteeing address stability across replays while leaving `4 GiB` headroom for CANN graph workspaces.
+    - **Static `AclGraph` scratch arena (`512 MiB`)**: Fixed device addresses used exclusively during `AclGraph::capture` (`ctx.set_use_graph_arena(true)`), paired with a dedicated **`128 MiB` `aux_workspace`** for concurrent `aux_stream` execution (`QuaRot || Engram wkv`, `SWA KV + C1/C2 Compressor || Q`, `Shared Experts || EP8 MoE`, and opt-in TBO Ping-Pong `DSV41_ENABLE_TBO=1`).
+  - **Page-Locked Async DMA (`PinnedBuf<T>`)**: Persistent `aclrtMallocHost` staging buffers accelerate weight H2D (`2.08×`, `21.66 GB/s`) and per-step input H2D (`2.65×`, `299.9 µs` at `b_cap=32, q=6`), with async top-1 / draft D2H pipelined before `ctx.sync()`.
   - **Auto-growing ACLNN workspace**: Every `aclnn*GetWorkspaceSize` call checks a single reusable device buffer; if it grows, `workspace_gen` increments and any stale captured graphs are cleanly invalidated across all 8 ranks.
-- **Weight Loading & Fractal-NZ Conversion ([src/weights.rs](../deepseek-v41-ascend/src/weights.rs), [src/safetensors.rs](../deepseek-v41-ascend/src/safetensors.rs))**:
-  - Memory-maps all safetensor shards in parallel across the 8 rank threads.
-  - Repacks W4A8 (`INT4` packed into `INT8`), W8A8, and BF16 linear/expert weights on-device into Ascend Cube-unit **Fractal-NZ** (`ACL_FORMAT_FRACTAL_NZ`) layout at load time, plus pre-packs per-channel W4A8 scales into `INT64` / `UINT64` + `F32` bias descriptors required by `aclnnGroupedMatmulSwigluQuantWeightNzV2` and `aclnnGroupedMatmulWeightNz`.
+- **Fast Weight Loading & Fractal-NZ Conversion ([src/weights.rs](../deepseek-v41-ascend/src/weights.rs), [src/safetensors.rs](../deepseek-v41-ascend/src/safetensors.rs))**:
+  - Pre-opens all 85 safetensor shards in parallel (`rayon`) with lock-free `snapshot_shards()`, reuses per-rank pinned host scratch (`RoutedHostScratch` + DSpark pinned buffers) with zero-copy direct-from-mmap strided parallel transpose and overlapped `aclnnNpuFormatCast` — loading all 8 NPUs in **`41.6–45.1 s/card`** (`79.5 s` full server boot incl. 40 pre-captured `AclGraph`s, `3.8–4.1×` faster than `170.9 s`).
+  - Pre-packs selective `wo_a_tp4_nz` (`2 × [4096, 1024]` BF16 NZ) for TP4 `bc <= 12` (`1.64–1.82×` faster `wo_a`), alongside W4A8/W8A8/BF16 Fractal-NZ tensors and pre-packed `INT64` scales + `F32` bias descriptors.
   - HCCL communicators and operator tilings are warmed up **before** querying `aclrtGetMemInfo` to size `KvCachePool`, ensuring KV allocation accounts for `HCCL_BUFFSIZE=1400` and runtime workspaces accurately.
 
 ---
@@ -191,37 +192,38 @@ Live step profiling on 8× 910B1 pinpointed the exact high-concurrency bottlenec
 | **OminiX Rust v1 (unfused W4A8 MoE)** | 77.2 tok/s | 554.5 tok/s | 811.0 tok/s | 1,174.7 tok/s | — | 5-kernel MoE scanned 87.5% zero rows (`92.1 ms` / 40L at `C=32`) |
 | **OminiX Rust v2 (Fused W4A8 MoE + `K=5`)** | 85.9 tok/s | 728.5 tok/s | 1,298.4 tok/s | 2,064.3 tok/s | 82.40 s (8/8) | Fused `aclnnGroupedMatmulSwigluQuantWeightNzV2` (`3.35×` MoE speedup) + `HCCL_BUFFSIZE=1400` + `K=5` through `C=64` |
 | **OminiX Rust v3 (+ Ascend C AIV + NEON + NUMA)** | 97.0 tok/s | 872.7 tok/s | 1,344.4 tok/s | 2,090.6 tok/s | 68.97 s (8/8) | 8 standalone Ascend C `dav-c220-vec` kernels (`-945` launches/step) + `aclnnDequantSwigluQuant` + explicit NEON/`prfm`/`MADV_HUGEPAGE` (non-det HCCL, unclipped shared SwiGLU) |
-| **OminiX Rust v4 (Byte-Exact + 13 AIV Kernels)** | **99.1 tok/s** | **879.8 tok/s** | **1,348.0 tok/s** | **2,255.7 tok/s** | **76.95 s (8/8)** | **`HCCL_DETERMINISTIC=true`** (100% byte-identical `R1==R2`, `K=5==K=0`, `APC cold==warm`) + 5 new bit-exact AIV kernels (`clipped_swiglu(10.0)` `3.25×`, QLI prep `5.29×`, C2 pool+norm `8.59×`, LM-head argmax `7.15×`, Markov argmax `7.63×`) + merged C2 `wkv_gate` + fixed Atlas 800T A2 NUMA core pinning (**`3.03×`** vs vLLM at `C=64`, **`3.721`** avg MTP accept) |
+| **OminiX Rust v4 (Byte-Exact + 13 AIV Kernels)** | 99.1 tok/s | 879.8 tok/s | 1,348.0 tok/s | 2,255.7 tok/s | 76.95 s (8/8) | `HCCL_DETERMINISTIC=true` (100% byte-identical `R1==R2`, `K=5==K=0`, `APC cold==warm`) + 5 new bit-exact AIV kernels + merged C2 `wkv_gate` + fixed Atlas 800T A2 NUMA core pinning |
+| **OminiX Rust v5 (ADR-0003 Async Pipeline + Fast Boot)** | **108.5 tok/s** | **923.2 tok/s** | **1,481.1 tok/s** | **2,305.3 tok/s** | **70.55 s (8/8, 402.9 tok/s)** | **`3.8–4.1×`** faster 8-NPU startup (`41.6–45.1 s/card`), pinned async H2D/D2H (`2.65×`), async DSpark/CPU detok+SSE+APC overlap, `rayon::join` Engram, selective `bc <= 12` dual-NZ `wo_a`, concurrent `aux_stream` QuaRot & C1/C2 Compressor overlap (**`3.10×`** vs vLLM at `C=64`, **100% Byte-Identical**) |
 
 ### Summary of Advantages Over `vLLM-Ascend`
-1. **No Python/PyTorch/IPC tax**: Single native Rust process drops `C=1` TTFT by `3.5×–7.5×` (`117–123 ms` shared, **`58.5 ms`** cold!) and pushes `C=1` decode to **`111.5 tok/s`** (`perf` cold, `2.32×`) / **`99.1 tok/s`** (`throughput` shared, `2.30×`) and `C=64` to **`2,255.7 tok/s`** (**`3.03×`** vs vLLM's `744.0 tok/s`).
-2. **100% Byte-Identical Deterministic Inference**: Default `HCCL_DETERMINISTIC=true` + 100% bit-exact `clipped_swiglu(10.0)` + BF16-rounded I32 quant guarantees identical SHA-256 outputs across repeated runs, lossless `DSpark MTP K=5 == K=0` (even on 2K+ long-context QLI/C2), and `APC cold == warm` ([ADR-0002](adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)).
-3. **13 Custom Standalone Ascend C (`dav-c220-vec`) AIV Kernels**: Eliminate ~1,100+ tiny vector/pack/unpack/router/QLI/C2/Engram/mHC/argmax kernel launches per step without any Python or Ascend 950 dependency ([ADR-0001](adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md), [ADR-0002](adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)).
-4. **End-to-end `AclGraph` (Target + DSpark Markov)**: Keeps `K=5` speculation active through `C=64` (`3.721` avg accept in `throughput` v4!) with zero `[B, V]` F32 Markov HBM traffic.
-5. **Fused W4A8 MoE + dual-stream bit-exact shared-expert overlap (`dsv41_fused_clipped_swiglu_quant_i8`)**: Eliminates ~`2.7 GiB/step` of wasted HBM traffic on empty expert rows at `C=32` while running shared SwiGLU `1.96×` faster than CANN's unclipped op.
-6. **192-core Explicit NEON + `prfm` + `MADV_HUGEPAGE` CPU Engram & Exact Atlas 800T A2 PCIe-Local NUMA Pinning**: Eliminates host stalls and cross-socket DMA hops on Atlas 800T A2 (`NPU 0..7 -> cores [144, 0, 156, 12, 96, 48, 108, 60]`).
-7. **Mode-Switch Reliability**: [ominix-ascend-ctl.sh](../deepseek-v41-ascend/scripts/ominix-ascend-ctl.sh) handles Ascend NPU RoCE port `16666` `TIME_WAIT` cleanly (`npu-smi` drain + 15 s settle + automatic retry) for zero-touch live `throughput` ↔ `perf` switching via `POST /v1/ascend/mode`.
+1. **No Python/PyTorch/IPC tax & Async CPU–NPU Pipeline**: Single native Rust process drops `C=1` TTFT by `4.9×–7.7×` (**`85.1 ms`** shared, **`56.7 ms`** cold!) and pushes `C=1` decode to **`114.1 tok/s`** (`perf` cold, `2.37×`) / **`108.5 tok/s`** (`throughput` shared, `2.52×`) and `C=64` to **`2,305.3 tok/s`** (**`3.10×`** vs vLLM's `744.0 tok/s`).
+2. **100% Byte-Identical Deterministic Inference**: Default `HCCL_DETERMINISTIC=true` + 100% bit-exact `clipped_swiglu(10.0)` + BF16-rounded I32 quant guarantees identical SHA-256 outputs across repeated runs, lossless `DSpark MTP K=5 == K=0` (even on 2K+ long-context QLI/C2), and `APC cold == warm` ([ADR-0002](adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md), [ADR-0003](adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)).
+3. **13+ Custom Standalone Ascend C (`dav-c220-vec`) AIV Kernels & Concurrent `aux_stream` Overlap**: Eliminate ~1,100+ tiny kernel launches per step and hide QuaRot, SWA KV, C1/C2 Compressor, and Shared Experts concurrently on `aux_stream` with zero extra weight reads.
+4. **End-to-end `AclGraph` (Target + DSpark Markov) + Async CPU Overlap**: Keeps `K=5` speculation active through `C=64` while overlapping BPE detokenization, `<think>` splitting, SSE emission, and APC sealing with NPU DSpark execution.
+5. **Fast `41.6–45.1 s` 8-NPU Weight Loading**: Parallel shard pre-opening, reusable `PinnedBuf` async DMA (`21.66 GB/s`), and direct-from-mmap strided parallel transpose cut full server startup from `~203 s` down to **`73–79 s`** (`2.56–2.66×` faster).
+6. **192-core Explicit NEON + `prfm` + `MADV_HUGEPAGE` CPU Engram & Exact Atlas 800T A2 PCIe-Local NUMA Pinning**: Parallel Layer 1 + Layer 14 `rayon::join` lookups eliminate host stalls and cross-socket DMA hops (`NPU 0..7 -> cores [144, 0, 156, 12, 96, 48, 108, 60]`).
+7. **Mode-Switch Reliability**: [ominix-ascend-ctl.sh](../deepseek-v41-ascend/scripts/ominix-ascend-ctl.sh) handles Ascend NPU RoCE port `16666` `TIME_WAIT` cleanly (`npu-smi` drain + 15 s settle + automatic retry) for zero-touch live `throughput` ↔ `perf` switching via `POST /v1/ascend/mode` in `~102 s`.
 
 ---
 
-## 9. Crate Module Map (`20,680` LOC Pure Rust + Ascend C)
+## 9. Crate Module Map (`23,285` LOC Pure Rust + Ascend C)
 
 | File | LOC | Role |
 | :--- | :---: | :--- |
-| `deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp` | 1,565 | 13 bit-exact standalone Ascend C (`dav-c220-vec`) AIV kernels (Router+Pack, Unpack+Mask, RMSNorm+Quant, ClippedSwiGLU+Quant, QLI Prep, C2 Pool+Norm, EngramGate, mHC, Cast+Argmax, Markov Argmax) |
+| `deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp` | 1,745 | 14 standalone Ascend C (`dav-c220-vec`) AIV kernels (13 active production bit-exact kernels + verified QuaRot-gate kernel) |
 | `deepseek-v41-ascend/build.rs` | 101 | Build-time `ccec` + `ld.lld -m aicorelinux -Ttext=0 -static` compiler embedding `dsv41_aiv_kernels.elf` |
 | `deepseek-v41-ascend/src/cann/ffi.rs` | 1,762 | Raw C FFI bindings to CANN 9.3 (`aclrt`, `aclrtSetSysParamOpt`, `aclnn`, `hccl`, binary ELF loader) |
-| `deepseek-v41-ascend/src/cann/mod.rs` | 4,200 | Safe `DeviceCtx`, dual arenas, `AclGraph`, Fractal-NZ, 13 AIV ELF wrappers, `HCCL_DETERMINISTIC=true`, CANN ops |
-| `deepseek-v41-ascend/src/model.rs` | 4,148 | 40-layer DeepSeek-V4.1 target engine, Sparse MLA/QLI, merged C2, fused W4A8 EP8 MoE, Atlas 800T A2 NUMA pinning |
-| `deepseek-v41-ascend/src/dspark.rs` | 977 | 3-layer DSpark MTP + K=5 vocab-parallel fused Markov `AclGraph` |
-| `deepseek-v41-ascend/src/scheduler.rs` | 1,248 | Continuous batching scheduler, DP load balancer, spec verify, metrics |
-| `deepseek-v41-ascend/src/weights.rs` | 1,231 | Parallel safetensors loader, merged C2 `wkv_gate`, W4A8/W8A8/BF16 sharding & NZ repacking |
+| `deepseek-v41-ascend/src/cann/mod.rs` | 4,455 | Safe `DeviceCtx`, `PinnedBuf<T>`, async H2D/D2H, dual arenas, `AclGraph`, TBO events, AIV ELF wrappers, `HCCL_DETERMINISTIC=true` |
+| `deepseek-v41-ascend/src/model.rs` | 5,675 | 40-layer DeepSeek-V4.1 target engine, Sparse MLA/QLI, concurrent QuaRot/Compressor overlap, selective NZ `wo_a`, opt-in TBO Ping-Pong, async DSpark API |
+| `deepseek-v41-ascend/src/dspark.rs` | 1,024 | 3-layer DSpark MTP + K=5 vocab-parallel fused Markov `AclGraph` with pinned async DMA |
+| `deepseek-v41-ascend/src/scheduler.rs` | 1,429 | Continuous batching scheduler, DP load balancer, spec verify, async CPU detok/SSE/APC overlapped with NPU DSpark |
+| `deepseek-v41-ascend/src/weights.rs` | 1,468 | Fast parallel safetensors loader (`41.6–45.1 s/card`), pinned async DMA, merged C2 `wkv_gate`, selective TP4 NZ `wo_a`, W4A8/W8A8/BF16 NZ repacking |
 | `deepseek-v41-ascend/src/engram.rs` | 527 | Lock-free CPU n-gram hasher + explicit ARM64 NEON/`prfm`/`MADV_HUGEPAGE` INT8+E8M0 -> BF16 dequant |
 | `deepseek-v41-ascend/src/chat.rs` | 514 | MiniJinja chat template, tokenizer, `<think>` streaming splitter |
 | `deepseek-v41-ascend/src/server.rs` | 499 | Axum OpenAI HTTP/SSE server & Prometheus `/metrics` |
 | `deepseek-v41-ascend/src/kv_cache.rs` | 305 | Paged SWA/C1/C2/QLI KV pool + APC `PrefixBlockManager` |
 | `deepseek-v41-ascend/src/config.rs` | 190 | `ParallelMode` (`Perf` / `Throughput`) and `ModelConfig` parser |
-| `deepseek-v41-ascend/src/safetensors.rs` | 164 | Zero-copy mmap safetensors reader |
+| `deepseek-v41-ascend/src/safetensors.rs` | 187 | Parallel pre-opened zero-copy mmap safetensors reader with lock-free `snapshot_shards()` |
 | `deepseek-v41-ascend/src/tools.rs` | 153 | Streaming DeepSeek DSML tool-call extractor |
 | `deepseek-v41-ascend/src/rope.rs` | 123 | YaRN partial RoPE cos/sin table generator |
-| `deepseek-v41-ascend/src/bin/*.rs` | 2,870 | `dsv41-ascend-serve`, `dsv41-bench`, `dsv41-parity-check`, `cann-smoke`, `op-unit-test`, `load-bench` |
+| `deepseek-v41-ascend/src/bin/*.rs` | 3,128 | `dsv41-ascend-serve`, `dsv41-bench`, `dsv41-parity-check`, `cann-smoke`, `op-unit-test`, `load-bench` |

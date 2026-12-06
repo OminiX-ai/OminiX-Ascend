@@ -274,7 +274,81 @@ struct ActiveSeq {
     tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
-/// Emit one verified/sampled token to the client SSE stream. Returns `true` if sequence is now finished.
+struct DeferredEmit {
+    seq_idx: usize,
+    next_tok: i32,
+    lp_opt: Option<Vec<(i32, f32)>>,
+    finish_reason: Option<&'static str>,
+}
+
+/// Flush one deferred token emission (detok + `<think>` split + SSE channel send) concurrently
+/// while the 8 Ascend 910B1 NPUs execute DSpark propose in the background!
+/// Returns `true` if the sequence finished (EOS, max_tokens, or disconnected client).
+fn flush_deferred_emit(seq: &mut ActiveSeq, ev: DeferredEmit, tokens: &Tokens) -> bool {
+    if ev.next_tok == tokens.eos {
+        let (r_tail, c_tail) = seq.split.finish();
+        if !r_tail.is_empty() || !c_tail.is_empty() {
+            let _ = seq.tx.send(StreamEvent::Token {
+                token_id: ev.next_tok,
+                reasoning_delta: r_tail,
+                content_delta: c_tail,
+                top_logprobs: ev.lp_opt,
+            });
+        }
+        let _ = seq.tx.send(StreamEvent::Done {
+            finish_reason: "stop".to_string(),
+            prompt_tokens: seq.prompt_len,
+            completion_tokens: seq.generated_tokens,
+            reasoning_tokens: seq.reasoning_tokens,
+            cached_prompt_tokens: seq.cached_prompt_tokens,
+        });
+        return true;
+    }
+
+    let piece = seq.detok.push(tokens, ev.next_tok);
+    let was_in_content = seq.split.in_content();
+    let (r_delta, c_delta) = seq.split.push(&piece);
+    if !was_in_content && (!r_delta.is_empty() || !seq.split.in_content()) {
+        seq.reasoning_tokens += 1;
+    }
+
+    let send_ok = seq
+        .tx
+        .send(StreamEvent::Token {
+            token_id: ev.next_tok,
+            reasoning_delta: r_delta,
+            content_delta: c_delta,
+            top_logprobs: ev.lp_opt,
+        })
+        .is_ok();
+
+    if !send_ok {
+        return true;
+    }
+    if let Some(reason) = ev.finish_reason {
+        let (r_tail, c_tail) = seq.split.finish();
+        if !r_tail.is_empty() || !c_tail.is_empty() {
+            let _ = seq.tx.send(StreamEvent::Token {
+                token_id: -1,
+                reasoning_delta: r_tail,
+                content_delta: c_tail,
+                top_logprobs: None,
+            });
+        }
+        let _ = seq.tx.send(StreamEvent::Done {
+            finish_reason: reason.to_string(),
+            prompt_tokens: seq.prompt_len,
+            completion_tokens: seq.generated_tokens,
+            reasoning_tokens: seq.reasoning_tokens,
+            cached_prompt_tokens: seq.cached_prompt_tokens,
+        });
+        return true;
+    }
+    false
+}
+
+/// Emit one verified/sampled token to the client SSE stream inline (used when custom stop strings are configured).
+/// Returns `true` if sequence is now finished.
 fn emit_token_to_seq(
     seq: &mut ActiveSeq,
     next_tok: i32,
@@ -942,13 +1016,19 @@ fn scheduler_loop(
             }
         };
 
-        // 5. Verify/sample tokens, seal APC chunks, prepare DSpark context commits, & retire finished seqs
+        // 5a. Fast integer verify/sample + state update (< 15 µs) so we can launch NPU DSpark
+        //     immediately and overlap CPU detok / `<think>` split / SSE emission / APC sealing!
         let mut dp_ctx_commit: Vec<(bool, Vec<i32>, Vec<i32>, Vec<(i32, i32)>)> =
             Vec::with_capacity(dp_size);
+        let mut dp_finished: Vec<Vec<bool>> = Vec::with_capacity(dp_size);
+        let mut dp_deferred_emits: Vec<Vec<DeferredEmit>> = Vec::with_capacity(dp_size);
+        let mut dp_apc_pending: Vec<Vec<usize>> = Vec::with_capacity(dp_size);
 
         for (dp, (rep, sched)) in replicas.iter_mut().zip(dp_scheds.into_iter()).enumerate() {
             let out = &outputs[dp];
-            let mut finished_indices = Vec::new();
+            let mut finished_flags = vec![false; rep.active.len()];
+            let mut deferred_emits = Vec::new();
+            let mut apc_pending = Vec::new();
             let mut ctx_swa_slots = vec![0i32; dp_step_positions[dp].len()];
             let mut c2_carry_commits: Vec<(i32, i32)> = Vec::new();
             let mut need_ctx_commit = false;
@@ -968,16 +1048,8 @@ fn scheduler_loop(
                         }
                         seq.computed_len = new_computed_len;
 
-                        while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
-                            let c = seq.sealed_chunks;
-                            let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
-                            let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
-                            let b0 = seq.swa_blocks[c * 2];
-                            let b1 = seq.swa_blocks[c * 2 + 1];
-                            let c2 = seq.c2_blocks[c];
-                            rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
-                            seq.last_apc_hash = h;
-                            seq.sealed_chunks += 1;
+                        if (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
+                            apc_pending.push(seq_idx);
                         }
 
                         if out.ran_graphed && e_idx < ctx_swa_slots.len() && new_computed_len > 0 {
@@ -1007,8 +1079,33 @@ fn scheduler_loop(
                                 None
                             };
 
-                        if emit_token_to_seq(seq, next_tok, lp_opt, &tokens, &metrics) {
-                            finished_indices.push(seq_idx);
+                        if !seq.sampling.stop.is_empty() {
+                            if emit_token_to_seq(seq, next_tok, lp_opt, &tokens, &metrics) {
+                                finished_flags[seq_idx] = true;
+                            }
+                        } else {
+                            seq.generated_tokens += 1;
+                            metrics.generation_tokens_total.fetch_add(1, Ordering::Relaxed);
+                            if next_tok != tokens.eos {
+                                seq.all_ids.push(next_tok);
+                            }
+                            let finish_reason = if next_tok == tokens.eos {
+                                Some("stop")
+                            } else if seq.generated_tokens >= seq.sampling.max_tokens {
+                                Some("length")
+                            } else {
+                                None
+                            };
+                            let done = finish_reason.is_some() || seq.tx.is_closed();
+                            deferred_emits.push(DeferredEmit {
+                                seq_idx,
+                                next_tok,
+                                lp_opt,
+                                finish_reason,
+                            });
+                            if done {
+                                finished_flags[seq_idx] = true;
+                            }
                         }
                     }
                 }
@@ -1017,9 +1114,40 @@ fn scheduler_loop(
                     for (e_idx, (seq_idx, start_pos)) in entries.into_iter().enumerate() {
                         let seq = &mut rep.active[seq_idx];
                         let drafts = std::mem::take(&mut seq.draft_tokens);
+                        let has_custom_stop = !seq.sampling.stop.is_empty();
                         let row_base = e_idx * q_len;
                         let mut accepted = 0usize;
                         let mut done = false;
+
+                        let mut accept_one = |seq: &mut ActiveSeq,
+                                              tok: i32,
+                                              lp_opt: Option<Vec<(i32, f32)>>|
+                         -> bool {
+                            if has_custom_stop {
+                                emit_token_to_seq(seq, tok, lp_opt, &tokens, &metrics)
+                            } else {
+                                seq.generated_tokens += 1;
+                                metrics.generation_tokens_total.fetch_add(1, Ordering::Relaxed);
+                                if tok != tokens.eos {
+                                    seq.all_ids.push(tok);
+                                }
+                                let finish_reason = if tok == tokens.eos {
+                                    Some("stop")
+                                } else if seq.generated_tokens >= seq.sampling.max_tokens {
+                                    Some("length")
+                                } else {
+                                    None
+                                };
+                                let fin = finish_reason.is_some() || seq.tx.is_closed();
+                                deferred_emits.push(DeferredEmit {
+                                    seq_idx,
+                                    next_tok: tok,
+                                    lp_opt,
+                                    finish_reason,
+                                });
+                                fin
+                            }
+                        };
 
                         for j in 0..k_ver {
                             let row_i = row_base + j;
@@ -1042,7 +1170,7 @@ fn scheduler_loop(
                                 (g, g == drafts[j])
                             };
                             accepted += 1;
-                            if emit_token_to_seq(seq, tok, lp_opt, &tokens, &metrics) {
+                            if accept_one(seq, tok, lp_opt) {
                                 done = true;
                                 break;
                             }
@@ -1065,7 +1193,7 @@ fn scheduler_loop(
                                     out.greedy_tokens[bonus_row]
                                 };
                                 accepted += 1;
-                                if emit_token_to_seq(seq, bonus_tok, blp, &tokens, &metrics) {
+                                if accept_one(seq, bonus_tok, blp) {
                                     done = true;
                                 }
                             }
@@ -1081,16 +1209,8 @@ fn scheduler_loop(
 
                         seq.computed_len = start_pos + accepted;
 
-                        while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
-                            let c = seq.sealed_chunks;
-                            let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
-                            let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
-                            let b0 = seq.swa_blocks[c * 2];
-                            let b1 = seq.swa_blocks[c * 2 + 1];
-                            let c2 = seq.c2_blocks[c];
-                            rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
-                            seq.last_apc_hash = h;
-                            seq.sealed_chunks += 1;
+                        if (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
+                            apc_pending.push(seq_idx);
                         }
 
                         if !done {
@@ -1111,22 +1231,15 @@ fn scheduler_loop(
                                 }
                             }
                         } else {
-                            finished_indices.push(seq_idx);
+                            finished_flags[seq_idx] = true;
                         }
                     }
                 }
             }
 
-            // Retire finished sequences in reverse order so indices stay valid
-            finished_indices.sort_unstable();
-            finished_indices.dedup();
-            for idx in finished_indices.into_iter().rev() {
-                let seq = rep.active.swap_remove(idx);
-                rep.blk_mgr
-                    .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
-                rep.free_seq_slots.push_back(seq.seq_slot);
-            }
-
+            dp_finished.push(finished_flags);
+            dp_deferred_emits.push(deferred_emits);
+            dp_apc_pending.push(apc_pending);
             dp_ctx_commit.push((
                 need_ctx_commit,
                 std::mem::take(&mut dp_step_positions[dp]),
@@ -1135,14 +1248,20 @@ fn scheduler_loop(
             ));
         }
 
-        // 6. DSpark 3-layer parallel block MTP commit + draft proposal!
+        // 6a. Launch NPU DSpark 3-layer parallel block MTP commit + draft proposal ASYNCHRONOUSLY!
+        //     All 8 Ascend 910B1 NPUs immediately begin running DSpark while CPU executes Phase 5b.
+        let mut dspark_inflight = None;
         if use_dspark {
             let max_dec_b = replicas
                 .iter()
-                .map(|r| {
+                .enumerate()
+                .map(|(dp, r)| {
                     r.active
                         .iter()
-                        .filter(|s| s.computed_len + 1 == s.all_ids.len())
+                        .enumerate()
+                        .filter(|&(idx, s)| {
+                            !dp_finished[dp][idx] && s.computed_len + 1 == s.all_ids.len()
+                        })
                         .count()
                 })
                 .max()
@@ -1163,20 +1282,31 @@ fn scheduler_loop(
                             (false, Vec::new(), Vec::new(), Vec::new()),
                         );
 
-                    // Only draft if ALL active seqs on this replica are decode-ready (so next step is uniform verify!)
-                    let all_decode = !rep.active.is_empty()
-                        && rep
-                            .active
-                            .iter()
-                            .all(|s| s.computed_len + 1 == s.all_ids.len());
+                    // Only draft if ALL surviving active seqs on this replica are decode-ready!
+                    let mut surviving = 0usize;
+                    let mut all_decode = true;
+                    for (idx, s) in rep.active.iter().enumerate() {
+                        if dp_finished[dp][idx] {
+                            continue;
+                        }
+                        surviving += 1;
+                        if s.computed_len + 1 != s.all_ids.len() {
+                            all_decode = false;
+                            break;
+                        }
+                    }
+                    let all_decode = surviving > 0 && all_decode;
 
                     if all_decode {
-                        let mut anchors = Vec::with_capacity(rep.active.len());
-                        let mut anchor_pos = Vec::with_capacity(rep.active.len());
-                        let mut swa_bts = Vec::with_capacity(rep.active.len());
-                        let mut target_idxs = Vec::with_capacity(rep.active.len());
+                        let mut anchors = Vec::with_capacity(surviving);
+                        let mut anchor_pos = Vec::with_capacity(surviving);
+                        let mut swa_bts = Vec::with_capacity(surviving);
+                        let mut target_idxs = Vec::with_capacity(surviving);
 
                         for (idx, seq) in rep.active.iter_mut().enumerate() {
+                            if dp_finished[dp][idx] {
+                                continue;
+                            }
                             let ap = seq.computed_len;
                             let need_swa = (ap + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
                             while seq.swa_blocks.len() < need_swa {
@@ -1204,7 +1334,6 @@ fn scheduler_loop(
                         });
                         dp_target_idxs.push(target_idxs);
                     } else if commit_ctx || !c2_carry_commits.is_empty() {
-                        // Commit context KV / C2 carry even if this DP has no decode-ready batch
                         dp_props.push(DsparkProposeBatch {
                             commit_ctx,
                             ctx_positions,
@@ -1223,24 +1352,76 @@ fn scheduler_loop(
                     }
                 }
 
-                match engine.dspark_propose(dp_props) {
-                    Ok(dp_drafts) => {
-                        for (dp, rep) in replicas.iter_mut().enumerate() {
-                            for (slot_i, &seq_idx) in dp_target_idxs[dp].iter().enumerate() {
-                                if slot_i < dp_drafts[dp].len() {
-                                    rep.active[seq_idx].draft_tokens = dp_drafts[dp][slot_i].clone();
-                                }
-                            }
-                        }
-                    }
+                match engine.dspark_propose_launch(dp_props) {
+                    Ok(pending) => dspark_inflight = Some((pending, dp_target_idxs)),
                     Err(e) => {
-                        tracing::error!("DSpark propose error (falling back to non-spec): {e:#}");
+                        tracing::error!("DSpark launch error (falling back to non-spec): {e:#}");
                         for rep in &mut replicas {
                             for seq in &mut rep.active {
                                 seq.draft_tokens.clear();
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 5b. CPU executes detok, `<think>` split, SSE streaming, & APC chunk sealing
+        //     CONCURRENTLY while all 8 Ascend 910B1 NPUs execute DSpark propose!
+        for (dp, rep) in replicas.iter_mut().enumerate() {
+            for &seq_idx in &dp_apc_pending[dp] {
+                let seq = &mut rep.active[seq_idx];
+                while (seq.sealed_chunks + 1) * 256 <= seq.computed_len {
+                    let c = seq.sealed_chunks;
+                    let chunk_toks = &seq.all_ids[c * 256..(c + 1) * 256];
+                    let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
+                    let b0 = seq.swa_blocks[c * 2];
+                    let b1 = seq.swa_blocks[c * 2 + 1];
+                    let c2 = seq.c2_blocks[c];
+                    rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
+                    seq.last_apc_hash = h;
+                    seq.sealed_chunks += 1;
+                }
+            }
+            for ev in std::mem::take(&mut dp_deferred_emits[dp]) {
+                let seq_idx = ev.seq_idx;
+                if flush_deferred_emit(&mut rep.active[seq_idx], ev, &tokens) {
+                    dp_finished[dp][seq_idx] = true;
+                }
+            }
+        }
+
+        // 6b. Collect in-flight DSpark draft tokens from all 8 NPUs
+        if let Some((pending, dp_target_idxs)) = dspark_inflight {
+            match engine.dspark_propose_wait(pending) {
+                Ok(dp_drafts) => {
+                    for (dp, rep) in replicas.iter_mut().enumerate() {
+                        for (slot_i, &seq_idx) in dp_target_idxs[dp].iter().enumerate() {
+                            if !dp_finished[dp][seq_idx] && slot_i < dp_drafts[dp].len() {
+                                rep.active[seq_idx].draft_tokens = dp_drafts[dp][slot_i].clone();
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("DSpark propose error (falling back to non-spec): {e:#}");
+                    for rep in &mut replicas {
+                        for seq in &mut rep.active {
+                            seq.draft_tokens.clear();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5c. Retire all finished sequences safely AFTER NPU DSpark completes using their KV blocks!
+        for (dp, rep) in replicas.iter_mut().enumerate() {
+            for idx in (0..rep.active.len()).rev() {
+                if dp_finished[dp][idx] {
+                    let seq = rep.active.swap_remove(idx);
+                    rep.blk_mgr
+                        .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                    rep.free_seq_slots.push_back(seq.seq_slot);
                 }
             }
         }

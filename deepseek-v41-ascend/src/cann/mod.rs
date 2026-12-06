@@ -187,6 +187,7 @@ pub struct CustomAivKernels {
     pub fn_c2_pool_norm: AclrtFuncHandle,
     pub fn_cast_f32_argmax: AclrtFuncHandle,
     pub fn_markov_local_argmax: AclrtFuncHandle,
+    pub fn_engram_gate_quarot: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -237,6 +238,7 @@ impl CustomAivKernels {
             fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
             fn_cast_f32_argmax: get_fn("dsv41_fused_cast_f32_argmax")?,
             fn_markov_local_argmax: get_fn("dsv41_fused_markov_local_argmax")?,
+            fn_engram_gate_quarot: get_fn("dsv41_fused_engram_gate_quarot")?,
         })
     }
 }
@@ -247,6 +249,8 @@ pub struct DeviceCtx {
     pub aux_stream: AclrtStream,
     pub ev_fork: AclrtEvent,
     pub ev_join: AclrtEvent,
+    /// Six capturable `ACL_EVENT_SYNC` events for TBO (Two-Batch Overlap) ping-pong between `stream` & `aux_stream`.
+    pub ev_tbo: [AclrtEvent; 6],
     pub workspace_ptr: *mut c_void,
     pub workspace_cap: usize,
     pub aux_workspace_ptr: *mut c_void,
@@ -281,6 +285,13 @@ impl DeviceCtx {
         // ACL_EVENT_SYNC (0x1) with CreateEventExWithFlag enables natural multi-layer reuse inside AclGraph!
         check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_fork, 0x0000_0001) }, "aclrtCreateEventExWithFlag(fork)")?;
         check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_join, 0x0000_0001) }, "aclrtCreateEventExWithFlag(join)")?;
+        let mut ev_tbo: [AclrtEvent; 6] = [ptr::null_mut(); 6];
+        for ev in &mut ev_tbo {
+            check_acl(
+                unsafe { aclrtCreateEventExWithFlag(ev, 0x0000_0001) },
+                "aclrtCreateEventExWithFlag(tbo)",
+            )?;
+        }
         let mut ws: *mut c_void = ptr::null_mut();
         if workspace_bytes > 0 {
             check_acl(
@@ -288,7 +299,8 @@ impl DeviceCtx {
                 "aclrtMalloc(workspace)",
             )?;
         }
-        let aux_ws_bytes = 32 * 1024 * 1024;
+        // 128 MiB aux workspace supports full concurrent Attention + W4A8 MoE on `aux_stream` during TBO!
+        let aux_ws_bytes = 128 * 1024 * 1024;
         let mut aux_ws: *mut c_void = ptr::null_mut();
         check_acl(
             unsafe { aclrtMalloc(&mut aux_ws, aux_ws_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
@@ -302,6 +314,7 @@ impl DeviceCtx {
             aux_stream,
             ev_fork,
             ev_join,
+            ev_tbo,
             workspace_ptr: ws,
             workspace_cap: workspace_bytes,
             aux_workspace_ptr: aux_ws,
@@ -339,6 +352,38 @@ impl DeviceCtx {
         check_acl(
             unsafe { aclrtStreamWaitEvent(self.stream, self.ev_join) },
             "aclrtStreamWaitEvent(join)",
+        )
+    }
+
+    #[inline]
+    pub fn tbo_record_main(&self, idx: usize) -> Result<()> {
+        check_acl(
+            unsafe { aclrtRecordEvent(self.ev_tbo[idx], self.stream) },
+            "aclrtRecordEvent(tbo_main)",
+        )
+    }
+
+    #[inline]
+    pub fn tbo_wait_aux(&self, idx: usize) -> Result<()> {
+        check_acl(
+            unsafe { aclrtStreamWaitEvent(self.aux_stream, self.ev_tbo[idx]) },
+            "aclrtStreamWaitEvent(tbo_aux)",
+        )
+    }
+
+    #[inline]
+    pub fn tbo_record_aux(&self, idx: usize) -> Result<()> {
+        check_acl(
+            unsafe { aclrtRecordEvent(self.ev_tbo[idx], self.aux_stream) },
+            "aclrtRecordEvent(tbo_aux)",
+        )
+    }
+
+    #[inline]
+    pub fn tbo_wait_main(&self, idx: usize) -> Result<()> {
+        check_acl(
+            unsafe { aclrtStreamWaitEvent(self.stream, self.ev_tbo[idx]) },
+            "aclrtStreamWaitEvent(tbo_main)",
         )
     }
 
@@ -559,6 +604,11 @@ impl Drop for DeviceCtx {
         if !self.ev_join.is_null() {
             let _ = unsafe { aclrtDestroyEvent(self.ev_join) };
         }
+        for &ev in &self.ev_tbo {
+            if !ev.is_null() {
+                let _ = unsafe { aclrtDestroyEvent(ev) };
+            }
+        }
         if !self.custom_aiv.bin_handle.is_null() {
             let _ = unsafe { aclrtBinaryUnLoad(self.custom_aiv.bin_handle) };
         }
@@ -636,6 +686,29 @@ impl DeviceBuf {
         )
     }
 
+    pub fn copy_from_host_async<T>(&self, data: &[T], stream: AclrtStream) -> Result<()> {
+        let nbytes = std::mem::size_of_val(data);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            bail!("copy_from_host_async overflow: {nbytes} > {}", self.bytes);
+        }
+        check_acl(
+            unsafe {
+                aclrtMemcpyAsync(
+                    self.ptr,
+                    self.bytes,
+                    data.as_ptr() as *const c_void,
+                    nbytes,
+                    ACL_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                )
+            },
+            "aclrtMemcpyAsync(H2D)",
+        )
+    }
+
     pub fn copy_to_host<T: Copy>(&self, dst: &mut [T]) -> Result<()> {
         let nbytes = std::mem::size_of_val(dst);
         if nbytes > self.bytes {
@@ -654,12 +727,120 @@ impl DeviceBuf {
             "aclrtMemcpy(D2H)",
         )
     }
+
+    pub fn copy_to_host_async<T: Copy>(&self, dst: &mut [T], stream: AclrtStream) -> Result<()> {
+        let nbytes = std::mem::size_of_val(dst);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            bail!("copy_to_host_async overflow: {nbytes} > {}", self.bytes);
+        }
+        check_acl(
+            unsafe {
+                aclrtMemcpyAsync(
+                    dst.as_mut_ptr() as *mut c_void,
+                    nbytes,
+                    self.ptr,
+                    nbytes,
+                    ACL_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                )
+            },
+            "aclrtMemcpyAsync(D2H)",
+        )
+    }
 }
 
 impl Drop for DeviceBuf {
     fn drop(&mut self) {
         if self.owned && !self.ptr.is_null() {
             let _ = unsafe { aclrtFree(self.ptr) };
+        }
+    }
+}
+
+/// Page-locked (pinned) host DMA buffer allocated via `aclrtMallocHost` for high-speed async PCIe H2D/D2H.
+pub struct PinnedBuf<T: Copy> {
+    ptr: *mut T,
+    len: usize,
+}
+
+unsafe impl<T: Copy + Send> Send for PinnedBuf<T> {}
+unsafe impl<T: Copy + Sync> Sync for PinnedBuf<T> {}
+
+impl<T: Copy> PinnedBuf<T> {
+    pub fn alloc_zeroed(len: usize) -> Result<Self> {
+        let bytes = (len * std::mem::size_of::<T>()).max(64);
+        let mut ptr: *mut c_void = ptr::null_mut();
+        check_acl(unsafe { aclrtMallocHost(&mut ptr, bytes) }, "aclrtMallocHost")?;
+        unsafe { ptr::write_bytes(ptr as *mut u8, 0, bytes) };
+        Ok(Self {
+            ptr: ptr as *mut T,
+            len,
+        })
+    }
+
+    /// Allocate pinned host memory WITHOUT touching/zeroing pages (caller overwrites all elements).
+    pub fn alloc_uninit(len: usize) -> Result<Self> {
+        let bytes = (len * std::mem::size_of::<T>()).max(64);
+        let mut ptr: *mut c_void = ptr::null_mut();
+        check_acl(unsafe { aclrtMallocHost(&mut ptr, bytes) }, "aclrtMallocHost")?;
+        Ok(Self {
+            ptr: ptr as *mut T,
+            len,
+        })
+    }
+
+    pub fn alloc_filled(len: usize, val: T) -> Result<Self> {
+        let mut b = Self::alloc_uninit(len)?;
+        b.as_mut_slice().fill(val);
+        Ok(b)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Deref for PinnedBuf<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Copy> std::ops::DerefMut for PinnedBuf<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T: Copy> Drop for PinnedBuf<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let _ = unsafe { aclrtFreeHost(self.ptr as *mut c_void) };
         }
     }
 }
@@ -728,6 +909,28 @@ impl Tensor {
             shape: new_shape.to_vec(),
             strides: contiguous_strides(new_shape),
             storage_shape: new_shape.to_vec(),
+            dtype: self.dtype,
+            format: self.format,
+        }
+    }
+
+    /// Zero-copy non-owning row-range slice `[row_start .. row_start + row_len, ...]` along dim 0.
+    pub fn slice_dim0(&self, row_start: i64, row_len: i64) -> Self {
+        let row_elems: i64 = self.shape[1..].iter().product::<i64>().max(1);
+        let byte_off = (row_start as usize) * (row_elems as usize) * self.dtype.elem_bytes();
+        let mut new_shape = self.shape.clone();
+        new_shape[0] = row_len;
+        let new_bytes = (row_len as usize) * (row_elems as usize) * self.dtype.elem_bytes();
+        Self {
+            buf: DeviceBuf {
+                ptr: unsafe { (self.buf.ptr as *mut u8).add(byte_off) as *mut c_void },
+                bytes: new_bytes,
+                device_id: self.buf.device_id,
+                owned: false,
+            },
+            strides: contiguous_strides(&new_shape),
+            storage_shape: new_shape.clone(),
+            shape: new_shape,
             dtype: self.dtype,
             format: self.format,
         }
@@ -4195,6 +4398,58 @@ pub mod ops {
         check_aclnn(
             unsafe { aclnnMatmulReduceScatterV2(ws, len, exec, ctx.stream) },
             "aclnnMatmulReduceScatterV2",
+        )
+    }
+
+    /// Custom Ascend C single-pass `cast(BF16->F32) + QuaRot block-32 + engram_gate` (replaces 33 ops/layer with 1 AIV launch!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_fused_engram_gate_quarot(
+        ctx: &DeviceCtx,
+        hidden_bf16: &mut Tensor, // [T, 4, 5120] BF16 (updated in place)
+        quarot_t_f32: &Tensor,    // [32, 32] F32
+        kv_all_bf16: &Tensor,     // [T, 5*5120] BF16
+        qk_weight_f32: &Tensor,   // [4, 5120] F32
+        token_mask_f32: &Tensor,  // [T, 1, 1] F32
+        eps: f32,
+    ) -> Result<()> {
+        let t = hidden_bf16.shape[0];
+        if t <= 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            hidden: *mut c_void,
+            quarot_t: *mut c_void,
+            kv_all: *mut c_void,
+            qk_weight: *mut c_void,
+            mask: *mut c_void,
+            t: i64,
+            eps_bits: u64,
+        }
+        let mut args = Args {
+            hidden: hidden_bf16.buf.ptr,
+            quarot_t: quarot_t_f32.buf.ptr,
+            kv_all: kv_all_bf16.buf.ptr,
+            qk_weight: qk_weight_f32.buf.ptr,
+            mask: token_mask_f32.buf.ptr,
+            t,
+            eps_bits: eps.to_bits() as u64,
+        };
+        let blocks = ((t * 4) as u32).clamp(1, 48);
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_engram_gate_quarot,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_fused_engram_gate_quarot)",
         )
     }
 }

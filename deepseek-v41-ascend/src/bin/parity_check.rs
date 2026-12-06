@@ -69,6 +69,9 @@ fn main() -> Result<()> {
     if golden_path == "--byte-exact" {
         return run_byte_exact_suite(&model_dir, mode);
     }
+    if golden_path == "--tbo-bench" {
+        return run_tbo_bench(&model_dir, mode);
+    }
 
     let load_mtp = spec_k > 0;
 
@@ -973,5 +976,129 @@ fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
         golden_total,
         avg_spec_tps
     );
+    Ok(())
+}
+
+/// Measure exact `AclGraph` step latency + bit-exact `R1 == R2` determinism & logit fingerprint
+/// across batch sizes `(b_cap, q_len)` to verify TBO Ping-Pong speedup & bit-exact parity!
+fn run_tbo_bench(model_dir: &str, mode: ParallelMode) -> Result<()> {
+    let tbo_on = std::env::var("DSV41_ENABLE_TBO").unwrap_or_default();
+    let tbo_min = std::env::var("DSV41_TBO_MIN_B").unwrap_or_else(|_| "16".to_string());
+    println!("=== TBO Ping-Pong Hardware Bench & Bit-Exact Verification ===");
+    println!(
+        "mode={} (DP={} TP={} EP=8) | DSV41_ENABLE_TBO={:?} | DSV41_TBO_MIN_B={}",
+        mode.name(),
+        mode.dp_size(),
+        mode.tp_size(),
+        tbo_on,
+        tbo_min
+    );
+
+    let engine = DeepSeekV41Engine::load(model_dir, mode, false, Some(256), 64)?;
+    let dp = mode.dp_size();
+
+    let configs: &[(usize, usize, i32)] = &[
+        (8, 6, 64),
+        (12, 6, 64),
+        (16, 6, 64),
+        (24, 6, 64),
+        (32, 6, 64),
+        (16, 1, 64),
+        (32, 1, 64),
+        (16, 6, 1200),
+    ];
+
+    for &(b_cap, q_len, seq_len) in configs {
+        let n_swa_bt = ((seq_len as usize) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        let n_c2_bt = (((seq_len as usize) / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+        let t = b_cap * q_len;
+        let make_batch = |ret_lp: usize| {
+            let mut tids = Vec::with_capacity(t);
+            let mut poss = Vec::with_capacity(t);
+            let mut lbs = Vec::with_capacity(t);
+            let mut cu_q = Vec::with_capacity(b_cap + 1);
+            cu_q.push(0);
+            for r in 0..b_cap {
+                let start_p = seq_len - (q_len as i32);
+                for j in 0..q_len {
+                    let tid = 100 + ((r * 37 + j * 13) % 50000) as i32;
+                    tids.push(tid);
+                    poss.push(start_p + (j as i32));
+                    lbs.push([tid + 1, tid + 2, tid + 3]);
+                }
+                cu_q.push(((r + 1) * q_len) as i32);
+            }
+            // Use distinct non-zero blocks per request (1..=b_cap) so MB0 & MB1 have disjoint KV!
+            let mut swa_bts = Vec::with_capacity(b_cap);
+            let mut c2_bts = Vec::with_capacity(b_cap);
+            for r in 0..b_cap {
+                let b_base = (r * 4 + 1) as i32;
+                swa_bts.push((0..n_swa_bt).map(|k| b_base + (k as i32 % 4)).collect());
+                c2_bts.push((0..n_c2_bt).map(|k| b_base + (k as i32 % 4)).collect());
+            }
+            StepBatch {
+                token_ids: tids,
+                positions: poss,
+                lookbacks: lbs,
+                seq_slots: (0..b_cap).collect(),
+                cu_seqlens_q: cu_q,
+                seq_lens: vec![seq_len; b_cap],
+                swa_block_tables: swa_bts,
+                c2_block_tables: c2_bts,
+                logit_token_indices: (0..t).collect(),
+                return_top_logprobs: ret_lp,
+                return_full_logits: false,
+                is_dummy: false,
+            }
+        };
+
+        // Warmup + graph capture (2 calls)
+        let _ = engine.forward_step(vec![make_batch(0); dp])?;
+        let out1 = engine.forward_step(vec![make_batch(3); dp])?;
+        let out2 = engine.forward_step(vec![make_batch(3); dp])?;
+
+        // Check R1 == R2 bit-exact
+        let r1_ids = &out1[0].greedy_tokens;
+        let r2_ids = &out2[0].greedy_tokens;
+        let mut id_diffs = 0usize;
+        let mut lp_bit_diffs = 0usize;
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for i in 0..t {
+            if r1_ids[i] != r2_ids[i] {
+                id_diffs += 1;
+            }
+            hash ^= r1_ids[i] as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+            for k in 0..3 {
+                let (id1, v1) = out1[0].top_logprobs[i][k];
+                let (id2, v2) = out2[0].top_logprobs[i][k];
+                if id1 != id2 || v1.to_bits() != v2.to_bits() {
+                    lp_bit_diffs += 1;
+                }
+                hash ^= ((id1 as u64) << 32) | (v1.to_bits() as u64);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+
+        // Timed 15-step replay benchmark (no full logits D2H -> pure decode hot path!)
+        let iters = 15usize;
+        let batch_fast = make_batch(0);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = engine.forward_step(vec![batch_fast.clone(); dp])?;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        println!(
+            "  b_cap={:2} q={:1} sl={:4} | {:6.2} ms/step | det_id_diff={} lp_bit_diff={} | hash={:016x} | tok[0..4]={:?}",
+            b_cap,
+            q_len,
+            seq_len,
+            ms,
+            id_diffs,
+            lp_bit_diffs,
+            hash,
+            &r1_ids[..4.min(t)]
+        );
+    }
     Ok(())
 }

@@ -522,7 +522,7 @@ fn main() -> Result<()> {
         let w0_nz = w0_nd.to_fractal_nz(&mut ctx, DType::BF16)?;
         let w1_nz = w1_nd.to_fractal_nz(&mut ctx, DType::BF16)?;
         ctx.sync()?;
-        for &bc in &[6i64, 48i64, 192i64] {
+        for &bc in &[6i64, 12i64, 24i64, 48i64, 192i64] {
             let a_h: Vec<bf16> = (0..(bc * 2 * 4096) as usize).map(|i| bf16::from_f32(((i % 23) as f32 - 11.0) * 0.02)).collect();
             let a_t = Tensor::from_slice(0, &[bc, 2, 4096], DType::BF16, &a_h)?;
             let mut o_tbmm = Tensor::empty(0, &[bc, 2, 1024], DType::BF16)?;
@@ -939,6 +939,135 @@ fn main() -> Result<()> {
         println!(
             "[9e] FusedMarkovLocalArgmax (B={b_mk}, 5x, V={v_len}): exact={exact_mk} | 5steps {t_ref:.3}ms -> {t_fus:.3}ms ({:.2}x)",
             t_ref / t_fus
+        );
+    }
+
+    // =========================================================================
+    // [10] ADR-0003 Hardware Probes: Pinned vs Pageable H2D + Engram QuaRot baseline
+    // =========================================================================
+    {
+        use deepseek_v41_ascend::cann::{DeviceBuf, PinnedBuf};
+        let bytes = 48usize * 5120 * 2304; // 566.2 MB (1 layer of W4A8 w13)
+        let dev_dst = DeviceBuf::alloc(0, bytes)?;
+        let pageable = vec![1i8; bytes];
+        let mut pinned = PinnedBuf::<i8>::alloc_uninit(bytes)?;
+        pinned.as_mut_slice().fill(1i8);
+
+        // Warmup
+        dev_dst.copy_from_host(&pageable)?;
+        dev_dst.copy_from_host_async(pinned.as_slice(), ctx.stream)?;
+        ctx.sync()?;
+
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            dev_dst.copy_from_host(&pageable)?;
+        }
+        let dt_page_ms = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+
+        let t1 = Instant::now();
+        for _ in 0..3 {
+            dev_dst.copy_from_host_async(pinned.as_slice(), ctx.stream)?;
+        }
+        ctx.sync()?;
+        let dt_pin_ms = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "[10a] H2D 566MB (1L W4A8 w13): pageable={dt_page_ms:.1}ms ({:.2} GB/s) vs pinned_async={dt_pin_ms:.1}ms ({:.2} GB/s, {:.2}x)",
+            gb / (dt_page_ms / 1000.0),
+            gb / (dt_pin_ms / 1000.0),
+            dt_page_ms / dt_pin_ms
+        );
+
+        // 17 small graph-step H2D uploads (like DecodeGraphBufs::upload_step_inputs at b_cap=32, q_len=6, tl=48)
+        let sizes = [
+            48 * 4, 48 * 6144 * 2, 48 * 6144 * 2, 48 * 4,
+            192 * 4, 32 * 4, 32 * 1024 * 4, 192 * 4,
+            32 * 4, 32 * 4, 32 * 1024 * 4, 192 * 4,
+            192 * 4, 192 * 4, 192 * 4, 192 * 512 * 4, 192 * 512 * 4,
+        ];
+        let devs: Vec<DeviceBuf> = sizes.iter().map(|&sz| DeviceBuf::alloc(0, sz)).collect::<Result<Vec<_>>>()?;
+        let pages: Vec<Vec<u8>> = sizes.iter().map(|&sz| vec![0u8; sz]).collect();
+        let pins: Vec<PinnedBuf<u8>> = sizes.iter().map(|&sz| PinnedBuf::alloc_zeroed(sz)).collect::<Result<Vec<_>>>()?;
+
+        let t2 = Instant::now();
+        for _ in 0..50 {
+            for (d, p) in devs.iter().zip(pages.iter()) {
+                d.copy_from_host(p)?;
+            }
+        }
+        let step_page_us = t2.elapsed().as_micros() as f64 / 50.0;
+
+        let t3 = Instant::now();
+        for _ in 0..50 {
+            for (d, p) in devs.iter().zip(pins.iter()) {
+                d.copy_from_host_async(p.as_slice(), ctx.stream)?;
+            }
+            ctx.sync()?;
+        }
+        let step_pin_us = t3.elapsed().as_micros() as f64 / 50.0;
+        println!(
+            "[10b] Step 17x H2D (b_cap=32,q=6): pageable_sync={step_page_us:.1}us vs pinned_async={step_pin_us:.1}us ({:.2}x)",
+            step_page_us / step_pin_us
+        );
+
+        // Engram QuaRot + Gate parity & benchmark (T=48, 2 layers)
+        let t_e = 48i64;
+        let hid_h: Vec<bf16> = (0..(t_e * 4 * 5120) as usize).map(|i| bf16::from_f32((((i * 37) % 200) as f32 - 100.0) * 0.02)).collect();
+        let qt_h: Vec<f32> = (0..1024).map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.03).collect();
+        let kv_h: Vec<bf16> = (0..(t_e * 5 * 5120) as usize).map(|i| bf16::from_f32((((i * 23) % 200) as f32 - 100.0) * 0.02)).collect();
+        let qkw_h: Vec<f32> = (0..(4 * 5120)).map(|i| 0.5 + ((i % 19) as f32) * 0.05).collect();
+        let mask_h = vec![1.0f32; t_e as usize];
+
+        let mut hid_ref = Tensor::from_slice(0, &[t_e, 4, 5120], DType::BF16, &hid_h)?;
+        let mut hid_fus = Tensor::from_slice(0, &[t_e, 4, 5120], DType::BF16, &hid_h)?;
+        let mut hid_f32 = Tensor::empty(0, &[t_e, 4, 5120], DType::F32)?;
+        let orig_f32 = Tensor::empty(0, &[t_e, 4, 5120], DType::F32)?;
+        let qt = Tensor::from_slice(0, &[32, 32], DType::F32, &qt_h)?;
+        let kv_all = Tensor::from_slice(0, &[t_e, 5 * 5120], DType::BF16, &kv_h)?;
+        let qkw = Tensor::from_slice(0, &[4, 5120], DType::F32, &qkw_h)?;
+        let mask = Tensor::from_slice(0, &[t_e, 1, 1], DType::F32, &mask_h)?;
+
+        ops::cast(&mut ctx, &hid_ref, &mut hid_f32)?;
+        let h_2d = hid_f32.borrowed_view(&[t_e * 4 * 160, 32]);
+        let mut o_2d = orig_f32.borrowed_view(&[t_e * 4 * 160, 32]);
+        ops::matmul(&mut ctx, &h_2d, &qt, &mut o_2d)?;
+        ops::dsv41_fused_engram_gate(&ctx, &mut hid_ref, &orig_f32, &kv_all, &qkw, &mask, 1e-6)?;
+        ops::dsv41_fused_engram_gate_quarot(&ctx, &mut hid_fus, &qt, &kv_all, &qkw, &mask, 1e-6)?;
+        ctx.sync()?;
+
+        let mut hr = vec![bf16::ZERO; (t_e * 4 * 5120) as usize];
+        let mut hf = vec![bf16::ZERO; (t_e * 4 * 5120) as usize];
+        hid_ref.buf.copy_to_host(&mut hr)?;
+        hid_fus.buf.copy_to_host(&mut hf)?;
+        let hrf: Vec<f32> = hr.iter().map(|v| v.to_f32()).collect();
+        let hff: Vec<f32> = hf.iter().map(|v| v.to_f32()).collect();
+        let (cos_eq, max_eq) = cosine_sim(&hrf, &hff);
+        let bit_eq = hr.iter().zip(hf.iter()).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+
+        ctx.set_use_graph_arena(true);
+        let g_eng = AclGraph::capture(&mut ctx, |c| {
+            for _ in 0..2 {
+                ops::cast(c, &hid_ref, &mut hid_f32)?;
+                let h_2d = hid_f32.borrowed_view(&[t_e * 4 * 160, 32]);
+                let mut o_2d = orig_f32.borrowed_view(&[t_e * 4 * 160, 32]);
+                ops::matmul(c, &h_2d, &qt, &mut o_2d)?;
+                ops::dsv41_fused_engram_gate(c, &mut hid_ref, &orig_f32, &kv_all, &qkw, &mask, 1e-6)?;
+            }
+            Ok(())
+        })?;
+        let g_fus = AclGraph::capture(&mut ctx, |c| {
+            for _ in 0..2 {
+                ops::dsv41_fused_engram_gate_quarot(c, &mut hid_fus, &qt, &kv_all, &qkw, &mask, 1e-6)?;
+            }
+            Ok(())
+        })?;
+        ctx.set_use_graph_arena(false);
+        let t_eng = bench_graph(&mut ctx, &g_eng, 50)?;
+        let t_fus = bench_graph(&mut ctx, &g_fus, 50)?;
+        println!(
+            "[10c] FusedEngramGateQuaRot (2L, T={t_e}): cos={cos_eq:.7} max={max_eq:.2e} bit_diff={bit_eq}/{} | {t_eng:.3}ms -> {t_fus:.3}ms ({:.2}x)",
+            hr.len(),
+            t_eng / t_fus
         );
     }
 

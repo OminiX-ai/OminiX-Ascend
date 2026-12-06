@@ -1,4 +1,5 @@
-use crate::cann::{ops, AclGraph, DType, DeviceCtx, HcclHandle, Tensor};
+use crate::cann::ffi::AclrtStream;
+use crate::cann::{ops, AclGraph, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::config::{ModelConfig, ParallelMode};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
 use crate::model::{apply_partial_rope_inplace, scatter_flat_kv, SharedSync, MAX_GRAPH_BT_COLS};
@@ -300,6 +301,18 @@ pub(crate) struct DsparkGraphBufs {
 
     // Fixed-address output written inside AclGraph (`[k_draft, b_cap]` I32)
     pub draft_tokens_out: Tensor,
+
+    // Persistent pinned DMA host staging buffers (zero per-step allocs, async H2D/D2H!)
+    h_all_ids: Vec<i32>,
+    h_ids_sp: PinnedBuf<i32>,
+    h_positions: PinnedBuf<i32>,
+    h_swa_slots: PinnedBuf<i32>,
+    h_swa_bt: PinnedBuf<i32>,
+    h_seq_lens: PinnedBuf<i32>,
+    h_ori_idx: PinnedBuf<i32>,
+    h_ori_len: PinnedBuf<i32>,
+    h_anchors: PinnedBuf<i32>,
+    h_draft_out: PinnedBuf<i32>,
 }
 
 impl DsparkGraphBufs {
@@ -340,28 +353,33 @@ impl DsparkGraphBufs {
             anchor_tokens: Tensor::zeros(ctx, &[bc], DType::I32)?,
             pre_mix_init_sp: Tensor::from_slice(dev, &[tl, 4], DType::F32, &pm_h)?,
             draft_tokens_out: Tensor::zeros(ctx, &[k_draft as i64, bc], DType::I32)?,
+            h_all_ids: vec![DSPARK_NOISE_TOKEN_ID; t_tot],
+            h_ids_sp: PinnedBuf::alloc_filled(t_local_ep, DSPARK_NOISE_TOKEN_ID)?,
+            h_positions: PinnedBuf::alloc_zeroed(t_tot)?,
+            h_swa_slots: PinnedBuf::alloc_zeroed(t_tot)?,
+            h_swa_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
+            h_seq_lens: PinnedBuf::alloc_filled(b_cap, k_draft as i32)?,
+            h_ori_idx: PinnedBuf::alloc_filled(t_tot * DSPARK_ORI_TOPK, -1)?,
+            h_ori_len: PinnedBuf::alloc_filled(t_tot, k_draft as i32)?,
+            h_anchors: PinnedBuf::alloc_filled(b_cap, 1)?,
+            h_draft_out: PinnedBuf::alloc_zeroed(k_draft * b_cap)?,
         })
     }
 
-    /// Upload per-step DSpark draft inputs into persistent graph buffers.
+    /// Upload per-step DSpark draft inputs into persistent graph buffers via pinned async DMA.
     /// Returns `(max_ori_seq_len)` for `sparse_flash_mla_metadata_dspark`.
     fn upload_inputs(
         &mut self,
         req: &DsparkProposeBatch,
         tp_rank: usize,
         window_size: i32,
+        stream: AclrtStream,
     ) -> Result<i64> {
         let b_real = if req.is_dummy { 0 } else { req.anchor_tokens.len().min(self.b_cap) };
         let k = self.k_draft;
 
-        let mut all_ids = vec![DSPARK_NOISE_TOKEN_ID; self.t_tot];
-        let mut positions_h = vec![0i32; self.t_tot];
-        let mut swa_slots_h = vec![0i32; self.t_tot];
-        let mut swa_bt_h = vec![0i32; self.b_cap * MAX_GRAPH_BT_COLS];
-        let mut seq_lens_h = vec![k as i32; self.b_cap];
-        let mut ori_idx_h = vec![-1i32; self.t_tot * DSPARK_ORI_TOPK];
-        let mut ori_len_h = vec![k as i32; self.t_tot];
-        let mut anchors_h = vec![1i32; self.b_cap];
+        self.h_all_ids.fill(DSPARK_NOISE_TOKEN_ID);
+        self.h_ori_idx.as_mut_slice().fill(-1);
 
         let mut max_seq_len = k as i32;
         for r in 0..self.b_cap {
@@ -370,12 +388,12 @@ impl DsparkGraphBufs {
                 let anchor_pos = req.anchor_positions[r];
                 let seq_len = anchor_pos + (k as i32);
                 max_seq_len = max_seq_len.max(seq_len);
-                anchors_h[r] = anchor;
-                seq_lens_h[r] = seq_len;
+                self.h_anchors[r] = anchor;
+                self.h_seq_lens[r] = seq_len;
 
                 let bt = &req.swa_block_tables[r];
                 let copy_cols = bt.len().min(MAX_GRAPH_BT_COLS);
-                swa_bt_h[r * MAX_GRAPH_BT_COLS..r * MAX_GRAPH_BT_COLS + copy_cols]
+                self.h_swa_bt[r * MAX_GRAPH_BT_COLS..r * MAX_GRAPH_BT_COLS + copy_cols]
                     .copy_from_slice(&bt[..copy_cols]);
 
                 let start_pos = (anchor_pos - window_size).max(0);
@@ -384,55 +402,59 @@ impl DsparkGraphBufs {
                 for j in 0..k {
                     let row = r * k + j;
                     let pos = anchor_pos + (j as i32);
-                    all_ids[row] = if j == 0 { anchor } else { DSPARK_NOISE_TOKEN_ID };
-                    positions_h[row] = pos;
+                    self.h_all_ids[row] = if j == 0 { anchor } else { DSPARK_NOISE_TOKEN_ID };
+                    self.h_positions[row] = pos;
                     let blk_i = (pos as usize) / KV_BLOCK_SIZE;
                     let blk_o = (pos as usize) % KV_BLOCK_SIZE;
                     let bid = if blk_i < bt.len() { bt[blk_i] } else { 0 };
-                    swa_slots_h[row] = if bid > 0 {
+                    self.h_swa_slots[row] = if bid > 0 {
                         bid * (KV_BLOCK_SIZE as i32) + (blk_o as i32)
                     } else {
                         0
                     };
-                    ori_len_h[row] = visible_len;
+                    self.h_ori_len[row] = visible_len;
                     let idx_base = row * DSPARK_ORI_TOPK;
                     for v in 0..(visible_len as usize) {
-                        ori_idx_h[idx_base + v] = start_pos + (v as i32);
+                        self.h_ori_idx[idx_base + v] = start_pos + (v as i32);
                     }
                 }
             } else {
                 // Padding / dummy request: safe null block 0
+                self.h_anchors[r] = 1;
+                self.h_seq_lens[r] = k as i32;
+                self.h_swa_bt[r * MAX_GRAPH_BT_COLS] = 0;
                 for j in 0..k {
                     let row = r * k + j;
-                    all_ids[row] = if j == 0 { 1 } else { DSPARK_NOISE_TOKEN_ID };
-                    positions_h[row] = j as i32;
-                    swa_slots_h[row] = 0;
-                    ori_len_h[row] = k as i32;
+                    self.h_all_ids[row] = if j == 0 { 1 } else { DSPARK_NOISE_TOKEN_ID };
+                    self.h_positions[row] = j as i32;
+                    self.h_swa_slots[row] = 0;
+                    self.h_ori_len[row] = k as i32;
                     let idx_base = row * DSPARK_ORI_TOPK;
                     for v in 0..k {
-                        ori_idx_h[idx_base + v] = v as i32;
+                        self.h_ori_idx[idx_base + v] = v as i32;
                     }
                 }
             }
         }
 
-        // Extract TP rank's SP slice of `all_ids`
-        let mut ids_sp_h = vec![DSPARK_NOISE_TOKEN_ID; self.t_local_ep];
+        // Extract TP rank's SP slice of `h_all_ids`
         for i in 0..self.t_local_ep {
             let g = tp_rank * self.t_local_ep + i;
-            if g < self.t_tot {
-                ids_sp_h[i] = all_ids[g];
-            }
+            self.h_ids_sp[i] = if g < self.t_tot {
+                self.h_all_ids[g]
+            } else {
+                DSPARK_NOISE_TOKEN_ID
+            };
         }
 
-        self.input_ids_sp.buf.copy_from_host(&ids_sp_h)?;
-        self.positions.buf.copy_from_host(&positions_h)?;
-        self.swa_slots.buf.copy_from_host(&swa_slots_h)?;
-        self.swa_bt.buf.copy_from_host(&swa_bt_h)?;
-        self.seq_lens.buf.copy_from_host(&seq_lens_h)?;
-        self.ori_sparse_idx.buf.copy_from_host(&ori_idx_h)?;
-        self.ori_topk_len.buf.copy_from_host(&ori_len_h)?;
-        self.anchor_tokens.buf.copy_from_host(&anchors_h)?;
+        self.input_ids_sp.buf.copy_from_host_async(&self.h_ids_sp, stream)?;
+        self.positions.buf.copy_from_host_async(&self.h_positions, stream)?;
+        self.swa_slots.buf.copy_from_host_async(&self.h_swa_slots, stream)?;
+        self.swa_bt.buf.copy_from_host_async(&self.h_swa_bt, stream)?;
+        self.seq_lens.buf.copy_from_host_async(&self.h_seq_lens, stream)?;
+        self.ori_sparse_idx.buf.copy_from_host_async(&self.h_ori_idx, stream)?;
+        self.ori_topk_len.buf.copy_from_host_async(&self.h_ori_len, stream)?;
+        self.anchor_tokens.buf.copy_from_host_async(&self.h_anchors, stream)?;
 
         Ok(max_seq_len.max(1) as i64)
     }
@@ -442,6 +464,8 @@ pub(crate) struct DsparkGraphManager {
     pub bufs: HashMap<DsparkGraphKey, DsparkGraphBufs>,
     pub graphs: HashMap<DsparkGraphKey, AclGraph>,
     pub workspace_gen: u64,
+    pub h_ctx_pos: Option<PinnedBuf<i32>>,
+    pub h_ctx_slots: Option<PinnedBuf<i32>>,
 }
 
 impl DsparkGraphManager {
@@ -450,6 +474,8 @@ impl DsparkGraphManager {
             bufs: HashMap::new(),
             graphs: HashMap::new(),
             workspace_gen: 0,
+            h_ctx_pos: None,
+            h_ctx_slots: None,
         }
     }
 }
@@ -834,10 +860,27 @@ pub(crate) fn run_rank_dspark_propose(
     }
     if req.commit_ctx && !req.is_dummy && !req.ctx_positions.is_empty() {
         if let Some(main_x) = last_ctx_hidden {
-            let t_ctx = req.ctx_positions.len() as i64;
+            let n_ctx = req.ctx_positions.len();
+            let t_ctx = n_ctx as i64;
             let main_x_view = main_x.borrowed_view(&[t_ctx, tc.hidden_size as i64]);
-            let pos_dev = ctx.arena_from_slice(&[t_ctx], DType::I32, &req.ctx_positions)?;
-            let slots_dev = ctx.arena_from_slice(&[t_ctx, 1], DType::I32, &req.ctx_swa_slots)?;
+            let need_realloc = dspark_mgr
+                .h_ctx_pos
+                .as_ref()
+                .map(|b| b.len() < n_ctx)
+                .unwrap_or(true);
+            if need_realloc {
+                let cap = n_ctx.max(256).next_power_of_two();
+                dspark_mgr.h_ctx_pos = Some(PinnedBuf::alloc_zeroed(cap)?);
+                dspark_mgr.h_ctx_slots = Some(PinnedBuf::alloc_zeroed(cap)?);
+            }
+            let h_pos = dspark_mgr.h_ctx_pos.as_mut().unwrap();
+            let h_sl = dspark_mgr.h_ctx_slots.as_mut().unwrap();
+            h_pos[..n_ctx].copy_from_slice(&req.ctx_positions);
+            h_sl[..n_ctx].copy_from_slice(&req.ctx_swa_slots);
+            let pos_dev = ctx.arena_alloc(&[t_ctx], DType::I32)?;
+            let slots_dev = ctx.arena_alloc(&[t_ctx, 1], DType::I32)?;
+            pos_dev.buf.copy_from_host_async(&h_pos[..n_ctx], ctx.stream)?;
+            slots_dev.buf.copy_from_host_async(&h_sl[..n_ctx], ctx.stream)?;
             store_dspark_context_kv(ctx, dspark, rope, kv, &main_x_view, &pos_dev, &slots_dev, eps)?;
         }
     }
@@ -859,7 +902,7 @@ pub(crate) fn run_rank_dspark_propose(
     sync.barrier_all.wait();
 
     let gbuf = dspark_mgr.bufs.get_mut(&key).unwrap();
-    let max_ori_sl = gbuf.upload_inputs(req, tp_rank, tc.sliding_window as i32)?;
+    let max_ori_sl = gbuf.upload_inputs(req, tp_rank, tc.sliding_window as i32, ctx.stream)?;
 
     // 3. Build DSpark non-causal SWA metadata eagerly (< 0.05 ms!)
     ops::sparse_flash_mla_metadata_dspark(
@@ -881,6 +924,12 @@ pub(crate) fn run_rank_dspark_propose(
     if !any_need {
         let graph = dspark_mgr.graphs.get(&key).unwrap();
         graph.replay(ctx)?;
+        if tp_rank == 0 {
+            gbuf.draft_tokens_out
+                .buf
+                .copy_to_host_async(&mut gbuf.h_draft_out, ctx.stream)?;
+        }
+        ctx.sync()?;
     } else {
         // Phase A: eager warmup run (also produces real draft tokens for this step!)
         ctx.arena_reset_to(0);
@@ -903,14 +952,16 @@ pub(crate) fn run_rank_dspark_propose(
         let any_ws_grew = sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
         sync.barrier_all.wait();
 
-        if !any_ws_grew {
-            // Save real output before dummy capture overwrites `draft_tokens_out`
-            let mut real_draft = vec![0i32; k_draft * b_cap];
-            gbuf.draft_tokens_out.buf.copy_to_host(&mut real_draft)?;
+        // Save real output into pinned `h_draft_out` before dummy capture overwrites `draft_tokens_out`
+        gbuf.draft_tokens_out
+            .buf
+            .copy_to_host(&mut gbuf.h_draft_out)?;
 
+        if !any_ws_grew {
             // Capture using null block 0 so real KV blocks are untouched!
             let dummy_req = DsparkProposeBatch::dummy(k_draft);
-            let dummy_max = gbuf.upload_inputs(&dummy_req, tp_rank, tc.sliding_window as i32)?;
+            let dummy_max =
+                gbuf.upload_inputs(&dummy_req, tp_rank, tc.sliding_window as i32, ctx.stream)?;
             ops::sparse_flash_mla_metadata_dspark(
                 ctx,
                 &gbuf.cu_seqlens_q,
@@ -952,16 +1003,12 @@ pub(crate) fn run_rank_dspark_propose(
                     tracing::warn!("rank {rank} DSpark AclGraph capture failed (continuing eager): {e:#}");
                 }
             }
-            // Restore real outputs into `draft_tokens_out`
-            gbuf.draft_tokens_out.buf.copy_from_host(&real_draft)?;
         }
     }
 
-    // 5. Read back ONLY `[k_draft * b_cap]` I32s (<= 640 bytes!) on `tp_rank == 0`
-    ctx.sync()?;
+    // 5. Read back ONLY `[k_draft * b_cap]` I32s from already-synced pinned `h_draft_out` on `tp_rank == 0`!
     if tp_rank == 0 {
-        let mut flat = vec![0i32; k_draft * b_cap];
-        gbuf.draft_tokens_out.buf.copy_to_host(&mut flat)?;
+        let flat = gbuf.h_draft_out.as_slice();
         let b_real = if req.is_dummy { 0 } else { req.anchor_tokens.len().min(b_cap) };
         let mut out = vec![vec![0i32; k_draft]; b_real];
         for r in 0..b_real {
