@@ -1620,6 +1620,15 @@ fn worker_loop(
             }
         };
 
+        if let Err(ref e) = res {
+            tracing::error!(
+                "FATAL: NPU rank {rank} failed during worker step: {e:#}. \
+                 Terminating process immediately to prevent partial-DP HCCL deadlock \
+                 and ensure healthchecks detect the failure."
+            );
+            std::process::exit(1);
+        }
+
         let mut dg = cmd.done_state.lock().unwrap();
         if dg.0 < last_gen {
             dg.0 = last_gen;

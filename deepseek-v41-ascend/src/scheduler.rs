@@ -532,6 +532,7 @@ impl DpReplicaState {
 
     /// Immediately prune disconnected clients from BOTH `waiting` and `active`, freeing KV blocks & slots!
     fn prune_disconnected(&mut self) -> usize {
+        let waiting_before = self.waiting.len();
         self.waiting.retain(|item| !item.tx().is_closed());
         let mut freed_active = 0usize;
         for idx in (0..self.active.len()).rev() {
@@ -543,7 +544,7 @@ impl DpReplicaState {
                 freed_active += 1;
             }
         }
-        if freed_active > 0 {
+        if freed_active > 0 || self.waiting.len() < waiting_before {
             self.admit_blocked_by_kv = false;
         }
         freed_active
@@ -558,11 +559,25 @@ impl DpReplicaState {
     ) -> bool {
         !self.waiting.is_empty()
             && surviving_active < max_seqs_per_dp
-            && (!self.admit_blocked_by_kv || freed_any)
+            && (!self.admit_blocked_by_kv || freed_any || surviving_active == 0)
     }
 
     fn admit_waiting(&mut self, max_seqs_per_dp: usize) {
-        self.admit_blocked_by_kv = false;
+        let mut dropped_front = false;
+        while let Some(front) = self.waiting.front() {
+            if front.tx().is_closed() {
+                self.waiting.pop_front();
+                dropped_front = true;
+            } else {
+                break;
+            }
+        }
+        if dropped_front || self.active.is_empty() {
+            self.admit_blocked_by_kv = false;
+        }
+        if self.admit_blocked_by_kv {
+            return;
+        }
         let usable = self.blk_mgr.usable_blocks();
         while self.active.len() < max_seqs_per_dp && !self.waiting.is_empty() {
             if self.waiting.front().unwrap().tx().is_closed() {
@@ -606,6 +621,8 @@ impl DpReplicaState {
                 self.waiting.push_front(item);
                 break;
             };
+            let prev_apc_q = self.blk_mgr.prefix_cache_queries;
+            let prev_apc_h = self.blk_mgr.prefix_cache_hits;
             let (mut swa_blocks, mut c2_blocks, matched_tokens, last_hash) =
                 self.blk_mgr.match_prefix(item.ids());
 
@@ -637,6 +654,8 @@ impl DpReplicaState {
             }
             if !alloc_ok {
                 self.blk_mgr.free_sequence_blocks(&swa_blocks, &c2_blocks);
+                self.blk_mgr.prefix_cache_queries = prev_apc_q;
+                self.blk_mgr.prefix_cache_hits = prev_apc_h;
                 self.free_seq_slots.push_front(seq_slot);
                 self.waiting.push_front(item);
                 self.admit_blocked_by_kv = true;
@@ -1176,6 +1195,9 @@ fn scheduler_loop(
                 }
                 best
             };
+            if replicas[target_dp].waiting.is_empty() {
+                replicas[target_dp].admit_blocked_by_kv = false;
+            }
             replicas[target_dp].waiting.push_back(WaitingItem::New(req));
         }
 
@@ -1911,5 +1933,54 @@ mod tests {
             StreamEvent::Error(msg) => assert!(msg.contains("exceeds per-DP KV cache capacity")),
             other => panic!("expected Error for oversized prompt, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn kv_blocked_admit_does_not_inflate_prefix_cache_queries() {
+        // 13 total blocks = 12 usable SWA blocks (1536 tokens).
+        let mut rep = DpReplicaState::new(13, 8);
+        // Active seq uses 8 blocks (1024 tokens) -> leaves 4 blocks free (exact headroom).
+        let (req_a, _rx_a) = make_req(1024);
+        rep.waiting.push_back(WaitingItem::New(req_a));
+        rep.admit_waiting(8);
+        assert_eq!(rep.active.len(), 1);
+        let q_after_a = rep.blk_mgr.prefix_cache_queries;
+        let h_after_a = rep.blk_mgr.prefix_cache_hits;
+        assert_eq!(q_after_a, 256); // cold cache misses on first 256-token chunk
+        assert_eq!(h_after_a, 0);
+
+        // Seal chunk 0 of req_a so req_b hits APC before rolling back on KV headroom!
+        let h0 = PrefixBlockManager::hash_256(0, &rep.active[0].all_ids[..256]);
+        let (b0, b1, c2) = (
+            rep.active[0].swa_blocks[0],
+            rep.active[0].swa_blocks[1],
+            rep.active[0].c2_blocks[0],
+        );
+        rep.blk_mgr.seal_256_chunk(b0, b1, c2, h0);
+
+        // Waiting seq shares chunk 0 (256 tokens) and needs 4 more blocks (768 tokens total),
+        // which would leave 0 < 4 headroom -> fails admission and rolls back queries & hits!
+        let (req_b, rx_b) = make_req(768);
+        rep.waiting.push_back(WaitingItem::New(req_b));
+        rep.admit_waiting(8);
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.waiting.len(), 1);
+        assert!(rep.admit_blocked_by_kv);
+        assert_eq!(rep.blk_mgr.prefix_cache_queries, q_after_a);
+        assert_eq!(rep.blk_mgr.prefix_cache_hits, h_after_a);
+
+        // Calling admit_waiting repeatedly across 100 decode steps while KV-blocked must add 0 queries!
+        for _ in 0..100 {
+            rep.admit_waiting(8);
+        }
+        assert_eq!(rep.blk_mgr.prefix_cache_queries, q_after_a);
+        assert_eq!(rep.blk_mgr.prefix_cache_hits, h_after_a);
+        assert!(rep.admit_blocked_by_kv);
+
+        // If the blocked front client disconnects, admit_waiting immediately unblocks and drops it!
+        drop(rx_b);
+        rep.admit_waiting(8);
+        assert_eq!(rep.waiting.len(), 0);
+        assert!(!rep.admit_blocked_by_kv);
     }
 }
