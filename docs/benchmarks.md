@@ -1,5 +1,31 @@
 # OminiX-Ascend 性能对比
 
+## DeepSeek-V4.1-Flash（8× Ascend 910B1 Atlas 800T A2，Pure-Rust CANN 9.3，100% Byte-Exact）
+
+> 完整 127 任务三阶段编码智能体基准报告与原始逐任务 CSV 见 **[AGENT_FULL_SUITE_RESULTS.md](benchmarks/AGENT_FULL_SUITE_RESULTS.md)**（[TB2.1](benchmarks/tb21_low_20261207.csv) · [Algo20](benchmarks/algo20_low_20261207.csv) · [FCS20](benchmarks/fcs20_low_20261207.csv)）。
+
+### 推理吞吐与延迟（vs `vLLM-Ascend`，均开启 DSpark MTP + APC）
+
+| 模式 / 场景 | `vLLM-Ascend` | **OminiX-Ascend Pure-Rust v6** | **加速比** | **TTFT p50** |
+| :--- | :---: | :---: | :---: | :---: |
+| `throughput` Shared `C=1` | 43.09 tok/s | **113.11 tok/s** | **2.62×** | **67.8 ms** |
+| `throughput` Shared `C=8` | 318.35 tok/s | **597.33 tok/s** | **1.88×** | **195.3 ms** |
+| `throughput` Shared `C=32` | 1,083.28 tok/s | **1,598.57 tok/s** | **1.48×** | **412.1 ms** |
+| `throughput` Shared `C=64` | 744.04 tok/s | **2,453.42 tok/s** (`2,622.78` warmed) | **3.30×** (`3.53×`) | **706.5 ms** |
+| `perf` Shared `C=1` | 42.00 tok/s | **138.20 tok/s** | **3.29×** | **60.7 ms** |
+| `perf` Shared `C=32` | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | **517.5 ms** |
+| `throughput` Cold `C=1` / `C=8` | 45.27 / 210.46 tok/s | **124.38 / 658.15 tok/s** | **2.75× / 3.13×** | **49.8 / 144.0 ms** |
+| `perf` Cold `C=1` / `C=8` | 48.09 / 171.13 tok/s | **126.20 / 641.46 tok/s** | **2.62× / 3.75×** | **59.6 / 135.1 ms** |
+| `octos` 2.1.0 Coding Agent `C=8` (8 tasks) | 125.08 s (`246.5 t/s`) | **75.80 s (`418.1 t/s`)** | **1.70× tok/s** | — |
+
+### 全套三阶段编码智能体测试（127 Tasks，`15h 15m` 零故障，OASP，`EFFORT=low`）
+
+| 阶段 | 套件 | Trials | 耗时 | 成绩 | 后端错误 |
+| :--- | :--- | :---: | :---: | :--- | :---: |
+| 1/3 | **Terminal-Bench 2.1** (`N=4`) | 87/87 | `4h 30m 51s` | **`50/87` (`57.47%`)**, mean `0.575` | **0** |
+| 2/3 | **AlgoTune `algo20`** (`N=1`) | 20/20 | `6h 26m 24s` | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**) | **0** |
+| 3/3 | **Frontier-CS `fcs20`** (`N=2`) | 20/20 | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`) | **0** |
+
 ## DeepSeek OCR 2
 
 | 模型 | Backend | 速度 |

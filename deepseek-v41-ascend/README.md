@@ -63,7 +63,7 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **2/3** | **AlgoTune `algo20`** (`N=1`) | 20 / 20 | `6h 26m 24s` | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**) | **0** |
 | **3/3** | **Frontier-CS `fcs20`** (`N=2`) | 20 / 20 | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`) | **0** |
 
-Cumulative telemetry (`15h 15m`): `18,688,687` tokens (`11.60M` prompt + `7.09M` gen), `98.97%` APC hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors.
+Cumulative telemetry (`15h 15m`): `3,693` LLM calls, `92.65M` prompt tokens (`88.9%` APC-cached; `18.69M` computed tokens), `98.97%` chunk hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors. Full per-task breakdown & raw CSVs: [docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md](../docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md).
 
 ---
 

@@ -36,6 +36,7 @@ OminiX 框架支持多种模态的模型推理：
 | **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput, Byte-Exact)** | **2,453.4 t/s** (`2,622.8` warmed) | vLLM-Ascend 744.0 t/s | **3.30x** (`3.53x`) |
 | **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Shared, Byte-Exact)** | **138.2 t/s** (`126.2` Cold) | vLLM-Ascend 42.0 t/s | **3.29x** |
 | **DeepSeek-V4.1-Flash (octos Agent C=8, Byte-Exact)** | **8/8 PASS (47.31 s median, 418.1 t/s)** | vLLM-Ascend 125.08 s (65.52 s median, 246.5 t/s) | **1.70x tok/s** |
+| **DeepSeek-V4.1-Flash (Full 3-Stage Agent Suite, 127 trials, OASP)** | **TB2.1 50/87 (57.5%) · Algo20 2.658x · FCS20 23.33** | 15h 15m, `92.6M` prompt tok (`88.9%` cached), `0` backend errors | [详细报告 & CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
 | Qwen3.5-9B | **28 t/s** | Torch-npu 8.9 t/s | 3.1x |
@@ -43,7 +44,7 @@ OminiX 框架支持多种模态的模型推理：
 
 ### DeepSeek-V4.1-Flash 8× Ascend 910B1 详细对比 (`OminiX-Ascend Pure Rust` vs `vLLM-Ascend`)
 
-硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920` + `1.5 TiB RAM`），模型：`DeepSeek-V4.1-Flash-1017-w4a8`（`492.49 GiB` = `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU INT8+E8M0 Engram），双引擎均开启 DSpark MTP 投机采样与前缀缓存（APC）。纯 Rust 引擎 **v6** 集成 **16 个活跃自研 bit-exact Ascend C (`dav-c220-vec`) 融合 AIV 算子**（含单趟 `kv_norm+RoPE+scatter` `5.85–12.24×` 与 `mhc_post+collapse+norm(+i8)` `3.30–5.65×`）、`aux_stream` **100% 隐藏全部 80 次 `mhc_pre_sinkhorn_v2`**、ZeroSync 后缀 Prefill（`t_ep <= 2048` 消除 40 次主机同步）与 1 步投机校验合并、自适应 `spec_k`（`b_dp <= 16: K=5`, `<= 24: K=4`, `> 24: K=3`）、**30s 内极速冷启动**（8 卡权重 `18.6–23.8s`，引擎就绪 `26.6–30.0s`，含 40 张 `AclGraph` 完整服启 `39s`）、默认开启 `HCCL_DETERMINISTIC=true` 确保 **100% 字节级确定性推理**（重复运行、DSpark `K=5 == K=0` 无损投机采样、跨拓扑 APC 冷/热缓存全链路字节一致）、零 Python、零 PyTorch、零 Docker。详细实现架构见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**、**[ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)**、**[ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)**、**[ADR-0003](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)** 与 **[ADR-0004 MC2 实测、ZeroSync Prefill、mHC/KV 深度融合与 30s 极速启动](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md)**。
+硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920` + `1.5 TiB RAM`），模型：`DeepSeek-V4.1-Flash-1017-w4a8`（`492.49 GiB` = `303.65 GiB` NPU W4A8/W8A8/BF16 + `188.84 GiB` CPU INT8+E8M0 Engram），双引擎均开启 DSpark MTP 投机采样与前缀缓存（APC）。纯 Rust 引擎 **v6** 集成 **16 个活跃自研 bit-exact Ascend C (`dav-c220-vec`) 融合 AIV 算子**（含单趟 `kv_norm+RoPE+scatter` `5.85–12.24×` 与 `mhc_post+collapse+norm(+i8)` `3.30–5.65×`）、`aux_stream` **100% 隐藏全部 80 次 `mhc_pre_sinkhorn_v2`**、ZeroSync 后缀 Prefill（`t_ep <= 2048` 消除 40 次主机同步）与 1 步投机校验合并、自适应 `spec_k`（`b_dp <= 16: K=5`, `<= 24: K=4`, `> 24: K=3`）、**30s 内极速冷启动**（8 卡权重 `18.6–23.8s`，引擎就绪 `26.6–30.0s`，含 40 张 `AclGraph` 完整服启 `39s`）、默认开启 `HCCL_DETERMINISTIC=true` 确保 **100% 字节级确定性推理**（重复运行、DSpark `K=5 == K=0` 无损投机采样、跨拓扑 APC 冷/热缓存全链路字节一致）、零 Python、零 PyTorch、零 Docker。详细实现架构见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**、**[ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)**、**[ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md)**、**[ADR-0003](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md)**、**[ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md)** 与 **[ADR-0005 长上下文 QSLI 修复、无损 KV 抢占与 127 任务全套智能体实测](docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md)**。
 
 #### 1. `throughput` 模式（`DP2 / TP4 / EP8`，共享前缀 `~2,956` tokens，`max_tokens=256`，`effort=20`，100% Byte-Identical）
 
@@ -89,6 +90,17 @@ OminiX 框架支持多种模态的模型推理：
 | **OminiX Pure-Rust v2 `C=4`** | `throughput` | **8/8 (100%)** | **95.45 s** | **39.83 s** | **5.03** | **305.3** | **2.07x** (`1.51x` vs vLLM `perf`) |
 | vLLM-Ascend `C=4` | `throughput` | 8/8 (100%) | 197.26 s | 58.34 s | 2.43 | 168.9 | baseline |
 | vLLM-Ascend `C=4` | `perf` | 8/8 (100%) | 144.59 s | 62.59 s | 3.32 | 219.2 | baseline |
+
+#### 5. 全套三阶段编码智能体长时基准测试（`octos 2.1.0` + `octoscode 0.4.0-rc.1`，OASP，`EFFORT=low`，100% Byte-Exact）
+
+完整逐任务明细与原始导出 CSV 见 **[Agent Full-Suite Reference Report](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)**（[TB2.1 CSV](docs/benchmarks/tb21_low_20261207.csv) · [Algo20 CSV](docs/benchmarks/algo20_low_20261207.csv) · [FCS20 CSV](docs/benchmarks/fcs20_low_20261207.csv)）：
+
+| 阶段 | 基准套件 | 完成数 | 并发 | 总耗时 | 核心指标 | LLM 调用 | 总输入 / 缓存命中率 | 后端错误 |
+| :--- | :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: |
+| **1/3** | **Terminal-Bench 2.1** | 87 / 87 | `N=4` | `4h 30m 51s` | **`50/87` (`57.47%`)**，mean `0.575` | 2,126 | `46.90M` / `82.8%` | **0** |
+| **2/3** | **AlgoTune `algo20`** | 20 / 20 | `N=1` | `6h 26m 24s` | **Mean `2.658x`**（clipped HMean **`1.229x`**，GMean **`1.552x`**，最高 **`21.57x`**） | 974 | `31.94M` / `97.8%` | **0** |
+| **3/3** | **Frontier-CS `fcs20`** | 20 / 20 | `N=2` | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**，`11/20` 非零（最高 `0.603`） | 593 | `13.81M` / `89.0%` | **0** |
+| **合计** | **全套三阶段** | **127 / 127** | — | **`15h 15m 12s`** | 服务端零重启、`18.69M` 计算 tokens、`98.97%` APC 块命中、`3.423 tok/step` DSpark 接受、`14` 次无损 KV 抢占 | **3,693** | **`92.65M` / `88.9%`** | **0** |
 
 ## CANN 后端
 
