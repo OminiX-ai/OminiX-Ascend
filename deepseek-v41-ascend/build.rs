@@ -73,9 +73,28 @@ fn build_ascendc_kernels(cann_home: &str) {
     assert!(lld_status.success(), "ld.lld failed linking {}", obj_path.display());
 }
 
+fn detect_cann_home() -> String {
+    if let Ok(p) = std::env::var("ASCEND_HOME_PATH") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    for candidate in [
+        "/usr/local/Ascend/ascend-toolkit/latest",
+        "/data/cann/cann-9.3.0.P257",
+    ] {
+        if PathBuf::from(candidate).join("aarch64-linux/bin/ccec").exists() {
+            return candidate.to_string();
+        }
+    }
+    panic!(
+        "Could not locate Huawei CANN 9.3 toolkit (aarch64-linux/bin/ccec). \
+         Set ASCEND_HOME_PATH=/path/to/cann-9.3.0 before running cargo build."
+    );
+}
+
 fn main() {
-    let cann_home = std::env::var("ASCEND_HOME_PATH")
-        .unwrap_or_else(|_| "/data/cann/cann-9.3.0.P257".to_string());
+    let cann_home = detect_cann_home();
     let cann_lib = format!("{cann_home}/aarch64-linux/lib64");
     let opp_tiling = format!("{cann_home}/opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64");
     let plugin_opskernel = format!("{cann_lib}/plugin/opskernel");

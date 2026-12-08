@@ -108,7 +108,15 @@ pub fn check_hccl(code: HcclResult, ctx: &str) -> Result<()> {
 /// Set CANN runtime environment variables before `aclInit` (zero Python needed).
 pub fn init_cann_env() {
     let cann_home = std::env::var("ASCEND_HOME_PATH")
-        .unwrap_or_else(|_| "/data/cann/cann-9.3.0.P257".to_string());
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            ["/usr/local/Ascend/ascend-toolkit/latest", "/data/cann/cann-9.3.0.P257"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).exists())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| "/usr/local/Ascend/ascend-toolkit/latest".to_string());
     let pairs = [
         ("ASCEND_HOME_PATH", cann_home.clone()),
         ("ASCEND_TOOLKIT_HOME", cann_home.clone()),

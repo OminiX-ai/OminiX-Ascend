@@ -2,7 +2,7 @@
 
 100% pure-Rust + standalone Ascend C (`dav-c220-vec`) inference runtime for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) calling Huawei **CANN 9.3.0** C APIs directly (`libascendcl.so`, `libnnopbase.so`, `libopapi.so`, `libhccl.so`) — **zero Python, zero PyTorch, zero Triton, zero Docker**.
 
-See [docs/deepseek_v41_architecture.md](../docs/deepseek_v41_architecture.md) for the complete implementation architecture, [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) for the initial Ascend C + NEON/NUMA fusions, [ADR-0002](../docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) for **100% byte-identical determinism** (`HCCL_DETERMINISTIC=true`, `K=5 == K=0`, `APC cold == warm`), [ADR-0003](../docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) for Tier 1 async CPU–NPU pipelining & TBO roofline analysis, and [ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) for **MC2 HDK `25.3.rc1.2` hardware verification**, **ZeroSync suffix prefill (`t_ep <= 2048`) + 1-step verify coalescing**, **16 active bit-exact Ascend C AIV kernels + 80× `aux_stream` `mhc_pre` overlap**, **hardware-swept `adaptive_spec_k` (`K=5/4/3`)**, and **sub-30s engine init (`39s` full server cold boot)**.
+See [docs/deepseek_v41_architecture.md](../docs/deepseek_v41_architecture.md) for the complete implementation architecture, [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) for the initial Ascend C + NEON/NUMA fusions, [ADR-0002](../docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) for **100% byte-identical determinism** (`HCCL_DETERMINISTIC=true`, `K=5 == K=0`, `APC cold == warm`), [ADR-0003](../docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) for Tier 1 async CPU–NPU pipelining & TBO roofline analysis, [ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) for **MC2 HDK `25.3.rc1.2` hardware verification**, **ZeroSync suffix prefill (`t_ep <= 2048`) + 1-step verify coalescing**, **16 active bit-exact Ascend C AIV kernels + 80× `aux_stream` `mhc_pre` overlap**, **hardware-swept `adaptive_spec_k` (`K=5/4/3`)**, and **sub-30s engine init**, and [ADR-0005](../docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md) for **long-context `>65k` QSLI workspace zeroing**, **lossless LIFO KV-OOM preemption**, and **127-trial full 3-stage agent validation (`18.69M` tokens, `0` errors)**.
 
 ---
 
@@ -55,22 +55,40 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | vLLM-Ascend `C=4` | `throughput` | 8/8 (100%) | 197.26 s | 58.34 s | 2.43 | 168.9 | baseline |
 | vLLM-Ascend `C=4` | `perf` | 8/8 (100%) | 144.59 s | 62.59 s | 3.32 | 219.2 | baseline |
 
+### Full 3-Stage Agent Benchmark Suite (`octos 2.1.0` + `octoscode 0.4.0-rc.1`, OASP, `EFFORT=low`)
+
+| Stage | Suite | Trials | Wall Runtime | Score | Backend Errors |
+| :--- | :--- | :---: | :---: | :--- | :---: |
+| **1/3** | **Terminal-Bench 2.1** (`N=4`) | 87 / 87 | `4h 30m 51s` | **`50/87` (`57.47%`)**, mean `0.575` | **0** |
+| **2/3** | **AlgoTune `algo20`** (`N=1`) | 20 / 20 | `6h 26m 24s` | **Mean `2.658x`** (clipped HMean **`1.229x`**, GMean **`1.552x`**, max **`21.57x`**) | **0** |
+| **3/3** | **Frontier-CS `fcs20`** (`N=2`) | 20 / 20 | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**, `11/20` non-zero (max `0.603`) | **0** |
+
+Cumulative telemetry (`15h 15m`): `18,688,687` tokens (`11.60M` prompt + `7.09M` gen), `98.97%` APC hit rate, `3.423 tok/step` DSpark accept, `14` lossless KV preemptions, `0` errors.
+
 ---
 
-## Build & Run
+## Build, Verify & Run
 
 ```bash
-export ASCEND_HOME_PATH=/data/cann/cann-9.3.0.P257
-export ASCEND_OPP_PATH=${ASCEND_HOME_PATH}/opp
-export ASCEND_AICPU_PATH=${ASCEND_HOME_PATH}
+# Point to your Huawei CANN 9.3 installation (auto-detects /usr/local/Ascend/ascend-toolkit/latest if installed there)
+export ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
+export ASCEND_OPP_PATH="${ASCEND_HOME_PATH}/opp"
+export ASCEND_AICPU_PATH="${ASCEND_HOME_PATH}"
 
+cargo test  --release --lib
 cargo build --release --bin dsv41-ascend-serve --bin dsv41-bench --bin dsv41-parity-check
+
+# Verify 100% byte-identical parity (golden_vllm_ref.json is bundled under assets/)
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export HCCL_DETERMINISTIC=true
+./target/release/dsv41-parity-check "$DSV41_MODEL_DIR" throughput --byte-exact
 ```
 
-### Start / Switch Modes
+### Start / Switch Modes & Benchmark
 
 ```bash
-# Start in throughput (DP2/TP4/EP8) or perf (DP1/TP8/EP8) mode
+# Auto-detects binary, CANN toolkit, and host primary NIC/IP for HCCL
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
 ./scripts/ominix-ascend-ctl.sh start throughput
 ./scripts/ominix-ascend-ctl.sh switch perf
 ./scripts/ominix-ascend-ctl.sh status
@@ -83,4 +101,8 @@ cargo build --release --bin dsv41-ascend-serve --bin dsv41-bench --bin dsv41-par
   --shared \
   --effort 20 \
   --concurrencies 1,4,8,16,32,64
+
+# Reproduce the 3-stage Harbor/Octos agent benchmark suite against OminiX-API (:8088)
+OASP_BASE_URL=http://127.0.0.1:8088 OCTOS_LINUX_BIN=/path/to/octos HARBOR_DIR=/path/to/harbor \
+  ./scripts/bench-agent-suite.sh
 ```

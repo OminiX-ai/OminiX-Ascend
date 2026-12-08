@@ -45,6 +45,39 @@ struct GoldenCase {
     logprobs_first8: Vec<GoldenLogprobStep>,
 }
 
+fn resolve_golden_ref_path(explicit: Option<&str>) -> Result<std::path::PathBuf> {
+    if let Some(p) = explicit {
+        let pb = std::path::PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+        anyhow::bail!("Golden reference file not found: {}", pb.display());
+    }
+    if let Ok(env_p) = std::env::var("DSV41_GOLDEN_REF") {
+        let pb = std::path::PathBuf::from(&env_p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+        anyhow::bail!("DSV41_GOLDEN_REF file not found: {}", pb.display());
+    }
+    let candidates = [
+        "assets/golden_vllm_ref.json",
+        "deepseek-v41-ascend/assets/golden_vllm_ref.json",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/assets/golden_vllm_ref.json"),
+        "/data/gaac/golden_vllm_ref.json",
+    ];
+    for c in candidates {
+        let pb = std::path::PathBuf::from(c);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+    anyhow::bail!(
+        "Could not locate golden_vllm_ref.json (checked assets/ and CARGO_MANIFEST_DIR). \
+         Pass path as arg 3 or set DSV41_GOLDEN_REF=/path/to/golden_vllm_ref.json."
+    )
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
@@ -54,26 +87,25 @@ fn main() -> Result<()> {
     let model_dir = args
         .get(1)
         .cloned()
+        .or_else(|| std::env::var("DSV41_MODEL_DIR").ok())
         .unwrap_or_else(|| "/data/models/DeepSeek-V4.1-Flash-1017-w4a8".to_string());
     let mode_str = args.get(2).map(|s| s.as_str()).unwrap_or("perf");
-    let golden_path = args
-        .get(3)
-        .cloned()
-        .unwrap_or_else(|| "/data/gaac/golden_vllm_ref.json".to_string());
+    let arg3 = args.get(3).map(|s| s.as_str());
     let spec_k: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
     let mode = ParallelMode::from_str_name(mode_str)?;
 
-    if golden_path == "--diag" {
+    if arg3 == Some("--diag") {
         return run_diag(&model_dir, mode);
     }
-    if golden_path == "--byte-exact" {
+    if arg3 == Some("--byte-exact") {
         return run_byte_exact_suite(&model_dir, mode);
     }
-    if golden_path == "--tbo-bench" {
+    if arg3 == Some("--tbo-bench") {
         return run_tbo_bench(&model_dir, mode);
     }
 
     let load_mtp = spec_k > 0;
+    let golden_path = resolve_golden_ref_path(arg3)?;
 
     let cases: Vec<GoldenCase> = serde_json::from_str(&std::fs::read_to_string(&golden_path)?)?;
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -818,8 +850,9 @@ fn run_single_greedy(
 }
 
 fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
+    let golden_path = resolve_golden_ref_path(None)?;
     let cases: Vec<GoldenCase> =
-        serde_json::from_str(&std::fs::read_to_string("/data/gaac/golden_vllm_ref.json")?)?;
+        serde_json::from_str(&std::fs::read_to_string(&golden_path)?)?;
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tokens = Tokens::load(model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
 

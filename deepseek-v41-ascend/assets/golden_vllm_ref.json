@@ -1,0 +1,2524 @@
+[
+  {
+    "name": "hello",
+    "prompt": "What is 2 + 2? Answer with just the number.",
+    "effort": "none",
+    "max_tokens": 16,
+    "message": {
+      "role": "assistant",
+      "content": "4",
+      "refusal": null,
+      "audio": null,
+      "function_call": null,
+      "reasoning": null
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 18,
+      "total_tokens": 20,
+      "completion_tokens": 2,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "logprobs_first8": [
+      {
+        "token": "4",
+        "logprob": -4.1961669921875e-05,
+        "bytes": [
+          52
+        ],
+        "top_logprobs": [
+          {
+            "token": "4",
+            "logprob": -4.1961669921875e-05,
+            "bytes": [
+              52
+            ]
+          },
+          {
+            "token": "2",
+            "logprob": -11.000041961669922,
+            "bytes": [
+              50
+            ]
+          },
+          {
+            "token": "3",
+            "logprob": -12.375041961669922,
+            "bytes": [
+              51
+            ]
+          },
+          {
+            "token": "I",
+            "logprob": -12.875041961669922,
+            "bytes": [
+              73
+            ]
+          },
+          {
+            "token": "The",
+            "logprob": -13.125041961669922,
+            "bytes": [
+              84,
+              104,
+              101
+            ]
+          }
+        ]
+      },
+      {
+        "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+        "logprob": 0.0,
+        "bytes": [
+          60,
+          239,
+          189,
+          156,
+          101,
+          110,
+          100,
+          226,
+          150,
+          129,
+          111,
+          102,
+          226,
+          150,
+          129,
+          115,
+          101,
+          110,
+          116,
+          101,
+          110,
+          99,
+          101,
+          239,
+          189,
+          156,
+          62
+        ],
+        "top_logprobs": [
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": 0.0,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": "\n",
+            "logprob": -17.0,
+            "bytes": [
+              10
+            ]
+          },
+          {
+            "token": "\n\n",
+            "logprob": -17.25,
+            "bytes": [
+              10,
+              10
+            ]
+          },
+          {
+            "token": ".",
+            "logprob": -17.5,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": "</",
+            "logprob": -18.75,
+            "bytes": [
+              60,
+              47
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "capital",
+    "prompt": "What is the capital of France? Answer in one short sentence.",
+    "effort": "none",
+    "max_tokens": 32,
+    "message": {
+      "role": "assistant",
+      "content": "The capital of France is Paris.",
+      "refusal": null,
+      "audio": null,
+      "function_call": null,
+      "reasoning": null
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 17,
+      "total_tokens": 25,
+      "completion_tokens": 8,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "logprobs_first8": [
+      {
+        "token": "The",
+        "logprob": 0.0,
+        "bytes": [
+          84,
+          104,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": "The",
+            "logprob": 0.0,
+            "bytes": [
+              84,
+              104,
+              101
+            ]
+          },
+          {
+            "token": "Paris",
+            "logprob": -14.0,
+            "bytes": [
+              80,
+              97,
+              114,
+              105,
+              115
+            ]
+          },
+          {
+            "token": "Its",
+            "logprob": -17.375,
+            "bytes": [
+              73,
+              116,
+              115
+            ]
+          },
+          {
+            "token": "\u5df4\u9ece",
+            "logprob": -18.5,
+            "bytes": [
+              229,
+              183,
+              180,
+              233,
+              187,
+              142
+            ]
+          },
+          {
+            "token": " The",
+            "logprob": -18.75,
+            "bytes": [
+              32,
+              84,
+              104,
+              101
+            ]
+          }
+        ]
+      },
+      {
+        "token": " capital",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          99,
+          97,
+          112,
+          105,
+          116,
+          97,
+          108
+        ],
+        "top_logprobs": [
+          {
+            "token": " capital",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              99,
+              97,
+              112,
+              105,
+              116,
+              97,
+              108
+            ]
+          },
+          {
+            "token": " Capital",
+            "logprob": -19.625,
+            "bytes": [
+              32,
+              67,
+              97,
+              112,
+              105,
+              116,
+              97,
+              108
+            ]
+          },
+          {
+            "token": "capital",
+            "logprob": -21.125,
+            "bytes": [
+              99,
+              97,
+              112,
+              105,
+              116,
+              97,
+              108
+            ]
+          },
+          {
+            "token": "\u8d44\u672c",
+            "logprob": -23.625,
+            "bytes": [
+              232,
+              181,
+              132,
+              230,
+              156,
+              172
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -24.875,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          }
+        ]
+      },
+      {
+        "token": " of",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          111,
+          102
+        ],
+        "top_logprobs": [
+          {
+            "token": " of",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              111,
+              102
+            ]
+          },
+          {
+            "token": " city",
+            "logprob": -18.0,
+            "bytes": [
+              32,
+              99,
+              105,
+              116,
+              121
+            ]
+          },
+          {
+            "token": " and",
+            "logprob": -18.5,
+            "bytes": [
+              32,
+              97,
+              110,
+              100
+            ]
+          },
+          {
+            "token": " is",
+            "logprob": -18.625,
+            "bytes": [
+              32,
+              105,
+              115
+            ]
+          },
+          {
+            "token": "of",
+            "logprob": -20.25,
+            "bytes": [
+              111,
+              102
+            ]
+          }
+        ]
+      },
+      {
+        "token": " France",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          70,
+          114,
+          97,
+          110,
+          99,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " France",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              70,
+              114,
+              97,
+              110,
+              99,
+              101
+            ]
+          },
+          {
+            "token": " Paris",
+            "logprob": -15.875,
+            "bytes": [
+              32,
+              80,
+              97,
+              114,
+              105,
+              115
+            ]
+          },
+          {
+            "token": "France",
+            "logprob": -18.875,
+            "bytes": [
+              70,
+              114,
+              97,
+              110,
+              99,
+              101
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -19.5,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": " Spain",
+            "logprob": -19.5,
+            "bytes": [
+              32,
+              83,
+              112,
+              97,
+              105,
+              110
+            ]
+          }
+        ]
+      },
+      {
+        "token": " is",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          105,
+          115
+        ],
+        "top_logprobs": [
+          {
+            "token": " is",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              105,
+              115
+            ]
+          },
+          {
+            "token": ",",
+            "logprob": -18.625,
+            "bytes": [
+              44
+            ]
+          },
+          {
+            "token": " in",
+            "logprob": -19.5625,
+            "bytes": [
+              32,
+              105,
+              110
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -19.625,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": " and",
+            "logprob": -20.125,
+            "bytes": [
+              32,
+              97,
+              110,
+              100
+            ]
+          }
+        ]
+      },
+      {
+        "token": " Paris",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          80,
+          97,
+          114,
+          105,
+          115
+        ],
+        "top_logprobs": [
+          {
+            "token": " Paris",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              80,
+              97,
+              114,
+              105,
+              115
+            ]
+          },
+          {
+            "token": "\u5df4\u9ece",
+            "logprob": -14.0,
+            "bytes": [
+              229,
+              183,
+              180,
+              233,
+              187,
+              142
+            ]
+          },
+          {
+            "token": " **",
+            "logprob": -16.875,
+            "bytes": [
+              32,
+              42,
+              42
+            ]
+          },
+          {
+            "token": " London",
+            "logprob": -18.125,
+            "bytes": [
+              32,
+              76,
+              111,
+              110,
+              100,
+              111,
+              110
+            ]
+          },
+          {
+            "token": " Berlin",
+            "logprob": -18.25,
+            "bytes": [
+              32,
+              66,
+              101,
+              114,
+              108,
+              105,
+              110
+            ]
+          }
+        ]
+      },
+      {
+        "token": ".",
+        "logprob": 0.0,
+        "bytes": [
+          46
+        ],
+        "top_logprobs": [
+          {
+            "token": ".",
+            "logprob": 0.0,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": ".\n\n",
+            "logprob": -14.250001907348633,
+            "bytes": [
+              46,
+              10,
+              10
+            ]
+          },
+          {
+            "token": ",",
+            "logprob": -14.625001907348633,
+            "bytes": [
+              44
+            ]
+          },
+          {
+            "token": ".\n",
+            "logprob": -15.125001907348633,
+            "bytes": [
+              46,
+              10
+            ]
+          },
+          {
+            "token": "\u3002",
+            "logprob": -16.000001907348633,
+            "bytes": [
+              227,
+              128,
+              130
+            ]
+          }
+        ]
+      },
+      {
+        "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+        "logprob": 0.0,
+        "bytes": [
+          60,
+          239,
+          189,
+          156,
+          101,
+          110,
+          100,
+          226,
+          150,
+          129,
+          111,
+          102,
+          226,
+          150,
+          129,
+          115,
+          101,
+          110,
+          116,
+          101,
+          110,
+          99,
+          101,
+          239,
+          189,
+          156,
+          62
+        ],
+        "top_logprobs": [
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": 0.0,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": "\u3002",
+            "logprob": -20.8125,
+            "bytes": [
+              227,
+              128,
+              130
+            ]
+          },
+          {
+            "token": " (",
+            "logprob": -23.125,
+            "bytes": [
+              32,
+              40
+            ]
+          },
+          {
+            "token": " |",
+            "logprob": -23.5625,
+            "bytes": [
+              32,
+              124
+            ]
+          },
+          {
+            "token": " \u2705",
+            "logprob": -23.75,
+            "bytes": [
+              32,
+              226,
+              156,
+              133
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "fib",
+    "prompt": "Write a Python function `def fib(n):` returning the nth Fibonacci number. Output only code.",
+    "effort": "none",
+    "max_tokens": 96,
+    "message": {
+      "role": "assistant",
+      "content": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a",
+      "refusal": null,
+      "audio": null,
+      "function_call": null,
+      "reasoning": null
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 24,
+      "total_tokens": 61,
+      "completion_tokens": 37,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "logprobs_first8": [
+      {
+        "token": "def",
+        "logprob": -0.6931838989257812,
+        "bytes": [
+          100,
+          101,
+          102
+        ],
+        "top_logprobs": [
+          {
+            "token": "def",
+            "logprob": -0.6931838989257812,
+            "bytes": [
+              100,
+              101,
+              102
+            ]
+          },
+          {
+            "token": "```",
+            "logprob": -0.6931838989257812,
+            "bytes": [
+              96,
+              96,
+              96
+            ]
+          },
+          {
+            "token": "Here",
+            "logprob": -10.318185806274414,
+            "bytes": [
+              72,
+              101,
+              114,
+              101
+            ]
+          },
+          {
+            "token": "```\n",
+            "logprob": -13.568185806274414,
+            "bytes": [
+              96,
+              96,
+              96,
+              10
+            ]
+          },
+          {
+            "token": "\n",
+            "logprob": -13.818185806274414,
+            "bytes": [
+              10
+            ]
+          }
+        ]
+      },
+      {
+        "token": " fib",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          102,
+          105,
+          98
+        ],
+        "top_logprobs": [
+          {
+            "token": " fib",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              102,
+              105,
+              98
+            ]
+          },
+          {
+            "token": " fibonacci",
+            "logprob": -15.0,
+            "bytes": [
+              32,
+              102,
+              105,
+              98,
+              111,
+              110,
+              97,
+              99,
+              99,
+              105
+            ]
+          },
+          {
+            "token": " f",
+            "logprob": -18.5,
+            "bytes": [
+              32,
+              102
+            ]
+          },
+          {
+            "token": " _",
+            "logprob": -18.5,
+            "bytes": [
+              32,
+              95
+            ]
+          },
+          {
+            "token": " fin",
+            "logprob": -19.0,
+            "bytes": [
+              32,
+              102,
+              105,
+              110
+            ]
+          }
+        ]
+      },
+      {
+        "token": "(n",
+        "logprob": 0.0,
+        "bytes": [
+          40,
+          110
+        ],
+        "top_logprobs": [
+          {
+            "token": "(n",
+            "logprob": 0.0,
+            "bytes": [
+              40,
+              110
+            ]
+          },
+          {
+            "token": "(\n",
+            "logprob": -17.625,
+            "bytes": [
+              40,
+              10
+            ]
+          },
+          {
+            "token": "(num",
+            "logprob": -17.625,
+            "bytes": [
+              40,
+              110,
+              117,
+              109
+            ]
+          },
+          {
+            "token": "(int",
+            "logprob": -18.5625,
+            "bytes": [
+              40,
+              105,
+              110,
+              116
+            ]
+          },
+          {
+            "token": "_",
+            "logprob": -19.875,
+            "bytes": [
+              95
+            ]
+          }
+        ]
+      },
+      {
+        "token": "):\n",
+        "logprob": -0.000278472900390625,
+        "bytes": [
+          41,
+          58,
+          10
+        ],
+        "top_logprobs": [
+          {
+            "token": "):\n",
+            "logprob": -0.000278472900390625,
+            "bytes": [
+              41,
+              58,
+              10
+            ]
+          },
+          {
+            "token": "):",
+            "logprob": -8.37527847290039,
+            "bytes": [
+              41,
+              58
+            ]
+          },
+          {
+            "token": ":",
+            "logprob": -10.12527847290039,
+            "bytes": [
+              58
+            ]
+          },
+          {
+            "token": "):\n\n",
+            "logprob": -12.00027847290039,
+            "bytes": [
+              41,
+              58,
+              10,
+              10
+            ]
+          },
+          {
+            "token": ",",
+            "logprob": -13.25027847290039,
+            "bytes": [
+              44
+            ]
+          }
+        ]
+      },
+      {
+        "token": "   ",
+        "logprob": -3.814697265625e-06,
+        "bytes": [
+          32,
+          32,
+          32
+        ],
+        "top_logprobs": [
+          {
+            "token": "   ",
+            "logprob": -3.814697265625e-06,
+            "bytes": [
+              32,
+              32,
+              32
+            ]
+          },
+          {
+            "token": " ",
+            "logprob": -13.750003814697266,
+            "bytes": [
+              32
+            ]
+          },
+          {
+            "token": "\tif",
+            "logprob": -14.250003814697266,
+            "bytes": [
+              9,
+              105,
+              102
+            ]
+          },
+          {
+            "token": "       ",
+            "logprob": -14.750003814697266,
+            "bytes": [
+              32,
+              32,
+              32,
+              32,
+              32,
+              32,
+              32
+            ]
+          },
+          {
+            "token": "    \n",
+            "logprob": -15.250003814697266,
+            "bytes": [
+              32,
+              32,
+              32,
+              32,
+              10
+            ]
+          }
+        ]
+      },
+      {
+        "token": " a",
+        "logprob": -0.4749717712402344,
+        "bytes": [
+          32,
+          97
+        ],
+        "top_logprobs": [
+          {
+            "token": " a",
+            "logprob": -0.4749717712402344,
+            "bytes": [
+              32,
+              97
+            ]
+          },
+          {
+            "token": " if",
+            "logprob": -0.9749717712402344,
+            "bytes": [
+              32,
+              105,
+              102
+            ]
+          },
+          {
+            "token": " def",
+            "logprob": -7.099971771240234,
+            "bytes": [
+              32,
+              100,
+              101,
+              102
+            ]
+          },
+          {
+            "token": " return",
+            "logprob": -9.974971771240234,
+            "bytes": [
+              32,
+              114,
+              101,
+              116,
+              117,
+              114,
+              110
+            ]
+          },
+          {
+            "token": " \"\"\"",
+            "logprob": -12.099971771240234,
+            "bytes": [
+              32,
+              34,
+              34,
+              34
+            ]
+          }
+        ]
+      },
+      {
+        "token": ",",
+        "logprob": -7.62939453125e-06,
+        "bytes": [
+          44
+        ],
+        "top_logprobs": [
+          {
+            "token": ",",
+            "logprob": -7.62939453125e-06,
+            "bytes": [
+              44
+            ]
+          },
+          {
+            "token": " =",
+            "logprob": -12.125005722045898,
+            "bytes": [
+              32,
+              61
+            ]
+          },
+          {
+            "token": ",b",
+            "logprob": -14.625005722045898,
+            "bytes": [
+              44,
+              98
+            ]
+          },
+          {
+            "token": ":",
+            "logprob": -18.0000057220459,
+            "bytes": [
+              58
+            ]
+          },
+          {
+            "token": "=",
+            "logprob": -18.6250057220459,
+            "bytes": [
+              61
+            ]
+          }
+        ]
+      },
+      {
+        "token": " b",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          98
+        ],
+        "top_logprobs": [
+          {
+            "token": " b",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              98
+            ]
+          },
+          {
+            "token": " d",
+            "logprob": -19.8125,
+            "bytes": [
+              32,
+              100
+            ]
+          },
+          {
+            "token": " c",
+            "logprob": -20.3125,
+            "bytes": [
+              32,
+              99
+            ]
+          },
+          {
+            "token": " a",
+            "logprob": -21.6875,
+            "bytes": [
+              32,
+              97
+            ]
+          },
+          {
+            "token": " f",
+            "logprob": -21.9375,
+            "bytes": [
+              32,
+              102
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "reasoning",
+    "prompt": "If a train travels 120 km in 1.5 hours, what is its average speed in km/h?",
+    "effort": "low",
+    "max_tokens": 128,
+    "message": {
+      "role": "assistant",
+      "content": "Average speed = distance \u00f7 time = 120 km \u00f7 1.5 h = **80 km/h**.",
+      "refusal": null,
+      "audio": null,
+      "function_call": null,
+      "reasoning": "We need answer simple. Need compute 120/1.5=80 km/h. Provide concise."
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 53,
+      "total_tokens": 98,
+      "completion_tokens": 45,
+      "completion_tokens_details": {
+        "reasoning_tokens": 21
+      }
+    },
+    "logprobs_first8": [
+      {
+        "token": "We",
+        "logprob": 0.0,
+        "bytes": [
+          87,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": "We",
+            "logprob": 0.0,
+            "bytes": [
+              87,
+              101
+            ]
+          },
+          {
+            "token": " We",
+            "logprob": -14.75,
+            "bytes": [
+              32,
+              87,
+              101
+            ]
+          },
+          {
+            "token": "</think>",
+            "logprob": -15.125,
+            "bytes": [
+              60,
+              47,
+              116,
+              104,
+              105,
+              110,
+              107,
+              62
+            ]
+          },
+          {
+            "token": "\u041c\u044b",
+            "logprob": -16.25,
+            "bytes": [
+              208,
+              156,
+              209,
+              139
+            ]
+          },
+          {
+            "token": "\u6211\u4eec\u9700\u8981",
+            "logprob": -17.25,
+            "bytes": [
+              230,
+              136,
+              145,
+              228,
+              187,
+              172,
+              233,
+              156,
+              128,
+              232,
+              166,
+              129
+            ]
+          }
+        ]
+      },
+      {
+        "token": " need",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          110,
+          101,
+          101,
+          100
+        ],
+        "top_logprobs": [
+          {
+            "token": " need",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              110,
+              101,
+              101,
+              100
+            ]
+          },
+          {
+            "token": " just",
+            "logprob": -16.5,
+            "bytes": [
+              32,
+              106,
+              117,
+              115,
+              116
+            ]
+          },
+          {
+            "token": "Need",
+            "logprob": -18.5,
+            "bytes": [
+              78,
+              101,
+              101,
+              100
+            ]
+          },
+          {
+            "token": " besoin",
+            "logprob": -19.75,
+            "bytes": [
+              32,
+              98,
+              101,
+              115,
+              111,
+              105,
+              110
+            ]
+          },
+          {
+            "token": "\u9700\u8981",
+            "logprob": -20.0,
+            "bytes": [
+              233,
+              156,
+              128,
+              232,
+              166,
+              129
+            ]
+          }
+        ]
+      },
+      {
+        "token": " answer",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          97,
+          110,
+          115,
+          119,
+          101,
+          114
+        ],
+        "top_logprobs": [
+          {
+            "token": " answer",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              97,
+              110,
+              115,
+              119,
+              101,
+              114
+            ]
+          },
+          {
+            "token": " to",
+            "logprob": -13.875001907348633,
+            "bytes": [
+              32,
+              116,
+              111
+            ]
+          },
+          {
+            "token": " calculate",
+            "logprob": -16.000001907348633,
+            "bytes": [
+              32,
+              99,
+              97,
+              108,
+              99,
+              117,
+              108,
+              97,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " compute",
+            "logprob": -16.000001907348633,
+            "bytes": [
+              32,
+              99,
+              111,
+              109,
+              112,
+              117,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " solve",
+            "logprob": -16.250001907348633,
+            "bytes": [
+              32,
+              115,
+              111,
+              108,
+              118,
+              101
+            ]
+          }
+        ]
+      },
+      {
+        "token": " simple",
+        "logprob": -0.16940689086914062,
+        "bytes": [
+          32,
+          115,
+          105,
+          109,
+          112,
+          108,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " simple",
+            "logprob": -0.16940689086914062,
+            "bytes": [
+              32,
+              115,
+              105,
+              109,
+              112,
+              108,
+              101
+            ]
+          },
+          {
+            "token": ".",
+            "logprob": -1.9194087982177734,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": " straightforward",
+            "logprob": -4.919408798217773,
+            "bytes": [
+              32,
+              115,
+              116,
+              114,
+              97,
+              105,
+              103,
+              104,
+              116,
+              102,
+              111,
+              114,
+              119,
+              97,
+              114,
+              100
+            ]
+          },
+          {
+            "token": " concise",
+            "logprob": -7.294408798217773,
+            "bytes": [
+              32,
+              99,
+              111,
+              110,
+              99,
+              105,
+              115,
+              101
+            ]
+          },
+          {
+            "token": " simply",
+            "logprob": -7.919408798217773,
+            "bytes": [
+              32,
+              115,
+              105,
+              109,
+              112,
+              108,
+              121
+            ]
+          }
+        ]
+      },
+      {
+        "token": ".",
+        "logprob": -8.7738037109375e-05,
+        "bytes": [
+          46
+        ],
+        "top_logprobs": [
+          {
+            "token": ".",
+            "logprob": -8.7738037109375e-05,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": " calculation",
+            "logprob": -10.250085830688477,
+            "bytes": [
+              32,
+              99,
+              97,
+              108,
+              99,
+              117,
+              108,
+              97,
+              116,
+              105,
+              111,
+              110
+            ]
+          },
+          {
+            "token": " ",
+            "logprob": -10.625085830688477,
+            "bytes": [
+              32
+            ]
+          },
+          {
+            "token": " compute",
+            "logprob": -11.500085830688477,
+            "bytes": [
+              32,
+              99,
+              111,
+              109,
+              112,
+              117,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " arithmetic",
+            "logprob": -12.000085830688477,
+            "bytes": [
+              32,
+              97,
+              114,
+              105,
+              116,
+              104,
+              109,
+              101,
+              116,
+              105,
+              99
+            ]
+          }
+        ]
+      },
+      {
+        "token": " Need",
+        "logprob": -0.14005279541015625,
+        "bytes": [
+          32,
+          78,
+          101,
+          101,
+          100
+        ],
+        "top_logprobs": [
+          {
+            "token": " Need",
+            "logprob": -0.14005279541015625,
+            "bytes": [
+              32,
+              78,
+              101,
+              101,
+              100
+            ]
+          },
+          {
+            "token": " ",
+            "logprob": -2.7650527954101562,
+            "bytes": [
+              32
+            ]
+          },
+          {
+            "token": " Compute",
+            "logprob": -3.1400527954101562,
+            "bytes": [
+              32,
+              67,
+              111,
+              109,
+              112,
+              117,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " Average",
+            "logprob": -4.390052795410156,
+            "bytes": [
+              32,
+              65,
+              118,
+              101,
+              114,
+              97,
+              103,
+              101
+            ]
+          },
+          {
+            "token": " Speed",
+            "logprob": -5.265052795410156,
+            "bytes": [
+              32,
+              83,
+              112,
+              101,
+              101,
+              100
+            ]
+          }
+        ]
+      },
+      {
+        "token": " compute",
+        "logprob": -0.6957359313964844,
+        "bytes": [
+          32,
+          99,
+          111,
+          109,
+          112,
+          117,
+          116,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " compute",
+            "logprob": -0.6957359313964844,
+            "bytes": [
+              32,
+              99,
+              111,
+              109,
+              112,
+              117,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " maybe",
+            "logprob": -1.5707359313964844,
+            "bytes": [
+              32,
+              109,
+              97,
+              121,
+              98,
+              101
+            ]
+          },
+          {
+            "token": " calculate",
+            "logprob": -1.6957359313964844,
+            "bytes": [
+              32,
+              99,
+              97,
+              108,
+              99,
+              117,
+              108,
+              97,
+              116,
+              101
+            ]
+          },
+          {
+            "token": " perhaps",
+            "logprob": -3.1957359313964844,
+            "bytes": [
+              32,
+              112,
+              101,
+              114,
+              104,
+              97,
+              112,
+              115
+            ]
+          },
+          {
+            "token": " comply",
+            "logprob": -3.4457359313964844,
+            "bytes": [
+              32,
+              99,
+              111,
+              109,
+              112,
+              108,
+              121
+            ]
+          }
+        ]
+      },
+      {
+        "token": " ",
+        "logprob": -0.000522613525390625,
+        "bytes": [
+          32
+        ],
+        "top_logprobs": [
+          {
+            "token": " ",
+            "logprob": -0.000522613525390625,
+            "bytes": [
+              32
+            ]
+          },
+          {
+            "token": ".",
+            "logprob": -8.00052261352539,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": ":",
+            "logprob": -9.00052261352539,
+            "bytes": [
+              58
+            ]
+          },
+          {
+            "token": " average",
+            "logprob": -9.87552261352539,
+            "bytes": [
+              32,
+              97,
+              118,
+              101,
+              114,
+              97,
+              103,
+              101
+            ]
+          },
+          {
+            "token": " speed",
+            "logprob": -11.75052261352539,
+            "bytes": [
+              32,
+              115,
+              112,
+              101,
+              101,
+              100
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "engram_fact",
+    "prompt": "Who wrote the novel Pride and Prejudice? Answer in one short sentence.",
+    "effort": "none",
+    "max_tokens": 32,
+    "message": {
+      "role": "assistant",
+      "content": "Jane Austen wrote the novel Pride and Prejudice.",
+      "refusal": null,
+      "audio": null,
+      "function_call": null,
+      "reasoning": null
+    },
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 19,
+      "total_tokens": 30,
+      "completion_tokens": 11,
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "logprobs_first8": [
+      {
+        "token": "Jane",
+        "logprob": -0.000759124755859375,
+        "bytes": [
+          74,
+          97,
+          110,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": "Jane",
+            "logprob": -0.000759124755859375,
+            "bytes": [
+              74,
+              97,
+              110,
+              101
+            ]
+          },
+          {
+            "token": "Pr",
+            "logprob": -7.500759124755859,
+            "bytes": [
+              80,
+              114
+            ]
+          },
+          {
+            "token": "The",
+            "logprob": -8.50075912475586,
+            "bytes": [
+              84,
+              104,
+              101
+            ]
+          },
+          {
+            "token": " Jane",
+            "logprob": -12.375761032104492,
+            "bytes": [
+              32,
+              74,
+              97,
+              110,
+              101
+            ]
+          },
+          {
+            "token": " Pride",
+            "logprob": -17.875761032104492,
+            "bytes": [
+              32,
+              80,
+              114,
+              105,
+              100,
+              101
+            ]
+          }
+        ]
+      },
+      {
+        "token": " Austen",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          65,
+          117,
+          115,
+          116,
+          101,
+          110
+        ],
+        "top_logprobs": [
+          {
+            "token": " Austen",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              65,
+              117,
+              115,
+              116,
+              101,
+              110
+            ]
+          },
+          {
+            "token": " Aust",
+            "logprob": -21.75,
+            "bytes": [
+              32,
+              65,
+              117,
+              115,
+              116
+            ]
+          },
+          {
+            "token": " aust",
+            "logprob": -23.0,
+            "bytes": [
+              32,
+              97,
+              117,
+              115,
+              116
+            ]
+          },
+          {
+            "token": "Aust",
+            "logprob": -24.0,
+            "bytes": [
+              65,
+              117,
+              115,
+              116
+            ]
+          },
+          {
+            "token": " Austin",
+            "logprob": -25.125,
+            "bytes": [
+              32,
+              65,
+              117,
+              115,
+              116,
+              105,
+              110
+            ]
+          }
+        ]
+      },
+      {
+        "token": " wrote",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          119,
+          114,
+          111,
+          116,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " wrote",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              119,
+              114,
+              111,
+              116,
+              101
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -16.75,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": ".",
+            "logprob": -19.625,
+            "bytes": [
+              46
+            ]
+          },
+          {
+            "token": " is",
+            "logprob": -24.125,
+            "bytes": [
+              32,
+              105,
+              115
+            ]
+          },
+          {
+            "token": ",",
+            "logprob": -24.25,
+            "bytes": [
+              44
+            ]
+          }
+        ]
+      },
+      {
+        "token": " the",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          116,
+          104,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " the",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              116,
+              104,
+              101
+            ]
+          },
+          {
+            "token": " Pride",
+            "logprob": -18.0,
+            "bytes": [
+              32,
+              80,
+              114,
+              105,
+              100,
+              101
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -19.75,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": "the",
+            "logprob": -20.625,
+            "bytes": [
+              116,
+              104,
+              101
+            ]
+          },
+          {
+            "token": " it",
+            "logprob": -22.875,
+            "bytes": [
+              32,
+              105,
+              116
+            ]
+          }
+        ]
+      },
+      {
+        "token": " novel",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          110,
+          111,
+          118,
+          101,
+          108
+        ],
+        "top_logprobs": [
+          {
+            "token": " novel",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              110,
+              111,
+              118,
+              101,
+              108
+            ]
+          },
+          {
+            "token": " Novel",
+            "logprob": -22.25,
+            "bytes": [
+              32,
+              78,
+              111,
+              118,
+              101,
+              108
+            ]
+          },
+          {
+            "token": "nov",
+            "logprob": -28.375,
+            "bytes": [
+              110,
+              111,
+              118
+            ]
+          },
+          {
+            "token": " classic",
+            "logprob": -28.75,
+            "bytes": [
+              32,
+              99,
+              108,
+              97,
+              115,
+              115,
+              105,
+              99
+            ]
+          },
+          {
+            "token": " novels",
+            "logprob": -29.25,
+            "bytes": [
+              32,
+              110,
+              111,
+              118,
+              101,
+              108,
+              115
+            ]
+          }
+        ]
+      },
+      {
+        "token": " Pride",
+        "logprob": -1.1444091796875e-05,
+        "bytes": [
+          32,
+          80,
+          114,
+          105,
+          100,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " Pride",
+            "logprob": -1.1444091796875e-05,
+            "bytes": [
+              32,
+              80,
+              114,
+              105,
+              100,
+              101
+            ]
+          },
+          {
+            "token": " *",
+            "logprob": -11.500011444091797,
+            "bytes": [
+              32,
+              42
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -20.250009536743164,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": "Pr",
+            "logprob": -20.750009536743164,
+            "bytes": [
+              80,
+              114
+            ]
+          },
+          {
+            "token": " Pr",
+            "logprob": -21.375009536743164,
+            "bytes": [
+              32,
+              80,
+              114
+            ]
+          }
+        ]
+      },
+      {
+        "token": " and",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          97,
+          110,
+          100
+        ],
+        "top_logprobs": [
+          {
+            "token": " and",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              97,
+              110,
+              100
+            ]
+          },
+          {
+            "token": "<\uff5cend\u2581of\u2581sentence\uff5c>",
+            "logprob": -19.625,
+            "bytes": [
+              60,
+              239,
+              189,
+              156,
+              101,
+              110,
+              100,
+              226,
+              150,
+              129,
+              111,
+              102,
+              226,
+              150,
+              129,
+              115,
+              101,
+              110,
+              116,
+              101,
+              110,
+              99,
+              101,
+              239,
+              189,
+              156,
+              62
+            ]
+          },
+          {
+            "token": "\u00a0",
+            "logprob": -20.875,
+            "bytes": [
+              194,
+              160
+            ]
+          },
+          {
+            "token": " of",
+            "logprob": -21.5,
+            "bytes": [
+              32,
+              111,
+              102
+            ]
+          },
+          {
+            "token": "and",
+            "logprob": -22.0,
+            "bytes": [
+              97,
+              110,
+              100
+            ]
+          }
+        ]
+      },
+      {
+        "token": " Pre",
+        "logprob": 0.0,
+        "bytes": [
+          32,
+          80,
+          114,
+          101
+        ],
+        "top_logprobs": [
+          {
+            "token": " Pre",
+            "logprob": 0.0,
+            "bytes": [
+              32,
+              80,
+              114,
+              101
+            ]
+          },
+          {
+            "token": "Pre",
+            "logprob": -23.25,
+            "bytes": [
+              80,
+              114,
+              101
+            ]
+          },
+          {
+            "token": " Pred",
+            "logprob": -23.5,
+            "bytes": [
+              32,
+              80,
+              114,
+              101,
+              100
+            ]
+          },
+          {
+            "token": " Pr",
+            "logprob": -23.625,
+            "bytes": [
+              32,
+              80,
+              114
+            ]
+          },
+          {
+            "token": " Pr\u00e9",
+            "logprob": -24.875,
+            "bytes": [
+              32,
+              80,
+              114,
+              195,
+              169
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]
