@@ -33,7 +33,7 @@ OminiX 框架支持多种模态的模型推理：
 |------|---------------|----------|--------|
 | **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput, Byte-Exact)** | **2,453.4 t/s** (`2,622.8` warmed) | vLLM-Ascend 744.0 t/s | **3.30x** (`3.53x`) |
 | **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Shared, Byte-Exact)** | **138.2 t/s** (`126.2` Cold) | vLLM-Ascend 42.0 t/s | **3.29x** |
-| **DeepSeek-V4.1-Flash (octos Agent C=8, Byte-Exact)** | **8/8 PASS (47.31 s median, 418.1 t/s)** | vLLM-Ascend 125.08 s (65.52 s median, 246.5 t/s) | **1.70x tok/s** |
+| **DeepSeek-V4.1-Flash (octos Agent C=8, OASP vs OpenAI)** | **8/8 PASS · OASP `71.0 s` (`442.4 t/s`, `-89.3%` wire)** | vLLM OpenAI `240.2 s` (`150.9 t/s`) · vLLM OASP `125.1 s` (`246.5 t/s`) | **3.38x wall / 2.93x tok/s** (`1.76x` vs vLLM OASP) |
 | **DeepSeek-V4.1-Flash (Full 3-Stage Agent Suite, 127 trials, OASP)** | **TB2.1 50/87 (57.5%) · Algo20 2.658x · FCS20 23.33** | 15h 15m, `92.6M` prompt tok (`88.9%` cached), `0` backend errors | [详细报告 & CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
@@ -76,18 +76,22 @@ OminiX 框架支持多种模态的模型推理：
 | **`perf` Cold `C=1`** | 48.09 | **126.20** | **2.62x** | 409.1 ms | **59.6 ms** |
 | **`perf` Cold `C=8`** | 171.13 | **641.46** | **3.75x** | 6,202.0 ms | **135.1 ms** |
 
-#### 4. 真实编码智能体测试：`octos` 2.1.0（OASP WebSocket，8 个端到端代码/测试/修复任务）
+#### 4. 真实编码智能体 A/B 测试：`octos` 2.1.0（`ominix-api` OASP WebSocket vs. `ominix-api` OpenAI Chat Completions，8 任务）
 
-| 测试项 | 模式 | 通过率 | 总耗时 (Wall) | 单任务中位耗时 | 吞吐 (tasks/min) | 聚合输出 (tok/s) | 加速比 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OminiX Pure-Rust v6 (Byte-Exact) `C=8`** | `throughput` | **8/8 (100%)** | **75.80 s** (`31.7K` tok) | **47.31 s** | **6.33** | **418.1** | **1.70x tok/s** |
-| OminiX Pure-Rust v5 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 70.55 s (`28.4K` tok) | 52.64 s | 6.80 | 402.9 | 1.77x wall |
-| OminiX Pure-Rust v4 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 76.95 s | 53.46 s | 6.24 | 381.6 | 1.63x |
-| OminiX Pure-Rust v3 `C=8` (non-det) | `throughput` | 8/8 (100%) | 68.97 s | 46.97 s | 6.96 | 400.6 | 1.81x |
-| vLLM-Ascend `C=8` | `throughput` | 8/8 (100%) | 125.08 s | 65.52 s | 3.84 | 246.5 | baseline |
-| **OminiX Pure-Rust v2 `C=4`** | `throughput` | **8/8 (100%)** | **95.45 s** | **39.83 s** | **5.03** | **305.3** | **2.07x** (`1.51x` vs vLLM `perf`) |
-| vLLM-Ascend `C=4` | `throughput` | 8/8 (100%) | 197.26 s | 58.34 s | 2.43 | 168.9 | baseline |
-| vLLM-Ascend `C=4` | `perf` | 8/8 (100%) | 144.59 s | 62.59 s | 3.32 | 219.2 | baseline |
+全部测试通过 `ominix-api :8088` 统一接入，复现脚本见 [deepseek-v41-ascend/scripts/bench_octos.py](deepseek-v41-ascend/scripts/bench_octos.py)，原始逐任务 JSON 见 [docs/benchmarks/octos_ab/](docs/benchmarks/octos_ab/)：
+
+| 推理引擎 & 模式 | `ominix-api` 接口 (`:8088`) | 并发 | 通过率 | 总耗时 (Wall) | 单任务中位 | 吞吐 (tasks/min) | 聚合输出 (tok/s) | 客户端→网关流量 | 加速比 / 说明 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **OminiX Pure-Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=8` | **8/8** | **71.04 s** (`31.4K` tok) | **51.84 s** | **6.76** | **442.4** | **264 KB (`-89.3%`)** | **`3.38x` vs vLLM OpenAI · `1.76x` vs vLLM OASP · `1.63x` vs 默认 OpenAI** |
+| OminiX Pure-Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | `C=8` | 8/8 | 62.84 s (`28.1K` tok) | 43.89 s | 7.64 | 446.9 | 1,960 KB | 单机回环吞吐持平 (`~445 t/s`, `97.3%` APC)；OASP 流量低 `7.4x` |
+| OminiX Pure-Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (默认 CLI) | `C=8` | 8/8 | 115.74 s (`47.5K` tok) | 60.59 s | 4.15 | 410.4 | 2,738 KB | `octos` 在非官方 OpenAI URL 剥离 `reasoning_effort` 回退至 `high` |
+| vLLM-Ascend (`throughput`) | **OASP WS `/v1/oasp/ws`** | `C=8` | 8/8 | **125.08 s** (`30.8K` tok) | 65.52 s | 3.84 | 246.5 | 增量 delta | **OASP 较 vLLM OpenAI 提速 `1.92x` (`1.63x` tok/s)** |
+| vLLM-Ascend (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s (`36.2K` tok) | 104.38 s | 2.00 | 150.9 | 全量历史 | `C=8` baseline |
+| **OminiX Pure-Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=4` | **8/8** | **137.00 s** (`42.1K` tok; `95.45 s` @ `29.1K`) | **38.84 s** | **3.50** (`5.03`) | **307.0** | **269 KB (`-89.2%`)** | `2.10x`–`3.01x` vs vLLM `perf` OpenAI |
+| OminiX Pure-Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | `C=4` | 8/8 | 87.29 s (`31.4K` tok) | 34.64 s | 5.50 | 359.4 | 2,068 KB | `3.29x` vs vLLM `perf` OpenAI |
+| OminiX Pure-Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (默认 CLI) | `C=4` | 8/8 | 133.73 s (`50.8K` tok) | 53.13 s | 3.59 | 379.7 | 3,208 KB | `2.15x` vs vLLM `perf` OpenAI |
+| vLLM-Ascend (`perf`) | **OASP WS `/v1/oasp/ws`** | `C=4` | 8/8 | **144.59 s** (`31.7K` tok) | 62.59 s | 3.32 | 219.2 | 增量 delta | **OASP 较 vLLM OpenAI 提速 `1.99x` (`1.86x` tok/s)** |
+| vLLM-Ascend (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s (`33.8K` tok) | 74.90 s | 1.67 | 117.6 | 全量历史 | `C=4` baseline |
 
 #### 5. 全套三阶段编码智能体长时基准测试（`octos 2.1.0` + `octoscode 0.4.0-rc.1`，OASP，`EFFORT=low`，100% Byte-Exact）
 

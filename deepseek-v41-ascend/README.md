@@ -42,18 +42,22 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **`perf` Cold `C=1`** | 48.09 | **126.20** | **2.62×** | 409.1 ms | **59.6 ms** |
 | **`perf` Cold `C=8`** | 171.13 | **641.46** | **3.75×** | 6,202.0 ms | **135.1 ms** |
 
-### Live `octos` (2.1.0) Coding Agent Suite (OASP WebSocket)
+### Live `octos` (2.1.0) Coding Agent Suite: `ominix-api` OASP WS vs. OpenAI Chat Completions
 
-| Run | Mode | Pass Rate | Suite Wall | Median Task | Tasks / min | Output Tok/s | Speedup vs vLLM |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **OminiX Rust v6 (Byte-Exact) `C=8`** | `throughput` | **8/8 (100%)** | **75.80 s** (`31.7K` tok) | **47.31 s** | **6.33** | **418.1** | **1.70× tok/s** |
-| OminiX Rust v5 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 70.55 s (`28.4K` tok) | 52.64 s | 6.80 | 402.9 | 1.77× wall |
-| OminiX Rust v4 (Byte-Exact) `C=8` | `throughput` | 8/8 (100%) | 76.95 s | 53.46 s | 6.24 | 381.6 | 1.63× |
-| OminiX Rust v3 `C=8` (non-det) | `throughput` | 8/8 (100%) | 68.97 s | 46.97 s | 6.96 | 400.6 | 1.81× |
-| vLLM-Ascend `C=8` | `throughput` | 8/8 (100%) | 125.08 s | 65.52 s | 3.84 | 246.5 | baseline |
-| **OminiX Rust v2 `C=4`** | `throughput` | **8/8 (100%)** | **95.45 s** | **39.83 s** | **5.03** | **305.3** | **2.07×** (`1.51×` vs vLLM `perf`) |
-| vLLM-Ascend `C=4` | `throughput` | 8/8 (100%) | 197.26 s | 58.34 s | 2.43 | 168.9 | baseline |
-| vLLM-Ascend `C=4` | `perf` | 8/8 (100%) | 144.59 s | 62.59 s | 3.32 | 219.2 | baseline |
+All runs route through `ominix-api :8088` on the 8-task `taskflow` coding suite ([scripts/bench_octos.py](scripts/bench_octos.py), `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
+
+| Engine & Mode | `ominix-api` Transport | Conc. | Pass | Suite Wall | Median Task | Tasks / min | Output Tok/s | Client→GW Wire | Speedup |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **OASP WS `/v1/oasp/ws`** | `C=8` | **8/8** | **71.04 s** (`31.4K` tok) | **51.84 s** | **6.76** | **442.4** | **264 KB (`-89.3%`)** | **`3.38×` vs vLLM OpenAI / `1.76×` vs vLLM OASP / `1.63×` vs default OpenAI** |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=8` | 8/8 | 62.84 s (`28.1K` tok) | 43.89 s | 7.64 | 446.9 | 1,960 KB | Parity (`~445 t/s`, `97.3%` APC) on loopback; `7.4×` more wire bytes |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 115.74 s (`47.5K` tok) | 60.59 s | 4.15 | 410.4 | 2,738 KB | `octos` strips `reasoning_effort` on custom URLs → server `high` default |
+| vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` | `C=8` | 8/8 | 125.08 s (`30.8K` tok) | 65.52 s | 3.84 | 246.5 | incremental | **`1.92×` faster wall vs vLLM OpenAI** |
+| vLLM-Ascend (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s (`36.2K` tok) | 104.38 s | 2.00 | 150.9 | full history | baseline (`C=8`) |
+| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **OASP WS `/v1/oasp/ws`** | `C=4` | **8/8** | **137.00 s** (`42.1K` tok; `95.45 s` on `29.1K`) | **38.84 s** | **3.50** (`5.03`) | **307.0** | **269 KB (`-89.2%`)** | `2.10×`–`3.01×` vs vLLM `perf` OpenAI |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=4` | 8/8 | 87.29 s (`31.4K` tok) | 34.64 s | 5.50 | 359.4 | 2,068 KB | `3.29×` vs vLLM `perf` OpenAI |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=4` | 8/8 | 133.73 s (`50.8K` tok) | 53.13 s | 3.59 | 379.7 | 3,208 KB | `2.15×` vs vLLM `perf` OpenAI |
+| vLLM-Ascend (`perf`) | OASP WS `/v1/oasp/ws` | `C=4` | 8/8 | 144.59 s (`31.7K` tok) | 62.59 s | 3.32 | 219.2 | incremental | **`1.99×` faster wall vs vLLM OpenAI** |
+| vLLM-Ascend (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s (`33.8K` tok) | 74.90 s | 1.67 | 117.6 | full history | baseline (`C=4`) |
 
 ### Full 3-Stage Agent Benchmark Suite (`octos 2.1.0` + `octoscode 0.4.0-rc.1`, OASP, `EFFORT=low`)
 

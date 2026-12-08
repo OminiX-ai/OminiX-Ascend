@@ -92,14 +92,43 @@ Complete, reproducible reference results for **OminiX DS4F Ascend v6** (Pure-Rus
 - **Passed (`50/87`, `57.47%`):** `bn-fit-modify`, `break-filter-js-from-html`, `build-cython-ext`, `build-pmars`, `build-pov-ray`, `circuit-fibsqrt`, `code-from-image`, `compile-compcert`, `constraints-scheduling`, `count-dataset-tokens`, `crack-7z-hash`, `custom-memory-heap-crash`, `db-wal-recovery`, `distribution-search`, `dna-assembly`, `extract-elf`, `feal-linear-cryptanalysis`, `financial-document-processor`, `fix-code-vulnerability`, `fix-git`, `git-leak-recovery`, `git-multibranch`, `headless-terminal`, `hf-model-inference`, `kv-store-grpc`, `largest-eigenval`, `log-summary-date-ranges`, `mailman`, `merge-diff-arc-agi-task`, `modernize-scientific-stack`, `mteb-leaderboard`, `multi-source-data-merger`, `nginx-request-logging`, `openssl-selfsigned-cert`, `password-recovery`, `polyglot-c-py`, `portfolio-optimization`, `protein-assembly`, `prove-plus-comm`, `pypi-server`, `pytorch-model-recovery`, `regex-log`, `reshard-c4-data`, `rstan-to-pystan`, `sparql-university`, `sqlite-db-truncate`, `sqlite-with-gcov`, `torch-pipeline-parallelism`, `vulnerable-secret`, `winning-avg-corewars`
 - **Failed (`37/87`, `15` agent timeouts):** `adaptive-rejection-sampler`, `caffe-cifar-10`, `cancel-async-tasks`, `chess-best-move` (AgentTimeoutError), `cobol-modernization`, `configure-git-webserver`, `dna-insert`, `extract-moves-from-video`, `feal-differential-cryptanalysis`, `filter-js-from-html`, `fix-ocaml-gc`, `gcode-to-text` (AgentTimeoutError), `gpt2-codegolf` (AgentTimeoutError), `install-windows-3.11` (AgentTimeoutError), `large-scale-text-editing`, `llm-inference-batching-scheduler` (AgentTimeoutError), `make-doom-for-mips` (AgentTimeoutError), `make-mips-interpreter` (AgentTimeoutError), `mcmc-sampling-stan`, `model-extraction-relu-logits`, `mteb-retrieve`, `overfull-hbox`, `path-tracing` (AgentTimeoutError), `path-tracing-reverse` (AgentTimeoutError), `polyglot-rust-c` (AgentTimeoutError), `pytorch-model-cli`, `query-optimize`, `raman-fitting` (AgentTimeoutError), `regex-chess` (AgentTimeoutError), `sam-cell-seg`, `sanitize-git-repo`, `schemelike-metacircular-eval` (AgentTimeoutError), `torch-tensor-parallelism`, `train-fasttext` (AgentTimeoutError), `tune-mjcf`, `video-processing`, `write-compressor` (AgentTimeoutError)
 
+## Local 8-Task `octos 2.1.0` Coding Agent A/B Suite: `ominix-api` OASP WebSocket vs. OpenAI Chat Completions
+
+Controlled end-to-end A/B comparison on the self-contained 8-task `taskflow` coding suite ([scripts/bench_octos.py](../../deepseek-v41-ascend/scripts/bench_octos.py): 4 feature additions, 2 bugfix/test suites, 2 CLI/docs tasks; stdlib `unittest` verification; `effort=low`) routed through **`ominix-api :8088`** across both inference engines (`OminiX DS4F Ascend v6` vs. `vLLM-Ascend`) and both gateway endpoints (`WS /v1/oasp/ws` vs. `POST /v1/chat/completions`). Raw JSONs: [octos_ab/](octos_ab/).
+
+| Engine & Mode | `ominix-api` Endpoint (`:8088`) | Conc. | Pass | Suite Wall | Median Task | Tasks/min | Calls | Output Tok | Agg Out Tok/s | Engine APC | Client→GW Wire | Raw JSON |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `vLLM-Ascend` (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s | 104.38 s | 2.00 | 74 | 36,234 | 150.9 | 84.6% | full history | [json](octos_ab/vllm_throughput_openai_c8.json) |
+| `vLLM-Ascend` (`throughput`) | **OASP WS `/v1/oasp/ws`** | `C=8` | **8/8** | **125.08 s** | **65.52 s** | **3.84** | 72 | 30,838 | **246.5** | — | incremental | [json](octos_ab/vllm_throughput_oasp_c8.json) |
+| `vLLM-Ascend` (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s | 74.90 s | 1.67 | 63 | 33,798 | 117.6 | — | full history | [json](octos_ab/vllm_perf_openai_c4.json) |
+| `vLLM-Ascend` (`perf`) | **OASP WS `/v1/oasp/ws`** | `C=4` | **8/8** | **144.59 s** | **62.59 s** | **3.32** | 77 | 31,696 | **219.2** | — | incremental | [json](octos_ab/vllm_perf_oasp_c4.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (default CLI¹) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 91 | 47,501 | 410.4 | 97.6% | 2,738 KB | [json](octos_ab/ominix_v6_throughput_openai_c8.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (matched `low`²) | `C=8` | 8/8 | 62.84 s | 43.89 s | 7.64 | 70 | 28,085 | 446.9 | 97.3% | 1,960 KB | [json](octos_ab/ominix_v6_throughput_openai_matched_c8.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=8` | **8/8** | **71.04 s** | **51.84 s** | **6.76** | 86 | 31,429 | **442.4** | **97.5%** | **264 KB (`-89.3%`)** | [json](octos_ab/ominix_v6_throughput_oasp_c8.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (default CLI¹) | `C=4` | 8/8 | 133.73 s | 53.13 s | 3.59 | 101 | 50,782 | 379.7 | 97.8% | 3,208 KB | [json](octos_ab/ominix_v6_throughput_openai_c4.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (matched `low`²) | `C=4` | 8/8 | 87.29 s | 34.64 s | 5.50 | 74 | 31,367 | 359.4 | 97.6% | 2,068 KB | [json](octos_ab/ominix_v6_throughput_openai_matched_c4.json) |
+| **OminiX Pure-Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=4` | **8/8** | **137.00 s**³ | **38.84 s** | **3.50** | 84 | 42,064 | **307.0** | **97.5%** | **269 KB (`-89.2%`)** | [json](octos_ab/ominix_v6_throughput_oasp_c4.json) |
+
+**Analysis:**
+1. **Combined stack (`OminiX Pure-Rust v6 + OASP` vs. `vLLM-Ascend + OpenAI`, `C=8`):** **`3.38×` faster wall (`71.04 s` vs. `240.17 s`), `3.38×` higher tasks/min (`6.76` vs. `2.00`), `2.93×` higher output tok/s (`442.4` vs. `150.9 tok/s`)**; **`1.76×` faster wall / `1.79×` higher tok/s** than `vLLM-Ascend + OASP`.
+2. **OASP gain on `vLLM-Ascend`:** **`1.92×` (`C=8`) – `1.99×` (`C=4`) faster wall** (`1.63×`–`1.86×` tok/s) via `ctx.fork(warm="eager")` hiding vLLM's slow `644–3,657 ms` prefill stalls plus portable `reasoning_effort`.
+3. **OASP vs. `ominix-api` OpenAI HTTP on `OminiX Pure-Rust v6` (single-node loopback):**
+   - ¹ Out-of-the-box `octos 2.1.0` CLI (`--model DeepSeek-V4.1-Flash --effort low`): OASP is **`1.63×` faster wall (`71.04 s` vs. `115.74 s`, `6.76` vs. `4.15 tasks/min`)** and **`1.08×` higher tok/s (`442.4` vs. `410.4`)**, because OASP carries a portable `generation.reasoning_effort` field while `octos-llm` strips non-standard `reasoning_effort` on custom OpenAI URLs (`!url.contains("api.deepseek.com")`), falling back to server `high` default (`+51%` extra output tokens).
+   - ² Matched-effort (`reasoning_effort="low"` forced on `/v1/chat/completions`): both OASP WS (`442.4 tok/s`, `71.04 s` for `31.4K` tok) and OpenAI HTTP (`446.9 tok/s`, `62.84 s` for `28.1K` tok) saturate Pure-Rust v6 at **`~445 tok/s`** (`97.3–97.5%` engine APC) thanks to Pure-Rust v6's `65–208 ms` ZeroSync prefill, while OASP still reduces **client→gateway wire bytes by `89.3%` (`264 KB` vs. `1,960–2,738 KB`, `7.4×–10.4×` smaller)** via incremental `ctx.fork` deltas and enables `ctx.hint(tool_wait)` pinning + multi-replica sticky routing (`2x8x910b` / dual Ascend+MLX).
+   - ³ At `C=4`, `t5_fix_cycles` sampled `11.7K` tokens in that single run (`42.1K` total; earlier `29.1K`-token `C=4` OASP run finished in `95.45 s` / `5.03 tasks/min`).
+
 ## Reproduction
 
 ```bash
 # 1. Start OminiX-ds4f-ascend (throughput DP2/TP4/EP8) + OminiX-API (:8088)
-DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 ./scripts/ominix-ascend-ctl.sh start throughput
+DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 ./deepseek-v41-ascend/scripts/ominix-ascend-ctl.sh start throughput
 source config/ominix-api-ascend.env && ominix-api &
 
-# 2. Run all 3 Harbor/Octos suites against OminiX-API (OASP)
+# 2. Local 8-task OASP vs. OpenAI Chat Completions A/B suite (~2 min)
+python3 deepseek-v41-ascend/scripts/bench_octos.py --api-type oasp --base-url ws://127.0.0.1:8088/v1/oasp/ws --concurrency 8
+python3 deepseek-v41-ascend/scripts/bench_octos.py --api-type openai --base-url http://127.0.0.1:8088/v1 --concurrency 8
+
+# 3. Run all 3 Harbor/Octos suites against OminiX-API (OASP)
 OASP_BASE_URL=http://<ascend-host>:8088 OCTOS_LINUX_BIN=/path/to/octos HARBOR_DIR=/path/to/harbor \
-  EFFORT=low ./scripts/bench-agent-suite.sh
+  EFFORT=low ./deepseek-v41-ascend/scripts/bench-agent-suite.sh
 ```

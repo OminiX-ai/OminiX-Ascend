@@ -16,7 +16,22 @@
 | `perf` Shared `C=32` | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | **517.5 ms** |
 | `throughput` Cold `C=1` / `C=8` | 45.27 / 210.46 tok/s | **124.38 / 658.15 tok/s** | **2.75× / 3.13×** | **49.8 / 144.0 ms** |
 | `perf` Cold `C=1` / `C=8` | 48.09 / 171.13 tok/s | **126.20 / 641.46 tok/s** | **2.62× / 3.75×** | **59.6 / 135.1 ms** |
-| `octos` 2.1.0 Coding Agent `C=8` (8 tasks) | 125.08 s (`246.5 t/s`) | **75.80 s (`418.1 t/s`)** | **1.70× tok/s** | — |
+| `octos` 2.1.0 Coding Agent `C=8` (`ominix-api` OASP WS) | 125.08 s (`246.5 t/s`) | **71.04 s (`442.4 t/s`, `-89.3%` wire)** | **1.76× wall / 1.79× tok/s** | — |
+| `octos` 2.1.0 Coding Agent `C=8` (`ominix-api` OpenAI HTTP, default CLI) | 240.17 s (`150.9 t/s`) | **115.74 s (`410.4 t/s`)** (`62.84 s` / `446.9 t/s` matched `low`) | **2.08× (`3.82×` matched)** | — |
+
+### `ominix-api` OASP WebSocket vs. OpenAI Chat Completions A/B 对比（`octos 2.1.0`, 8 Tasks, `effort=low`）
+
+原始 JSON 见 [benchmarks/octos_ab/](benchmarks/octos_ab/)，复现脚本见 [deepseek-v41-ascend/scripts/bench_octos.py](../deepseek-v41-ascend/scripts/bench_octos.py)：
+
+| 引擎 & 模式 | `ominix-api` 端点 (`:8088`) | 并发 | 通过 | Wall | Median | Tasks/min | Output Tok/s | Client→GW Wire | 说明 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `vLLM-Ascend` (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s | 104.38 s | 2.00 | 150.9 | full history | baseline |
+| `vLLM-Ascend` (`throughput`) | **OASP WS `/v1/oasp/ws`** | `C=8` | 8/8 | **125.08 s** | **65.52 s** | **3.84** | **246.5** | incremental | **OASP `1.92×` wall / `1.63×` tok/s** |
+| `vLLM-Ascend` (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s | 74.90 s | 1.67 | 117.6 | full history | baseline |
+| `vLLM-Ascend` (`perf`) | **OASP WS `/v1/oasp/ws`** | `C=4` | 8/8 | **144.59 s** | **62.59 s** | **3.32** | **219.2** | incremental | **OASP `1.99×` wall / `1.86×` tok/s** |
+| **OminiX Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (默认 CLI) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 410.4 | 2,738 KB | `octos` 在自定义 URL 剥离 `reasoning_effort` |
+| **OminiX Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | `C=8` | 8/8 | 62.84 s | 43.89 s | 7.64 | 446.9 | 1,960 KB | 单机回环吞吐持平 (`~445 t/s`, `97.3%` APC) |
+| **OminiX Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=8` | **8/8** | **71.04 s** | **51.84 s** | **6.76** | **442.4** | **264 KB (`-89.3%`)** | **`3.38×` vs vLLM OpenAI · `1.63×` vs 默认 OpenAI** |
 
 ### 全套三阶段编码智能体测试（127 Tasks，`15h 15m` 零故障，OASP，`EFFORT=low`）
 

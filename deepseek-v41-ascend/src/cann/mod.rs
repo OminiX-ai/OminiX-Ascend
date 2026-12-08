@@ -3374,10 +3374,15 @@ pub mod ops {
         )?;
         let (ws, len) = ctx.ensure_workspace(ws_size)?;
         // CANN 9.3.0.P257 `QuantSparseLightningIndexer` reads uninitialized scratch /
-        // Ascend C SysWorkspace state from `ws` during split-K (>65,536-token) Top-K merges,
-        // deterministically faulting `VMS4V2.f32` (`retCode=0x26`, `errcode:(0,0x1000,0)`)
-        // when reusing a persistent workspace buffer written by preceding ops.
-        if !ctx.use_graph_arena && !ws.is_null() && len > 0 {
+        // Ascend C SysWorkspace state from `ws` during split-K (>65,536-token, i.e. >512 blocks)
+        // Top-K merges, deterministically faulting `VMS4V2.f32` (`retCode=0x26`, `errcode:(0,0x1000,0)`)
+        // when reusing a persistent workspace buffer written by preceding ops. Gate strictly on
+        // `block_table.shape[1] > 512` so `<=65,536`-token eager prefills incur zero memset overhead.
+        if !ctx.use_graph_arena
+            && block_table.shape.get(1).copied().unwrap_or(0) > 512
+            && !ws.is_null()
+            && len > 0
+        {
             check_acl(
                 unsafe { aclrtMemsetAsync(ws, ctx.workspace_cap, 0, len as usize, ctx.stream) },
                 "aclrtMemsetAsync(qsli_workspace)",
