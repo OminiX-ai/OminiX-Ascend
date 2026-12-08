@@ -1,13 +1,11 @@
 # OminiX-Ascend
 
-OminiX-Ascend 是 [OminiX](https://github.com/OminiX) 框架在华为 Ascend NPU 上的适配与扩展，基于 llama.cpp 项目构建，为昇腾硬件提供高性能的多模态 AI 推理能力。
+OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**两套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
 
 ## 项目定位
 
-OminiX 是一个以 **ggml** 张量计算库为核心的多模态 AI 推理框架。OminiX-Ascend 作为其在 Ascend 平台上的实现，具备以下特性：
-
-- **以 ggml 为基础**：ggml 是 OminiX 的底层张量计算引擎，负责计算图的构建与执行。OminiX-Ascend 通过智能体（Agent）流水线将多种 AI 模型统一转换、优化、编译并部署为原生 C++ 推理程序，让计算任务更高效的在 Ascend NPU 上运行。
-- **以 llama.cpp 为推理入口**：llama.cpp 构建于 ggml 之上，提供完整的模型加载、推理调度和应用层接口。OminiX-Ascend 通过 llama.cpp 的工具链（`llama-cli`等）作为 C++ 推理的执行入口，用户可以直接使用这些工具完成模型推理任务。
+- **纯 Rust + Ascend C 原生引擎（`deepseek-v41-ascend/`，同步独立仓库 [OminiX-ds4f-ascend](https://github.com/OminiX-ai/OminiX-ds4f-ascend)）**：直接调用华为 CANN 9.3 C API（`libascendcl`/`libopapi`/`libhccl`）与 16 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子，**不依赖 `llama.cpp` 或 `ggml`**，面向 8× Ascend 910B1（Atlas 800T A2）提供 DeepSeek-V4.1-Flash W4A8 MoE + DSpark MTP + CPU Engram 100% 字节级确定性推理。
+- **C++ `ggml-cann` + `llama.cpp` 多模态引擎（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：基于 `ggml` 张量计算引擎与 `llama.cpp` 工具链（`llama-cli`、`llama-server`、`ominix-diffusion-cli`、`qwen_asr`、`qwen_tts`、`qwen_image_edit`），面向单卡/多卡 Ascend NPU 提供通用 LLM、图像生成、语音识别与语音合成推理。
 
 ## 架构概览
 
@@ -118,10 +116,14 @@ CANN（Compute Architecture for Neural Networks）后端是 OminiX-Ascend 的核
 
 ### 环境要求
 
-- 华为 Ascend NPU 硬件（Atlas 300T A2 / Atlas 300I Duo）
-- CANN Toolkit（8.x 版本）
-- CMake >= 3.14
-- C++ 编译器（支持 C++17）
+- **DeepSeek-V4.1-Flash 纯 Rust 引擎（`deepseek-v41-ascend/`）**：
+  - 华为 Atlas 800T A2（8× Ascend 910B1 64 GiB HBM，`>= 512 GiB` 主机内存用于 CPU Engram）
+  - Huawei CANN `9.3.0`（含 `ccec`、`ld.lld`、`libascendcl.so`、`libhccl.so`、`libopapi_transformer.so`）
+  - Rust `1.85+`（`cargo`）与 `g++`（提供 `ccec` 所需 C++ 标准库头文件）
+- **C++ `ggml-cann` / `llama.cpp` 多模态引擎（LLM / SD / ASR / TTS）**：
+  - 华为 Ascend NPU 硬件（Atlas 300T A2 / Atlas 300I Duo / Atlas 800T A2）
+  - CANN Toolkit（8.x / 9.x 版本）
+  - CMake >= 3.14、C++ 编译器（支持 C++17）
 
 ### 编译构建
 
@@ -149,13 +151,23 @@ cmake --build build --config Release -j$(nproc)
 
 ### 运行推理
 
-#### DeepSeek-V4.1-Flash 8×910B1 纯 Rust 推理服务（零 Python）
+#### DeepSeek-V4.1-Flash 8×910B1 纯 Rust 推理服务（零 Python，不依赖 `llama.cpp`/`ggml`）
 
 ```bash
 cd deepseek-v41-ascend
+export ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
+export ASCEND_OPP_PATH="${ASCEND_HOME_PATH}/opp"
+export ASCEND_AICPU_PATH="${ASCEND_HOME_PATH}"
+
+cargo test  --release --lib
 cargo build --release --bin dsv41-ascend-serve --bin dsv41-bench --bin dsv41-parity-check
 
-# 启动 throughput (DP2/TP4/EP8) 或切换至 perf (DP1/TP8/EP8)
+# 100% 字节级确定性 + DSpark K5==K0 校验（参考金标内置于 assets/golden_vllm_ref.json）
+export DSV41_MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
+export HCCL_DETERMINISTIC=true
+./target/release/dsv41-parity-check "$DSV41_MODEL_DIR" throughput --byte-exact
+
+# 启动 throughput (DP2/TP4/EP8) 或切换至 perf (DP1/TP8/EP8)（自动探测 CANN 与网卡/IP）
 ./scripts/ominix-ascend-ctl.sh start throughput
 ./scripts/ominix-ascend-ctl.sh switch perf
 ```
@@ -258,49 +270,53 @@ GGML_CANN_ACL_GRAPH=1 GGML_CANN_QUANT_BF16=on \
 
 ```
 OminiX-Ascend/
-├── deepseek-v41-ascend/        # DeepSeek-V4.1-Flash 8×910B1 纯 Rust + Ascend C 推理引擎（零 Python）
+├── deepseek-v41-ascend/        # DeepSeek-V4.1-Flash 8×910B1 纯 Rust + Ascend C 推理引擎（零 Python / 零 ggml）
+│   ├── assets/                 #   ├── 聊天模板与 golden_vllm_ref.json 字节级对齐金标
 │   ├── build.rs                #   ├── 编译期自动调用 ccec + ld.lld 构建 dav-c220-vec AIV ELF
-│   ├── kernels/                #   ├── 8 个自研 Ascend C 融合 AIV 算子（Router+Pack/Unpack+Mask/RMSNorm+Quant/EngramGate/mHC）
+│   ├── kernels/                #   ├── 16 个活跃自研 bit-exact Ascend C 融合 AIV 算子（mHC/KV/Router/QLI/Engram）
 │   ├── src/cann/               #   ├── CANN 9.3.0 C FFI / AclGraph / 双 Arena / Fractal-NZ / AIV ELF 加载
 │   ├── src/model.rs            #   ├── 40层 Sparse MLA + QLI + mHC-4 + 融合 W4A8 EP8 MoE + NUMA 绑核
-│   ├── src/dspark.rs           #   ├── 3层 DSpark MTP + K=5 Markov 零同步 AclGraph
+│   ├── src/dspark.rs           #   ├── 3层 DSpark MTP + 自适应 K=5/4/3 Markov 零同步 AclGraph
 │   ├── src/engram.rs           #   ├── 192核并行 CPU Engram + 显式 ARM64 NEON/prfm/MADV_HUGEPAGE
-│   └── scripts/                #   └── ominix-ascend-ctl.sh 裸机模式切换控制脚本
-├── ggml/                       # 统一 ggml 后端（LLM + SD + ASR 共享）
+│   └── scripts/                #   └── ominix-ascend-ctl.sh 裸机控制脚本 & bench-agent-suite.sh 3 阶段智能体评测脚本
+├── ggml/                       # 统一 ggml 后端（C++ LLM + SD + ASR + TTS 共享）
 │   └── src/ggml-cann/          #   └── CANN 后端实现（核心）
-├── src/                        # llama 核心库
+├── src/                        # llama.cpp 核心库
 │   └── models/                 #   └── 50+ 种模型架构实现
 ├── include/                    # 公共头文件
 │   ├── llama.h                 #   └── LLM API
 │   └── stable-diffusion.h      #   └── SD API
-├── tools/                      # 应用工具
+├── tools/                      # C++ 应用工具
 │   ├── cli/                    #   └── llama-cli 命令行推理
 │   ├── server/                 #   └── llama-server REST API
 │   ├── quantize/               #   └── 模型量化工具
-│   ├── ominix_diffusion/       #   └── SD 推理模块
-│   │   ├── src/                #       └── libstable-diffusion 库
-│   │   ├── cli/                #       └── ominix-diffusion-cli
-│   │   └── server/             #       └── ominix-diffusion-server
-│   ├── qwen_asr/               #   └── 语音识别
+│   ├── ominix_diffusion/       #   └── SD 图像生成模块（cli / server）
+│   ├── qwen_image_edit/        #   └── Qwen-Image 图像编辑模块
+│   ├── qwen_asr/               #   └── Qwen-ASR 语音识别
+│   ├── qwen_tts/               #   └── Qwen-TTS 语音合成
 │   └── qwen_common/            #   └── ASR/TTS 共享模块
 ├── examples/                   # 示例应用
 │   └── diffusion/              #   └── Dream LLM diffusion 示例
 ├── gguf-py/                    # Python GGUF 文件操作库
-├── docs/                       # 文档
-│   └── backend/CANN.md         #   └── CANN 后端详细文档
+├── docs/                       # 文档与评测基准
+│   ├── adr/                    #   ├── ADR-0001 ~ ADR-0005（DS4F 架构与优化决策记录）
+│   ├── benchmarks/             #   ├── 127 任务三阶段编码智能体完整报告与原始 CSV
+│   └── backend/CANN.md         #   └── ggml-cann 后端详细文档
 └── .devops/                    # Docker 配置
     └── cann.Dockerfile         #   └── CANN 构建镜像
 ```
 
 ## 相关文档
 
+- **[OminiX-ds4f-ascend 独立仓库](https://github.com/OminiX-ai/OminiX-ds4f-ascend)**（面向 DeepSeek-V4.1-Flash 8×910B1 的精简独立仓库，与 Apple Silicon `OminiX-ds4f-cluster` 对齐）
 - **[DeepSeek-V4.1-Flash 纯 Rust 8×910B1 架构设计详解](docs/deepseek_v41_architecture.md)**
-- **[ADR-0001：CANN 9.3 算子融合、自研 Ascend C (`dav-c220-vec`) 算子与 Kunpeng NEON/NUMA 优化](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)**
+- **[127 任务三阶段编码智能体完整评测报告 & 原始 CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)**
+- **架构决策记录（ADRs）：** [ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) · [ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) · [ADR-0003](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) · [ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) · [ADR-0005](docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md)
 - **[deepseek-v41-ascend Crate 使用说明](deepseek-v41-ascend/README.md)**
 - [CANN 后端详细指南](docs/backend/CANN.md)
 - [构建文档](docs/build.md)
 - [多模态支持](docs/multimodal.md)
-- [模型量化指南](docs/quantize.md)
+- [模型量化指南](tools/quantize/README.md)
 
 ## 许可证
 
