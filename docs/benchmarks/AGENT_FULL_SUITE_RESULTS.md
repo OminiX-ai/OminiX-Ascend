@@ -108,24 +108,31 @@ Controlled deterministic A/B ([scripts/bench_oasp_kv_pressure.py](../../deepseek
 | **Resumed Client→GW Wire** | `412.9 KB` | **`2.6 KB`** | **`158.8×` smaller (`-99.4%`)** |
 | **Post-`ctx.drop` KV Residency** | — | **`0` pinned / `623/623` free on DP0 & DP1** | **Zero leaks** |
 
-### B. Light / Zero KV-Pressure Coding Agent Suite (`octos 2.1.0`, 8 Tasks, `C=8`)
+### B. Real `octos 2.1.0` Concurrency Sweep (`C=1, 4, 8, 16`, Native OASP WS vs. Matched OpenAI HTTP)
 
-Self-contained 8-task `taskflow` coding suite ([scripts/bench_octos.py](../../deepseek-v41-ascend/scripts/bench_octos.py), stdlib `unittest` verification, `effort=low`, `<80K` active KV — zero KV eviction pressure):
+Self-contained `taskflow` coding suite ([scripts/bench_octos.py](../../deepseek-v41-ascend/scripts/bench_octos.py), stdlib `unittest` verification, matched `effort=low`; `8` tasks at `C=1/4/8`, `16` concurrent tasks at `C=16`):
 
-| Engine & Mode | `ominix-api` Endpoint (`:8088`) | Conc. | Pass | Suite Wall | Median Task | Tasks/min | Calls | Output Tok | Agg Out Tok/s | Client Hit / Engine APC | Client→GW Wire | Raw JSON |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **OminiX Pure-Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws` (warm)** | `C=8` | **8/8** | **68.50 s** | **41.38 s** | **7.01** | 79 | 30,465 | **444.7** | **90.6% / 97.74%** | **~264 KB (`-89%`)** | [json](octos_ab/ominix_v6_native_oasp_c8_warm.json) |
-| **OminiX Pure-Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws` (cold)** | `C=8` | **8/8** | **67.59 s** | **46.72 s** | **7.10** | **69** | 28,753 | **425.4** | **87.1% / 97.67%** | **~264 KB (`-89%`)** | [json](octos_ab/ominix_v6_native_oasp_c8.json) |
-| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (matched `low`¹) | `C=8` | 8/8 | 66.57 s | 40.86 s | 7.21 | 76 | 28,475 | 427.8 | 89.2% / 97.52% | 1,960 KB | [json](octos_ab/ominix_v6_openai_matched_c8_v2.json) |
-| **OminiX Pure-Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (default CLI²) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 91 | 47,501 | 410.4 | 85.4% / 97.60% | 2,738 KB | [json](octos_ab/ominix_v6_throughput_openai_c8.json) |
-| `vLLM-Ascend` (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s | 65.52 s | 3.84 | 72 | 30,838 | 246.5 | — / 85.4% | incremental | [json](octos_ab/vllm_throughput_oasp_c8.json) |
-| `vLLM-Ascend` (`throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI³) | `C=8` | 8/8 | 240.17 s | 104.38 s | 2.00 | 74 | 36,234 | 150.9 | — / 84.6% | full history | [json](octos_ab/vllm_throughput_openai_c8.json) |
+| Engine & Mode | `ominix-api` Endpoint (`:8088`) | Conc. | Pass | Suite Wall | Median Task | Tasks/min | Calls | Output Tok | Agg Out Tok/s | Client Hit / APC | Raw JSON |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **OminiX Pure-Rust v6** | **Native OASP WS `/v1/oasp/ws`** | **`C=1`** | **8/8** | **222.45 s** | **25.34 s** | **2.16** | 78 | 31,067 | **139.7** | **90.6% / 97.87%** | [json](octos_ab/ominix_v6_native_oasp_c1.json) |
+| **OminiX Pure-Rust v6** | OpenAI HTTP `/v1/chat/completions` (matched `low`¹) | `C=1` | 7/8 | 491.44 s | 24.82 s | 0.98 | 61 | 26,673 | 54.3 | 89.7% / 97.60% | [json](octos_ab/ominix_v6_openai_matched_c1.json) |
+| **OminiX Pure-Rust v6** | **Native OASP WS `/v1/oasp/ws`** | **`C=4`** | **8/8** | **70.60 s** | **34.25 s** | **6.80** | 73 | 26,676 | **377.8** | **89.9% / 97.62%** | [json](octos_ab/ominix_v6_native_oasp_c4.json) |
+| **OminiX Pure-Rust v6** | OpenAI HTTP `/v1/chat/completions` (matched `low`¹) | `C=4` | 8/8 | 95.80 s | 33.89 s | 5.01 | 79 | 32,145 | 335.5 | 90.9% / 97.83% | [json](octos_ab/ominix_v6_openai_matched_c4_v2.json) |
+| **OminiX Pure-Rust v6** | **Native OASP WS `/v1/oasp/ws` (warm / cold)** | **`C=8`** | **8/8** | **68.50 s / 67.59 s** | **41.38 s / 46.72 s** | **7.01 / 7.10** | 79 / **69** | 30.5K / 28.8K | **444.7 / 425.4** | **90.6% / 97.74%** | [warm](octos_ab/ominix_v6_native_oasp_c8_warm.json) · [cold](octos_ab/ominix_v6_native_oasp_c8.json) |
+| **OminiX Pure-Rust v6** | OpenAI HTTP `/v1/chat/completions` (matched `low`¹) | `C=8` | 8/8 | 58.70–66.57 s | 40.86–43.09 s | 7.21–8.18 | 76–77 | 28.5–29.7K | 427.8–506.0 | 89.2–91.0% / 97.6% | [v2](octos_ab/ominix_v6_openai_matched_c8_v2.json) · [v3](octos_ab/ominix_v6_openai_matched_c8_v3.json) |
+| **OminiX Pure-Rust v6** | OpenAI HTTP `/v1/chat/completions` (default CLI²) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 91 | 47,501 | 410.4 | 85.4% / 97.60% | [json](octos_ab/ominix_v6_throughput_openai_c8.json) |
+| **OminiX Pure-Rust v6** | **Native OASP WS `/v1/oasp/ws` (`16` agents)** | **`C=16`** | **16/16** | **79.47 s** | **51.52 s** | **12.08** | **141** | 57,020 | **717.5** | **90.3% / 97.52%** | [json](octos_ab/ominix_v6_native_oasp_c16.json) |
+| **OminiX Pure-Rust v6** | OpenAI HTTP `/v1/chat/completions` (matched `low`¹) | `C=16` | 16/16 | 98.72 s | 66.00 s | 9.72 | 155 | 65,617 | 664.7 | 88.8% / 97.62% | [json](octos_ab/ominix_v6_openai_matched_c16.json) |
+| `vLLM-Ascend` (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s | 65.52 s | 3.84 | 72 | 30,838 | 246.5 | — / 85.4% | [json](octos_ab/vllm_throughput_oasp_c8.json) |
+| `vLLM-Ascend` (`throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI³) | `C=8` | 8/8 | 240.17 s | 104.38 s | 2.00 | 74 | 36,234 | 150.9 | — / 84.6% | [json](octos_ab/vllm_throughput_openai_c8.json) |
 
 **Analysis:**
 1. **Engine speedup (`OminiX Pure-Rust v6 Native OASP` vs. `vLLM-Ascend OASP`, `C=8`, matched `effort=low`):** **`1.85×` faster wall (`67.59 s` vs. `125.08 s`), `1.80×` higher output tok/s (`444.7` vs. `246.5 tok/s`)**.
-2. **Real OASP engine-level advantage (KV-eviction pressure, Table A):** Under competing `176K`-token churn during `tool_wait`, physical HBM KV pinning preserves **`99.43%` vs. `0.00%`** cache hit — delivering **`42.98×` faster TTFT (`118.7 ms` vs. `5,101.6 ms`)** and **`8.62×` faster resumed turns (`672 ms` vs. `5,792 ms`)**, with `0` leaked pins after `ctx.drop`.
-3. **Zero-eviction loopback suite (`octos C=8`, Table B):**
-   - ¹ With strictly matched `effort=low`, native OASP (`444.7 tok/s`, `90.6%` client hit, `68.5 s`) outperforms matched OpenAI HTTP (`427.8 tok/s`, `89.2%` client hit, `66.6 s`) by `+4.0%` aggregate tok/s and `+1.4 pp` cache hit while cutting wire bytes by `-89%` on both hops (before native OASP, the proxy path was ~5% slower than matched OpenAI).
+2. **Real OASP engine-level advantage under KV-eviction pressure (Table A + `C=16` in Table B):**
+   - Under `176K`-token competing churn during `tool_wait` (Table A), physical HBM KV pinning preserves **`99.43%` vs. `0.00%`** cache hit — delivering **`42.98×` faster TTFT (`118.7 ms` vs. `5,101.6 ms`)** and **`8.62×` faster resumed turns (`672 ms` vs. `5,792 ms`)**, with `0` leaked pins after `ctx.drop`.
+   - At **`C=16` simultaneous real `octos` agents** (Table B), as active KV begins pressuring HBM, Native OASP delivers **`1.24×` faster wall (`79.47 s` vs. `98.72 s`)**, **`1.28×` faster median task (`51.52 s` vs. `66.00 s`)**, **`12.08` vs. `9.72 tasks/min`**, **`717.5` vs. `664.7 tok/s` (`+7.9%`)**, and **`90.3%` vs. `88.8%` cache hit** (minimum per-task hit `86.7%` vs. `76.0%` under OpenAI).
+3. **Low-concurrency zero-eviction regime (`C=1..8`, Table B):**
+   - ¹ With strictly matched `effort=low`, native OASP and OpenAI HTTP run at median parity (`C=1: 25.3s vs 24.8s`, `C=4: 34.3s vs 33.9s`, `C=8: 41.4s vs 40.9–43.1s`), with Native OASP ahead at `C=4` (`1.36×` wall / `377.8` vs. `335.5 tok/s`) and cutting wire bytes by `-89%` on both hops.
    - ² Stock `octos 2.1.0` strips `reasoning_effort` on custom OpenAI URLs (`!url.contains("api.deepseek.com")`), falling back to `effort=high` (`115.74 s` vs. native OASP `67.59 s`, **`1.71×` faster** out of the box).
    - ³ In the Dec 5 `vLLM-Ascend` OpenAI runs (`--model dsv41`), that same `octos` OpenAI stripping triggered `effort=high` and a `240 s` timeout on `t5_fix_cycles`; on the 7 non-timed-out tasks, per-task speed was equal (`50.8–55.4` OpenAI vs. `50.0–55.4 tok/s` OASP).
 

@@ -53,18 +53,19 @@ Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressur
 | OpenAI HTTP `/v1/chat/completions` | `5,092.5 ms` / `5,101.6 ms` | `5,792.2 ms` | `0.00%` (evicted) | `412.9 KB` | baseline |
 | **Native OASP WS `/v1/oasp/ws` + HBM Pin** | **`118.5 ms` / `118.7 ms`** | **`672.0 ms`** | **`99.43%`** (`238` blks/DP pinned) | **`2.6 KB`** | **`42.98×` TTFT · `8.62×` turn · `158.8×` less wire** |
 
-#### 2. Live `octos` (2.1.0) Coding Agent Suite (`C=8`, Zero KV-Eviction Pressure)
+#### 2. Live `octos` (2.1.0) Coding Agent Concurrency Sweep (`C=1, 4, 8, 16`)
 
-8-task `taskflow` suite ([scripts/bench_octos.py](scripts/bench_octos.py), `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
+`taskflow` suite ([scripts/bench_octos.py](scripts/bench_octos.py), matched `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
 
 | Engine & Mode | `ominix-api` Transport | Conc. | Pass | Suite Wall | Median Task | Tasks / min | Output Tok/s | Client Hit / APC | Speedup / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **Native OASP WS `/v1/oasp/ws` (warm)** | `C=8` | **8/8** | **68.50 s** (`30.5K` tok) | **41.38 s** | **7.01** | **444.7** | **90.6% / 97.74%** | **`1.80×` tok/s vs vLLM OASP · `+4.0%` tok/s & `-89%` wire vs matched OpenAI** |
-| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **Native OASP WS `/v1/oasp/ws` (cold)** | `C=8` | **8/8** | **67.59 s** (`28.8K` tok) | **46.72 s** | **7.10** | **425.4** | **87.1% / 97.67%** | **`1.85×` wall vs vLLM OASP** (`69` calls, preserved interleaved reasoning) |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=8` | 8/8 | 66.57 s (`28.5K` tok) | 40.86 s | 7.21 | 427.8 | 89.2% / 97.52% | Near parity on zero-eviction loopback; `7.4×` more wire (`1,960 KB`) |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 115.74 s (`47.5K` tok) | 60.59 s | 4.15 | 410.4 | 85.4% / 97.60% | `octos` strips `reasoning_effort` on custom URLs → `high` default (`1.71×` slower) |
-| vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s (`30.8K` tok) | 65.52 s | 3.84 | 246.5 | — / 85.4% | vLLM `effort=low` baseline |
-| vLLM-Ascend (`throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 240.17 s (`36.2K` tok) | 104.38 s | 2.00 | 150.9 | — / 84.6% | Confounded by `octos` stripping `reasoning_effort` + `t5` 240s timeout |
+| **OminiX Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws`** | **`C=1`** | **8/8** | **222.45 s** | **25.34 s** | **2.16** | **139.7** | **90.6% / 97.87%** | 100% pass (OpenAI `C=1`: 7/8, 1×300s timeout, `24.82 s` med) |
+| **OminiX Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws`** | **`C=4`** | **8/8** | **70.60 s** | **34.25 s** | **6.80** | **377.8** | **89.9% / 97.62%** | **`1.36×` wall / `+12.6%` tok/s** vs matched OpenAI (`95.80 s`, `335.5 t/s`) |
+| **OminiX Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws` (warm / cold)** | **`C=8`** | **8/8** | **68.50 / 67.59 s** | **41.38 / 46.72 s** | **7.01 / 7.10** | **444.7 / 425.4** | **90.6% / 97.74%** | **`1.85×` wall vs vLLM OASP** · median parity vs matched OpenAI (`58.7–66.6 s`) |
+| **OminiX Rust v6 (`throughput`)** | **Native OASP WS `/v1/oasp/ws` (`16` agents)** | **`C=16`** | **16/16** | **79.47 s** | **51.52 s** | **12.08** | **717.5** | **90.3% / 97.52%** | **`1.24×` wall · `1.28×` median · `+7.9%` tok/s · min hit `86.7%`** |
+| OminiX Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=16` | 16/16 | 98.72 s | 66.00 s | 9.72 | 664.7 | 88.8% / 97.62% | KV pressure drops individual tasks to `76.0%` hit (`155` vs `141` calls) |
+| OminiX Rust v6 (`throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 410.4 | 85.4% / 97.60% | `octos` strips `reasoning_effort` on custom URLs → `high` (`1.71×` slower) |
+| vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s | 65.52 s | 3.84 | 246.5 | — / 85.4% | vLLM `effort=low` baseline |
 
 ### Full 3-Stage Agent Benchmark Suite (`octos 2.1.0` + `octoscode 0.4.0-rc.1`, OASP, `EFFORT=low`)
 

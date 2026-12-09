@@ -27,9 +27,11 @@
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **KV 驱逐压测 (`2×30.4K` tok, 对齐 `low`)** | OpenAI HTTP `/v1/chat/completions` | TTFT `5,101.6 ms` · 回合 `5,792.2 ms` | `0.00%` | `412.9 KB` | 后台 `8×22K` 冲刷驱逐全部空闲 KV |
 | **KV 驱逐压测 (`2×30.4K` tok, 对齐 `low`)** | **原生 OASP WS `/v1/oasp/ws` + HBM Pin** | **TTFT `118.7 ms` · 回合 `672.0 ms`** | **`99.43%`** (`238` 块/DP) | **`2.6 KB`** | **`42.98×` TTFT · `8.62×` 回合 · `158.8×` 低流量** |
-| `octos 2.1.0` `C=8` (OminiX v6, 无驱逐) | **原生 OASP WS `/v1/oasp/ws` (warm/cold)** | **68.50 s (`444.7 t/s`) / 67.59 s (`69` calls)** | **90.6% / 97.74% APC** | **~264 KB** | **`1.85×` vs vLLM OASP · `+4.0%` tok/s & `-89%` 流量 vs 对齐 OpenAI** |
-| `octos 2.1.0` `C=8` (OminiX v6, 无驱逐) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | 66.57 s (`427.8 t/s`, `76` calls) | 89.2% / 97.52% APC | 1,960 KB | 无驱逐单机回环吞吐接近（`1.71×` 慢于默认 CLI `115.74 s`） |
-| `octos 2.1.0` `C=8` (`vLLM-Ascend`) | OASP WS `/v1/oasp/ws` (`effort=low`) | 125.08 s (`246.5 t/s`) | — / 85.4% APC | incremental | vLLM `effort=low` baseline（OpenAI `240.17 s` 受 `octos` 剥离 effort + `t5` 超时影响） |
+| `octos 2.1.0` `C=16` (`16` 并发, OminiX v6) | **原生 OASP WS `/v1/oasp/ws`** | **79.47 s (`51.52 s` med, `717.5 t/s`)** | **90.3% (最低 `86.7%`)** | **增量 delta** | **`1.24×` 耗时 · `1.28×` 中位 · `+7.9%` tok/s** |
+| `octos 2.1.0` `C=16` (`16` 并发, OminiX v6) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | 98.72 s (`66.00 s` med, `664.7 t/s`) | 88.8% (最低 `76.0%`) | 全量历史 | KV 压力导致部分任务缓存被驱逐（`155` vs `141` 次调用） |
+| `octos 2.1.0` `C=4` / `C=8` (OminiX v6) | **原生 OASP WS `/v1/oasp/ws`** | **70.60 s (`377.8 t/s`) / 68.50 s (`444.7 t/s`)** | **89.9% / 90.6%** | **~264 KB (`-89%`)** | **`C=4` `1.36×` vs OpenAI (`95.8 s`) · `C=8` `1.85×` vs vLLM OASP** |
+| `octos 2.1.0` `C=4` / `C=8` (OminiX v6) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | 95.80 s (`335.5 t/s`) / 58.7–66.6 s (`428–506 t/s`) | 90.9% / 89.2–91.0% | 1,960 KB | 低并发无驱逐下中位延迟接近 |
+| `octos 2.1.0` `C=8` (`vLLM-Ascend`) | OASP WS `/v1/oasp/ws` (`effort=low`) | 125.08 s (`246.5 t/s`) | — / 85.4% APC | incremental | vLLM `effort=low` baseline |
 
 ### 全套三阶段编码智能体测试（127 Tasks，`15h 15m` 零故障，OASP，`EFFORT=low`）
 
