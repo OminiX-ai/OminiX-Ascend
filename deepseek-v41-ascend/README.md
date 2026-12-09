@@ -42,22 +42,29 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 | **`perf` Cold `C=1`** | 48.09 | **126.20** | **2.62×** | 409.1 ms | **59.6 ms** |
 | **`perf` Cold `C=8`** | 171.13 | **641.46** | **3.75×** | 6,202.0 ms | **135.1 ms** |
 
-### Live `octos` (2.1.0) Coding Agent Suite: `ominix-api` OASP WS vs. OpenAI Chat Completions
+### Native OASP vs. `ominix-api` OpenAI Chat Completions
 
-All runs route through `ominix-api :8088` on the 8-task `taskflow` coding suite ([scripts/bench_octos.py](scripts/bench_octos.py), `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
+#### 1. Long-Context KV-Eviction Pressure (`2 × 30.4K`-tok Agents, `tool_wait` + `8 × 22K` Background Churn, Matched `effort=low`, `temp=0.0`)
 
-| Engine & Mode | `ominix-api` Transport | Conc. | Pass | Suite Wall | Median Task | Tasks / min | Output Tok/s | Client→GW Wire | Speedup |
+Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressure.py); raw JSON: [oasp_kv_pressure_30k_ab.json](../docs/benchmarks/octos_ab/oasp_kv_pressure_30k_ab.json).
+
+| Transport (`ominix-api :8088`) | Resumed TTFT (p50 / mean) | Resumed Turn Mean | KV Cache Retention | Resumed Wire | Speedup |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| OpenAI HTTP `/v1/chat/completions` | `5,092.5 ms` / `5,101.6 ms` | `5,792.2 ms` | `0.00%` (evicted) | `412.9 KB` | baseline |
+| **Native OASP WS `/v1/oasp/ws` + HBM Pin** | **`118.5 ms` / `118.7 ms`** | **`672.0 ms`** | **`99.43%`** (`238` blks/DP pinned) | **`2.6 KB`** | **`42.98×` TTFT · `8.62×` turn · `158.8×` less wire** |
+
+#### 2. Live `octos` (2.1.0) Coding Agent Suite (`C=8`, Zero KV-Eviction Pressure)
+
+8-task `taskflow` suite ([scripts/bench_octos.py](scripts/bench_octos.py), `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
+
+| Engine & Mode | `ominix-api` Transport | Conc. | Pass | Suite Wall | Median Task | Tasks / min | Output Tok/s | Client Hit / APC | Speedup / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **OASP WS `/v1/oasp/ws`** | `C=8` | **8/8** | **71.04 s** (`31.4K` tok) | **51.84 s** | **6.76** | **442.4** | **264 KB (`-89.3%`)** | **`3.38×` vs vLLM OpenAI / `1.76×` vs vLLM OASP / `1.63×` vs default OpenAI** |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=8` | 8/8 | 62.84 s (`28.1K` tok) | 43.89 s | 7.64 | 446.9 | 1,960 KB | Parity (`~445 t/s`, `97.3%` APC) on loopback; `7.4×` more wire bytes |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 115.74 s (`47.5K` tok) | 60.59 s | 4.15 | 410.4 | 2,738 KB | `octos` strips `reasoning_effort` on custom URLs → server `high` default |
-| vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` | `C=8` | 8/8 | 125.08 s (`30.8K` tok) | 65.52 s | 3.84 | 246.5 | incremental | **`1.92×` faster wall vs vLLM OpenAI** |
-| vLLM-Ascend (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s (`36.2K` tok) | 104.38 s | 2.00 | 150.9 | full history | baseline (`C=8`) |
-| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **OASP WS `/v1/oasp/ws`** | `C=4` | **8/8** | **137.00 s** (`42.1K` tok; `95.45 s` on `29.1K`) | **38.84 s** | **3.50** (`5.03`) | **307.0** | **269 KB (`-89.2%`)** | `2.10×`–`3.01×` vs vLLM `perf` OpenAI |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=4` | 8/8 | 87.29 s (`31.4K` tok) | 34.64 s | 5.50 | 359.4 | 2,068 KB | `3.29×` vs vLLM `perf` OpenAI |
-| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=4` | 8/8 | 133.73 s (`50.8K` tok) | 53.13 s | 3.59 | 379.7 | 3,208 KB | `2.15×` vs vLLM `perf` OpenAI |
-| vLLM-Ascend (`perf`) | OASP WS `/v1/oasp/ws` | `C=4` | 8/8 | 144.59 s (`31.7K` tok) | 62.59 s | 3.32 | 219.2 | incremental | **`1.99×` faster wall vs vLLM OpenAI** |
-| vLLM-Ascend (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s (`33.8K` tok) | 74.90 s | 1.67 | 117.6 | full history | baseline (`C=4`) |
+| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **Native OASP WS `/v1/oasp/ws` (warm)** | `C=8` | **8/8** | **68.50 s** (`30.5K` tok) | **41.38 s** | **7.01** | **444.7** | **90.6% / 97.74%** | **`1.80×` tok/s vs vLLM OASP · `+4.0%` tok/s & `-89%` wire vs matched OpenAI** |
+| **OminiX Rust v6 (Byte-Exact, `throughput`)** | **Native OASP WS `/v1/oasp/ws` (cold)** | `C=8` | **8/8** | **67.59 s** (`28.8K` tok) | **46.72 s** | **7.10** | **425.4** | **87.1% / 97.67%** | **`1.85×` wall vs vLLM OASP** (`69` calls, preserved interleaved reasoning) |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (matched `low`) | `C=8` | 8/8 | 66.57 s (`28.5K` tok) | 40.86 s | 7.21 | 427.8 | 89.2% / 97.52% | Near parity on zero-eviction loopback; `7.4×` more wire (`1,960 KB`) |
+| OminiX Rust v6 (Byte-Exact, `throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 115.74 s (`47.5K` tok) | 60.59 s | 4.15 | 410.4 | 85.4% / 97.60% | `octos` strips `reasoning_effort` on custom URLs → `high` default (`1.71×` slower) |
+| vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s (`30.8K` tok) | 65.52 s | 3.84 | 246.5 | — / 85.4% | vLLM `effort=low` baseline |
+| vLLM-Ascend (`throughput`) | OpenAI HTTP `/v1/chat/completions` (default CLI) | `C=8` | 8/8 | 240.17 s (`36.2K` tok) | 104.38 s | 2.00 | 150.9 | — / 84.6% | Confounded by `octos` stripping `reasoning_effort` + `t5` 240s timeout |
 
 ### Full 3-Stage Agent Benchmark Suite (`octos 2.1.0` + `octoscode 0.4.0-rc.1`, OASP, `EFFORT=low`)
 

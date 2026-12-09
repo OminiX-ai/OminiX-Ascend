@@ -118,6 +118,11 @@ impl Template {
         t.render(ctx).map_err(|e| format!("rendering the chat: {e}"))
     }
 
+    /// Render only the prompt with `add_generation_prompt=true` (avoids rendering twice on hot path).
+    pub fn render_prompt(&self, req: &ChatRequest) -> Result<String, String> {
+        self.render_with(&req.messages, req.tools.as_ref(), req.thinking, req.effort.as_ref(), true)
+    }
+
     /// The whole prompt and its stable part (`Rendered`).
     pub fn render(&self, req: &ChatRequest) -> Result<Rendered, String> {
         let text = self.render_with(&req.messages, req.tools.as_ref(), req.thinking, req.effort.as_ref(), true)?;

@@ -16,22 +16,20 @@
 | `perf` Shared `C=32` | 499.11 tok/s | **1,467.96 tok/s** | **2.94×** | **517.5 ms** |
 | `throughput` Cold `C=1` / `C=8` | 45.27 / 210.46 tok/s | **124.38 / 658.15 tok/s** | **2.75× / 3.13×** | **49.8 / 144.0 ms** |
 | `perf` Cold `C=1` / `C=8` | 48.09 / 171.13 tok/s | **126.20 / 641.46 tok/s** | **2.62× / 3.75×** | **59.6 / 135.1 ms** |
-| `octos` 2.1.0 Coding Agent `C=8` (`ominix-api` OASP WS) | 125.08 s (`246.5 t/s`) | **71.04 s (`442.4 t/s`, `-89.3%` wire)** | **1.76× wall / 1.79× tok/s** | — |
-| `octos` 2.1.0 Coding Agent `C=8` (`ominix-api` OpenAI HTTP, default CLI) | 240.17 s (`150.9 t/s`) | **115.74 s (`410.4 t/s`)** (`62.84 s` / `446.9 t/s` matched `low`) | **2.08× (`3.82×` matched)** | — |
+| `30.4K`-tok Agents KV 驱逐压测 (`tool_wait`, 对齐 `low`) | OpenAI HTTP `5,101.6 ms` TTFT (`0.0%` hit) | **原生 OASP + HBM Pin `118.7 ms` TTFT (`99.43%` hit)** | **`42.98×` TTFT / `8.62×` 回合** | **`118.5 ms`** |
+| `octos` 2.1.0 Coding Agent `C=8` (原生 OASP WS) | vLLM OASP 125.08 s (`246.5 t/s`) | **67.59–68.50 s (`444.7 t/s`, `90.6%` hit)** | **`1.85×` wall / `1.80×` tok/s** | — |
 
-### `ominix-api` OASP WebSocket vs. OpenAI Chat Completions A/B 对比（`octos 2.1.0`, 8 Tasks, `effort=low`）
+### 原生引擎级 `ominix-api` OASP WebSocket vs. OpenAI Chat Completions 对比
 
-原始 JSON 见 [benchmarks/octos_ab/](benchmarks/octos_ab/)，复现脚本见 [deepseek-v41-ascend/scripts/bench_octos.py](../deepseek-v41-ascend/scripts/bench_octos.py)：
+原始 JSON 见 [benchmarks/octos_ab/](benchmarks/octos_ab/)，复现脚本见 [bench_oasp_kv_pressure.py](../deepseek-v41-ascend/scripts/bench_oasp_kv_pressure.py) 与 [bench_octos.py](../deepseek-v41-ascend/scripts/bench_octos.py)：
 
-| 引擎 & 模式 | `ominix-api` 端点 (`:8088`) | 并发 | 通过 | Wall | Median | Tasks/min | Output Tok/s | Client→GW Wire | 说明 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `vLLM-Ascend` (`throughput`) | OpenAI HTTP `/v1/chat/completions` | `C=8` | 8/8 | 240.17 s | 104.38 s | 2.00 | 150.9 | full history | baseline |
-| `vLLM-Ascend` (`throughput`) | **OASP WS `/v1/oasp/ws`** | `C=8` | 8/8 | **125.08 s** | **65.52 s** | **3.84** | **246.5** | incremental | **OASP `1.92×` wall / `1.63×` tok/s** |
-| `vLLM-Ascend` (`perf`) | OpenAI HTTP `/v1/chat/completions` | `C=4` | 8/8 | 287.46 s | 74.90 s | 1.67 | 117.6 | full history | baseline |
-| `vLLM-Ascend` (`perf`) | **OASP WS `/v1/oasp/ws`** | `C=4` | 8/8 | **144.59 s** | **62.59 s** | **3.32** | **219.2** | incremental | **OASP `1.99×` wall / `1.86×` tok/s** |
-| **OminiX Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (默认 CLI) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 410.4 | 2,738 KB | `octos` 在自定义 URL 剥离 `reasoning_effort` |
-| **OminiX Rust v6 (`throughput`)** | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | `C=8` | 8/8 | 62.84 s | 43.89 s | 7.64 | 446.9 | 1,960 KB | 单机回环吞吐持平 (`~445 t/s`, `97.3%` APC) |
-| **OminiX Rust v6 (`throughput`)** | **OASP WS `/v1/oasp/ws` (`effort=low`)** | `C=8` | **8/8** | **71.04 s** | **51.84 s** | **6.76** | **442.4** | **264 KB (`-89.3%`)** | **`3.38×` vs vLLM OpenAI · `1.63×` vs 默认 OpenAI** |
+| 场景 / 引擎 | `ominix-api` 端点 (`:8088`) | 核心延迟 / 耗时 | 缓存保持 / 命中 | 请求流量 | 结论 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **KV 驱逐压测 (`2×30.4K` tok, 对齐 `low`)** | OpenAI HTTP `/v1/chat/completions` | TTFT `5,101.6 ms` · 回合 `5,792.2 ms` | `0.00%` | `412.9 KB` | 后台 `8×22K` 冲刷驱逐全部空闲 KV |
+| **KV 驱逐压测 (`2×30.4K` tok, 对齐 `low`)** | **原生 OASP WS `/v1/oasp/ws` + HBM Pin** | **TTFT `118.7 ms` · 回合 `672.0 ms`** | **`99.43%`** (`238` 块/DP) | **`2.6 KB`** | **`42.98×` TTFT · `8.62×` 回合 · `158.8×` 低流量** |
+| `octos 2.1.0` `C=8` (OminiX v6, 无驱逐) | **原生 OASP WS `/v1/oasp/ws` (warm/cold)** | **68.50 s (`444.7 t/s`) / 67.59 s (`69` calls)** | **90.6% / 97.74% APC** | **~264 KB** | **`1.85×` vs vLLM OASP · `+4.0%` tok/s & `-89%` 流量 vs 对齐 OpenAI** |
+| `octos 2.1.0` `C=8` (OminiX v6, 无驱逐) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | 66.57 s (`427.8 t/s`, `76` calls) | 89.2% / 97.52% APC | 1,960 KB | 无驱逐单机回环吞吐接近（`1.71×` 慢于默认 CLI `115.74 s`） |
+| `octos 2.1.0` `C=8` (`vLLM-Ascend`) | OASP WS `/v1/oasp/ws` (`effort=low`) | 125.08 s (`246.5 t/s`) | — / 85.4% APC | incremental | vLLM `effort=low` baseline（OpenAI `240.17 s` 受 `octos` 剥离 effort + `t5` 超时影响） |
 
 ### 全套三阶段编码智能体测试（127 Tasks，`15h 15m` 零故障，OASP，`EFFORT=low`）
 

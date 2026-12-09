@@ -5,8 +5,8 @@ use crate::model::{DeepSeekV41Engine, StepBatch};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -47,6 +47,7 @@ pub enum StreamEvent {
         completion_tokens: usize,
         reasoning_tokens: usize,
         cached_prompt_tokens: usize,
+        dp_idx: usize,
     },
     Error(String),
 }
@@ -56,6 +57,61 @@ pub struct GenerateRequest {
     pub thinking: bool,
     pub sampling: SamplingParams,
     pub tx: mpsc::UnboundedSender<StreamEvent>,
+    /// Prefill & seal 256-token APC chunks only (0 decode tokens, `finish_reason="warm"`).
+    pub warm_only: bool,
+    /// Optional sticky DP replica preference (from OASP `parent_ctx_id`).
+    pub preferred_dp: Option<usize>,
+    /// Optional OASP `ctx_id` to pin in `PrefixBlockManager` upon completion.
+    pub pin_ctx_id: Option<String>,
+    /// Optional pin TTL in milliseconds (used with `pin_ctx_id`).
+    pub pin_ttl_ms: Option<u64>,
+    /// Optional superseded parent `ctx_id` to unpin immediately on arrival.
+    pub unpin_ctx_id: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PinResult {
+    pub ok: bool,
+    pub dp_idx: usize,
+    pub pinned_tokens: usize,
+    pub pinned_swa_blocks: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct DpKvStats {
+    pub dp_idx: usize,
+    pub usable_blocks: usize,
+    pub free_swa_blocks: usize,
+    pub free_c2_blocks: usize,
+    pub pinned_contexts: usize,
+    pub pinned_swa_blocks: usize,
+    pub apc_chunks: usize,
+    pub active_seqs: usize,
+    pub waiting_seqs: usize,
+    pub prefix_cache_queries: u64,
+    pub prefix_cache_hits: u64,
+}
+
+enum SchedulerControl {
+    PinCtx {
+        ctx_id: String,
+        prompt_ids: Vec<i32>,
+        preferred_dp: Option<usize>,
+        ttl_ms: u64,
+        reply: oneshot::Sender<PinResult>,
+    },
+    UnpinCtx {
+        ctx_id: String,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    KvStats {
+        reply: oneshot::Sender<Vec<DpKvStats>>,
+    },
+}
+
+enum InboxItem {
+    Generate(GenerateRequest),
+    Control(SchedulerControl),
 }
 
 /// Prometheus-compatible live metrics (zero-lock atomics).
@@ -73,6 +129,10 @@ pub struct EngineMetrics {
     pub spec_accepted_tokens_total: AtomicU64,
     pub spec_draft_tokens_total: AtomicU64,
     pub kv_preemptions_total: AtomicU64,
+    pub pinned_kv_blocks: AtomicUsize,
+    pub pinned_contexts: AtomicUsize,
+    pub oasp_warm_requests_total: AtomicU64,
+    pub oasp_pin_requests_total: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -89,6 +149,10 @@ impl EngineMetrics {
         let spec_acc = self.spec_accepted_tokens_total.load(Ordering::Relaxed);
         let spec_draft = self.spec_draft_tokens_total.load(Ordering::Relaxed);
         let kv_preempts = self.kv_preemptions_total.load(Ordering::Relaxed);
+        let pinned_blocks = self.pinned_kv_blocks.load(Ordering::Relaxed);
+        let pinned_ctxs = self.pinned_contexts.load(Ordering::Relaxed);
+        let warm_reqs = self.oasp_warm_requests_total.load(Ordering::Relaxed);
+        let pin_reqs = self.oasp_pin_requests_total.load(Ordering::Relaxed);
         let avg_acc = if spec_steps > 0 {
             spec_acc as f64 / spec_steps as f64
         } else {
@@ -120,7 +184,15 @@ impl EngineMetrics {
              # TYPE ominix:spec_avg_accept_tokens gauge\n\
              ominix:spec_avg_accept_tokens{{model_name=\"{model_name}\"}} {avg_acc:.3}\n\
              # TYPE ominix:kv_preemptions_total counter\n\
-             ominix:kv_preemptions_total{{model_name=\"{model_name}\"}} {kv_preempts}\n"
+             ominix:kv_preemptions_total{{model_name=\"{model_name}\"}} {kv_preempts}\n\
+             # TYPE ominix:pinned_kv_blocks gauge\n\
+             ominix:pinned_kv_blocks{{model_name=\"{model_name}\"}} {pinned_blocks}\n\
+             # TYPE ominix:pinned_contexts gauge\n\
+             ominix:pinned_contexts{{model_name=\"{model_name}\"}} {pinned_ctxs}\n\
+             # TYPE ominix:oasp_warm_requests_total counter\n\
+             ominix:oasp_warm_requests_total{{model_name=\"{model_name}\"}} {warm_reqs}\n\
+             # TYPE ominix:oasp_pin_requests_total counter\n\
+             ominix:oasp_pin_requests_total{{model_name=\"{model_name}\"}} {pin_reqs}\n"
         )
     }
 }
@@ -283,6 +355,10 @@ struct ActiveSeq {
     emitted_tail: String,
     /// Pending DSpark speculative draft tokens (`len == k_draft` when verify-ready, empty otherwise).
     draft_tokens: Vec<i32>,
+    dp_idx: usize,
+    warm_only: bool,
+    pin_ctx_id: Option<String>,
+    pin_ttl_ms: Option<u64>,
     tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
@@ -313,6 +389,7 @@ fn flush_deferred_emit(seq: &mut ActiveSeq, ev: DeferredEmit, tokens: &Tokens) -
             completion_tokens: seq.generated_tokens,
             reasoning_tokens: seq.reasoning_tokens,
             cached_prompt_tokens: seq.cached_prompt_tokens,
+            dp_idx: seq.dp_idx,
         });
         return true;
     }
@@ -353,6 +430,7 @@ fn flush_deferred_emit(seq: &mut ActiveSeq, ev: DeferredEmit, tokens: &Tokens) -
             completion_tokens: seq.generated_tokens,
             reasoning_tokens: seq.reasoning_tokens,
             cached_prompt_tokens: seq.cached_prompt_tokens,
+            dp_idx: seq.dp_idx,
         });
         return true;
     }
@@ -387,6 +465,7 @@ fn emit_token_to_seq(
             completion_tokens: seq.generated_tokens,
             reasoning_tokens: seq.reasoning_tokens,
             cached_prompt_tokens: seq.cached_prompt_tokens,
+            dp_idx: seq.dp_idx,
         });
         return true;
     }
@@ -445,6 +524,7 @@ fn emit_token_to_seq(
             completion_tokens: seq.generated_tokens,
             reasoning_tokens: seq.reasoning_tokens,
             cached_prompt_tokens: seq.cached_prompt_tokens,
+            dp_idx: seq.dp_idx,
         });
         return true;
     }
@@ -467,6 +547,7 @@ fn finish_seq_with_reason(seq: &mut ActiveSeq, reason: &str) {
         completion_tokens: seq.generated_tokens,
         reasoning_tokens: seq.reasoning_tokens,
         cached_prompt_tokens: seq.cached_prompt_tokens,
+        dp_idx: seq.dp_idx,
     });
 }
 
@@ -502,6 +583,7 @@ enum SchedBatch {
 }
 
 struct DpReplicaState {
+    dp_idx: usize,
     blk_mgr: PrefixBlockManager,
     free_seq_slots: VecDeque<usize>,
     waiting: VecDeque<WaitingItem>,
@@ -515,11 +597,16 @@ struct DpReplicaState {
 
 impl DpReplicaState {
     fn new(num_blocks: usize, max_seqs: usize) -> Self {
+        Self::new_with_dp(0, num_blocks, max_seqs)
+    }
+
+    fn new_with_dp(dp_idx: usize, num_blocks: usize, max_seqs: usize) -> Self {
         let mut free_seq_slots = VecDeque::with_capacity(max_seqs);
         for s in 0..max_seqs {
             free_seq_slots.push_back(s);
         }
         Self {
+            dp_idx,
             blk_mgr: PrefixBlockManager::new(num_blocks),
             free_seq_slots,
             waiting: VecDeque::new(),
@@ -563,6 +650,10 @@ impl DpReplicaState {
     }
 
     fn admit_waiting(&mut self, max_seqs_per_dp: usize) {
+        let now = Instant::now();
+        if self.blk_mgr.expire_pins(now) > 0 {
+            self.admit_blocked_by_kv = false;
+        }
         let mut dropped_front = false;
         while let Some(front) = self.waiting.front() {
             if front.tx().is_closed() {
@@ -584,7 +675,49 @@ impl DpReplicaState {
                 self.waiting.pop_front();
                 continue;
             }
-            let ids_len = self.waiting.front().unwrap().ids().len();
+            // Fast-path for OASP `warm_only` when every full 256-token chunk is already in APC:
+            // zero NPU compute — pin immediately and complete in <50 µs!
+            if let Some(WaitingItem::New(req)) = self.waiting.front() {
+                if req.warm_only {
+                    let align_len = (req.prompt_ids.len() / 256) * 256;
+                    let cached_full = if align_len == 0 {
+                        0
+                    } else {
+                        // probe_prefix_hit_tokens checks up to (len-1)/256, so pass align_len+1
+                        // or check full chunks directly via a quick probe.
+                        let mut probe = req.prompt_ids[..align_len].to_vec();
+                        probe.push(0);
+                        self.blk_mgr.probe_prefix_hit_tokens(&probe)
+                    };
+                    if align_len == 0 || cached_full >= align_len {
+                        let WaitingItem::New(req) = self.waiting.pop_front().unwrap() else { unreachable!() };
+                        if let (Some(cid), Some(ttl)) = (req.pin_ctx_id, req.pin_ttl_ms) {
+                            if ttl > 0 && align_len > 0 {
+                                self.blk_mgr.pin_prefix(
+                                    cid,
+                                    &req.prompt_ids[..align_len],
+                                    Duration::from_millis(ttl),
+                                    now,
+                                );
+                            }
+                        }
+                        let _ = req.tx.send(StreamEvent::Done {
+                            finish_reason: "warm".to_string(),
+                            prompt_tokens: req.prompt_ids.len(),
+                            completion_tokens: 0,
+                            reasoning_tokens: 0,
+                            cached_prompt_tokens: cached_full,
+                            dp_idx: self.dp_idx,
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            let ids_len = match self.waiting.front().unwrap() {
+                WaitingItem::New(r) if r.warm_only => (r.prompt_ids.len() / 256) * 256,
+                other => other.ids().len(),
+            };
             let need_swa = (ids_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             let need_c2 = ((ids_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
 
@@ -608,6 +741,14 @@ impl DpReplicaState {
 
             // Leave decode headroom when admitting a 2nd+ concurrent sequence to avoid immediate thrash-preemption
             let (headroom_swa, headroom_c2) = if self.active.is_empty() { (0, 0) } else { (4, 2) };
+            while !self.active.is_empty()
+                && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c2_blocks() < headroom_c2)
+            {
+                if !self.blk_mgr.evict_oldest_pin() {
+                    break;
+                }
+            }
             if !self.active.is_empty()
                 && (self.blk_mgr.free_swa_blocks() < headroom_swa
                     || self.blk_mgr.free_c2_blocks() < headroom_c2)
@@ -616,7 +757,13 @@ impl DpReplicaState {
                 break;
             }
 
-            let Some(item) = self.waiting.pop_front() else { break };
+            let Some(mut item) = self.waiting.pop_front() else { break };
+            if let WaitingItem::New(ref mut req) = item {
+                if req.warm_only {
+                    let align_len = (req.prompt_ids.len() / 256) * 256;
+                    req.prompt_ids.truncate(align_len);
+                }
+            }
             let Some(seq_slot) = self.free_seq_slots.pop_front() else {
                 self.waiting.push_front(item);
                 break;
@@ -631,6 +778,9 @@ impl DpReplicaState {
                 match self.blk_mgr.alloc_swa_block() {
                     Ok(b) => swa_blocks.push(b),
                     Err(_) => {
+                        if self.blk_mgr.evict_oldest_pin() {
+                            continue;
+                        }
                         alloc_ok = false;
                         break;
                     }
@@ -640,17 +790,23 @@ impl DpReplicaState {
                 match self.blk_mgr.alloc_c2_block() {
                     Ok(b) => c2_blocks.push(b),
                     Err(_) => {
+                        if self.blk_mgr.evict_oldest_pin() {
+                            continue;
+                        }
                         alloc_ok = false;
                         break;
                     }
                 }
             }
-            if alloc_ok
+            while alloc_ok
                 && !self.active.is_empty()
                 && (self.blk_mgr.free_swa_blocks() < headroom_swa
                     || self.blk_mgr.free_c2_blocks() < headroom_c2)
             {
-                alloc_ok = false;
+                if !self.blk_mgr.evict_oldest_pin() {
+                    alloc_ok = false;
+                    break;
+                }
             }
             if !alloc_ok {
                 self.blk_mgr.free_sequence_blocks(&swa_blocks, &c2_blocks);
@@ -690,6 +846,10 @@ impl DpReplicaState {
                         reasoning_tokens: 0,
                         emitted_tail: String::new(),
                         draft_tokens: Vec::new(),
+                        dp_idx: self.dp_idx,
+                        warm_only: req.warm_only,
+                        pin_ctx_id: req.pin_ctx_id,
+                        pin_ttl_ms: req.pin_ttl_ms,
                         tx: req.tx,
                     });
                 }
@@ -738,6 +898,9 @@ impl DpReplicaState {
                     match self.blk_mgr.alloc_swa_block() {
                         Ok(blk) => self.active[idx].swa_blocks.push(blk),
                         Err(_) => {
+                            if self.blk_mgr.evict_oldest_pin() {
+                                continue;
+                            }
                             oom = true;
                             break;
                         }
@@ -747,6 +910,9 @@ impl DpReplicaState {
                     match self.blk_mgr.alloc_c2_block() {
                         Ok(blk) => self.active[idx].c2_blocks.push(blk),
                         Err(_) => {
+                            if self.blk_mgr.evict_oldest_pin() {
+                                continue;
+                            }
                             oom = true;
                             break;
                         }
@@ -1015,7 +1181,7 @@ impl DpReplicaState {
             swa_block_tables.push(seq.swa_blocks.clone());
             c2_block_tables.push(seq.c2_blocks.clone());
 
-            let produces_token = end == seq.all_ids.len();
+            let produces_token = end == seq.all_ids.len() && !seq.warm_only;
             if produces_token {
                 logit_token_indices.push(token_ids.len() - 1);
                 if seq.sampling.top_logprobs > need_top_lp {
@@ -1059,7 +1225,7 @@ pub struct ContinuousScheduler {
     pub metrics: Arc<EngineMetrics>,
     pub tokens: Arc<Tokens>,
     pub dp_size: usize,
-    inbox: Arc<(Mutex<(Vec<GenerateRequest>, bool)>, Condvar)>,
+    inbox: Arc<(Mutex<(Vec<InboxItem>, bool)>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1073,7 +1239,7 @@ impl ContinuousScheduler {
     ) -> Self {
         let dp_size = engine.mode.dp_size();
         let metrics = Arc::new(EngineMetrics::default());
-        let inbox = Arc::new((Mutex::new((Vec::<GenerateRequest>::new(), false)), Condvar::new()));
+        let inbox = Arc::new((Mutex::new((Vec::<InboxItem>::new(), false)), Condvar::new()));
 
         let m_c = Arc::clone(&metrics);
         let t_c = Arc::clone(&tokens);
@@ -1106,9 +1272,67 @@ impl ContinuousScheduler {
     }
 
     pub fn submit(&self, req: GenerateRequest) {
+        if req.warm_only {
+            self.metrics
+                .oasp_warm_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut g = self.inbox.0.lock().unwrap();
-        g.0.push(req);
+        g.0.push(InboxItem::Generate(req));
         self.inbox.1.notify_one();
+    }
+
+    pub async fn pin_ctx(
+        &self,
+        ctx_id: String,
+        prompt_ids: Vec<i32>,
+        preferred_dp: Option<usize>,
+        ttl_ms: u64,
+    ) -> PinResult {
+        self.metrics
+            .oasp_pin_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::PinCtx {
+                ctx_id,
+                prompt_ids,
+                preferred_dp,
+                ttl_ms,
+                reply: tx,
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await.unwrap_or(PinResult {
+            ok: false,
+            dp_idx: 0,
+            pinned_tokens: 0,
+            pinned_swa_blocks: 0,
+        })
+    }
+
+    pub async fn unpin_ctx(&self, ctx_id: String) -> bool {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::UnpinCtx {
+                ctx_id,
+                reply: Some(tx),
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await.unwrap_or(false)
+    }
+
+    pub async fn kv_stats(&self) -> Vec<DpKvStats> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::KvStats { reply: tx }));
+            self.inbox.1.notify_one();
+        }
+        rx.await.unwrap_or_default()
     }
 }
 
@@ -1129,7 +1353,7 @@ fn scheduler_loop(
     engine: Arc<DeepSeekV41Engine>,
     tokens: Arc<Tokens>,
     metrics: Arc<EngineMetrics>,
-    inbox: Arc<(Mutex<(Vec<GenerateRequest>, bool)>, Condvar)>,
+    inbox: Arc<(Mutex<(Vec<InboxItem>, bool)>, Condvar)>,
     max_seqs_per_dp: usize,
     max_batched_tokens_per_dp: usize,
     max_spec_k: usize,
@@ -1138,15 +1362,15 @@ fn scheduler_loop(
     let use_dspark = engine.load_mtp && max_spec_k > 0;
     let enable_verify_coalesce = std::env::var_os("DSV41_DISABLE_VERIFY_COALESCE").is_none();
     let mut replicas: Vec<DpReplicaState> = (0..dp_size)
-        .map(|_| DpReplicaState::new(engine.num_kv_blocks, engine.max_seqs))
+        .map(|dp| DpReplicaState::new_with_dp(dp, engine.num_kv_blocks, engine.max_seqs))
         .collect();
 
     loop {
-        // 1. Drain incoming requests (block only when ALL replicas are completely idle!)
+        // 1. Drain incoming requests & OASP control commands (block only when ALL replicas idle)
         let any_busy = replicas
             .iter()
             .any(|r| !r.active.is_empty() || !r.waiting.is_empty());
-        let new_reqs = {
+        let incoming = {
             let mut g = inbox.0.lock().unwrap();
             if !any_busy {
                 metrics.requests_running.store(0, Ordering::Relaxed);
@@ -1161,45 +1385,152 @@ fn scheduler_loop(
             std::mem::take(&mut g.0)
         };
 
-        // Prune disconnected clients BEFORE DP load-balancing so dead requests never skew routing or hold KV blocks!
+        // Prune disconnected clients & expire stale KV pins BEFORE DP load-balancing!
+        let now = Instant::now();
         for rep in &mut replicas {
             rep.prune_disconnected();
+            if rep.blk_mgr.expire_pins(now) > 0 {
+                rep.admit_blocked_by_kv = false;
+            }
         }
 
-        // Strictly balanced DP routing (tie-break by prefix cache affinity so DP0/DP1 NEVER skew!)
+        let mut new_reqs = Vec::new();
+        for item in incoming {
+            match item {
+                InboxItem::Generate(req) => new_reqs.push(req),
+                InboxItem::Control(ctrl) => match ctrl {
+                    SchedulerControl::PinCtx {
+                        ctx_id,
+                        prompt_ids,
+                        preferred_dp,
+                        ttl_ms,
+                        reply,
+                    } => {
+                        let target_dp = if let Some(dp) = preferred_dp.filter(|&d| d < dp_size) {
+                            dp
+                        } else {
+                            // Pick DP with deepest APC residency for this prefix
+                            (0..dp_size)
+                                .max_by_key(|&d| replicas[d].blk_mgr.probe_prefix_hit_tokens(&prompt_ids))
+                                .unwrap_or(0)
+                        };
+                        let (pinned_tokens, pinned_swa_blocks) = replicas[target_dp]
+                            .blk_mgr
+                            .pin_prefix(ctx_id, &prompt_ids, Duration::from_millis(ttl_ms), now);
+                        let _ = reply.send(PinResult {
+                            ok: pinned_tokens > 0,
+                            dp_idx: target_dp,
+                            pinned_tokens,
+                            pinned_swa_blocks,
+                        });
+                    }
+                    SchedulerControl::UnpinCtx { ctx_id, reply } => {
+                        let mut removed = false;
+                        for rep in &mut replicas {
+                            if rep.blk_mgr.unpin_ctx(&ctx_id) {
+                                rep.admit_blocked_by_kv = false;
+                                removed = true;
+                            }
+                        }
+                        if let Some(r) = reply {
+                            let _ = r.send(removed);
+                        }
+                    }
+                    SchedulerControl::KvStats { reply } => {
+                        let stats: Vec<DpKvStats> = replicas
+                            .iter()
+                            .enumerate()
+                            .map(|(dp, rep)| DpKvStats {
+                                dp_idx: dp,
+                                usable_blocks: rep.blk_mgr.usable_blocks(),
+                                free_swa_blocks: rep.blk_mgr.free_swa_blocks(),
+                                free_c2_blocks: rep.blk_mgr.free_c2_blocks(),
+                                pinned_contexts: rep.blk_mgr.pinned_context_count(),
+                                pinned_swa_blocks: rep.blk_mgr.pinned_swa_block_count(),
+                                apc_chunks: rep.blk_mgr.apc_chunk_count(),
+                                active_seqs: rep.active.len(),
+                                waiting_seqs: rep.waiting.len(),
+                                prefix_cache_queries: rep.blk_mgr.prefix_cache_queries,
+                                prefix_cache_hits: rep.blk_mgr.prefix_cache_hits,
+                            })
+                            .collect();
+                        let _ = reply.send(stats);
+                    }
+                },
+            }
+        }
+
+        // Deep-prefix-aware + OASP sticky DP routing (prevents DP0<->DP1 KV bounce while keeping load balanced!)
         for req in new_reqs {
             if req.tx.is_closed() {
                 continue;
             }
+            if let Some(ref old_cid) = req.unpin_ctx_id {
+                for rep in &mut replicas {
+                    if rep.blk_mgr.unpin_ctx(old_cid) {
+                        rep.admit_blocked_by_kv = false;
+                    }
+                }
+            }
             let target_dp = if dp_size == 1 {
                 0
             } else {
-                let h0 = if req.prompt_ids.len() >= 256 {
-                    Some(PrefixBlockManager::hash_256(0, &req.prompt_ids[..256]))
-                } else {
-                    None
-                };
                 let loads: Vec<usize> = replicas
                     .iter()
                     .map(|r| r.active.len() + r.waiting.len())
                     .collect();
                 let min_load = *loads.iter().min().unwrap();
-                let mut best = loads.iter().position(|&l| l == min_load).unwrap();
-                if let Some(h) = h0 {
-                    for (d, rep) in replicas.iter().enumerate() {
-                        if rep.known_prefix_hashes.contains_key(&h) && loads[d] == min_load {
-                            best = d;
-                            break;
-                        }
+                let hits: Vec<usize> = replicas
+                    .iter()
+                    .map(|r| r.blk_mgr.probe_prefix_hit_tokens(&req.prompt_ids))
+                    .collect();
+                let max_hit = *hits.iter().max().unwrap();
+                let min_hit = *hits.iter().min().unwrap();
+
+                if let Some(pref) = req.preferred_dp.filter(|&d| d < dp_size) {
+                    // Explicit OASP sticky DP affinity: honor when within +2 load of min and not cache-worse
+                    if loads[pref] <= min_load + 2 && hits[pref] + 512 >= max_hit {
+                        pref
+                    } else if max_hit >= min_hit + 512 {
+                        (0..dp_size)
+                            .filter(|&d| loads[d] <= min_load + 2)
+                            .max_by_key(|&d| (hits[d], usize::MAX - loads[d]))
+                            .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
+                    } else {
+                        loads.iter().position(|&l| l == min_load).unwrap()
                     }
+                } else if max_hit >= min_hit + 512 {
+                    // Deep KV prefix affinity: keep multi-turn conversations on their cached DP!
+                    (0..dp_size)
+                        .filter(|&d| loads[d] <= min_load + 2)
+                        .max_by_key(|&d| (hits[d], usize::MAX - loads[d]))
+                        .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
+                } else {
+                    // Equal prefix hits across DPs -> strict load balance
+                    loads.iter().position(|&l| l == min_load).unwrap()
                 }
-                best
             };
             if replicas[target_dp].waiting.is_empty() {
                 replicas[target_dp].admit_blocked_by_kv = false;
             }
             replicas[target_dp].waiting.push_back(WaitingItem::New(req));
         }
+
+        // Update live OASP pin metrics
+        let total_pinned_blocks: usize = replicas
+            .iter()
+            .map(|r| r.blk_mgr.pinned_swa_block_count())
+            .sum();
+        let total_pinned_ctxs: usize = replicas
+            .iter()
+            .map(|r| r.blk_mgr.pinned_context_count())
+            .sum();
+        metrics
+            .pinned_kv_blocks
+            .store(total_pinned_blocks, Ordering::Relaxed);
+        metrics
+            .pinned_contexts
+            .store(total_pinned_ctxs, Ordering::Relaxed);
 
         // 2. Admit waiting requests on each DP replica.
         //    1-step speculative verify coalescing (ADR-0004 #2): if ALL currently active sequences
@@ -1382,6 +1713,19 @@ fn scheduler_loop(
                             apc_pending.push(seq_idx);
                         }
 
+                        if seq.warm_only && seq.computed_len >= seq.all_ids.len() {
+                            let _ = seq.tx.send(StreamEvent::Done {
+                                finish_reason: "warm".to_string(),
+                                prompt_tokens: seq.prompt_len,
+                                completion_tokens: 0,
+                                reasoning_tokens: 0,
+                                cached_prompt_tokens: seq.cached_prompt_tokens,
+                                dp_idx: seq.dp_idx,
+                            });
+                            finished_flags[seq_idx] = true;
+                            continue;
+                        }
+
                         if out.ran_graphed && e_idx < ctx_swa_slots.len() && new_computed_len > 0 {
                             let pos = new_computed_len - 1;
                             let bid = seq.swa_blocks[pos / KV_BLOCK_SIZE];
@@ -1543,6 +1887,19 @@ fn scheduler_loop(
                             apc_pending.push(seq_idx);
                         }
 
+                        if seq.warm_only && seq.computed_len >= seq.all_ids.len() {
+                            let _ = seq.tx.send(StreamEvent::Done {
+                                finish_reason: "warm".to_string(),
+                                prompt_tokens: seq.prompt_len,
+                                completion_tokens: 0,
+                                reasoning_tokens: 0,
+                                cached_prompt_tokens: seq.cached_prompt_tokens,
+                                dp_idx: seq.dp_idx,
+                            });
+                            finished_flags[seq_idx] = true;
+                            continue;
+                        }
+
                         if !done {
                             if out.ran_graphed {
                                 for j in 0..accepted {
@@ -1590,7 +1947,9 @@ fn scheduler_loop(
                         .iter()
                         .enumerate()
                         .filter(|&(idx, s)| {
-                            !dp_finished[dp][idx] && s.computed_len + 1 == s.all_ids.len()
+                            !dp_finished[dp][idx]
+                                && !s.warm_only
+                                && s.computed_len + 1 == s.all_ids.len()
                         })
                         .count()
                 })
@@ -1638,7 +1997,7 @@ fn scheduler_loop(
                             continue;
                         }
                         surviving += 1;
-                        if s.computed_len + 1 != s.all_ids.len() {
+                        if s.warm_only || s.computed_len + 1 != s.all_ids.len() {
                             all_decode = false;
                             break;
                         }
@@ -1767,11 +2126,25 @@ fn scheduler_loop(
         }
 
         // 5c. Retire all finished sequences safely AFTER NPU DSpark completes using their KV blocks!
+        //     If an OASP sequence requested KV pinning on completion, pin its sealed 256-token chunks
+        //     BEFORE releasing the active sequence's block refs so they stay resident in HBM (`ref_count >= 1`).
+        let retire_now = Instant::now();
         for (dp, rep) in replicas.iter_mut().enumerate() {
             let mut retired_any = false;
             for idx in (0..rep.active.len()).rev() {
                 if dp_finished[dp][idx] {
                     let seq = rep.active.swap_remove(idx);
+                    if let (Some(cid), Some(ttl_ms)) = (seq.pin_ctx_id, seq.pin_ttl_ms) {
+                        if ttl_ms > 0 && seq.computed_len >= 256 {
+                            let seal_end = seq.computed_len.min(seq.all_ids.len());
+                            rep.blk_mgr.pin_prefix(
+                                cid,
+                                &seq.all_ids[..seal_end],
+                                Duration::from_millis(ttl_ms),
+                                retire_now,
+                            );
+                        }
+                    }
                     rep.blk_mgr
                         .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
                     rep.free_seq_slots.push_back(seq.seq_slot);
@@ -1799,6 +2172,11 @@ mod tests {
                 ..SamplingParams::default()
             },
             tx,
+            warm_only: false,
+            preferred_dp: None,
+            pin_ctx_id: None,
+            pin_ttl_ms: None,
+            unpin_ctx_id: None,
         };
         (req, rx)
     }

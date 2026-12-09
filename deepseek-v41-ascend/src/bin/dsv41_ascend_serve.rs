@@ -101,12 +101,13 @@ async fn main() -> Result<()> {
         template,
         tokens,
         scheduler,
+        oasp_ctxs: tokio::sync::RwLock::new(Default::default()),
     });
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
-        "Listening on http://{addr} (max_model_len={max_model_len}, endpoints: /health, /v1/models, /v1/chat/completions, /metrics)"
+        "Listening on http://{addr} (max_model_len={max_model_len}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,kv/stats}}, /metrics)"
     );
     axum::serve(listener, app).await?;
     Ok(())

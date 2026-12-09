@@ -2,6 +2,7 @@ use crate::cann::{DType, DeviceCtx, Tensor};
 use crate::config::TextConfig;
 use anyhow::{bail, Result};
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 pub const KV_BLOCK_SIZE: usize = 128;
 
@@ -126,8 +127,17 @@ impl KvCachePool {
 #[derive(Clone, Debug)]
 struct BlockMeta {
     ref_count: usize,
+    pin_ref_count: usize,
     hash: Option<u64>,
     in_free_queue: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PinnedPrefix {
+    swa_blocks: Vec<i32>,
+    c2_blocks: Vec<i32>,
+    expires_at: Instant,
+    seq: u64,
 }
 
 pub struct PrefixBlockManager {
@@ -141,6 +151,13 @@ pub struct PrefixBlockManager {
     free_c2_count: usize,
     /// Content hash of a 256-token APC chunk -> `(swa_b0, swa_b1, c2_b)`
     apc_map: HashMap<u64, (i32, i32, i32)>,
+    /// Active OASP KV-pinned prefixes (`ctx_id` -> pinned block tables + TTL)
+    pins: HashMap<String, PinnedPrefix>,
+    /// FIFO pin insertion/renewal queue `(ctx_id, seq)` for fast oldest-first eviction/expiry
+    pin_order: VecDeque<(String, u64)>,
+    pin_seq: u64,
+    /// Exact count of unique SWA blocks currently protected by >=1 OASP KV pin
+    pinned_swa_blocks: usize,
     pub prefix_cache_queries: u64,
     pub prefix_cache_hits: u64,
 }
@@ -149,14 +166,14 @@ impl PrefixBlockManager {
     pub fn new(total_blocks: usize) -> Self {
         let mut swa_blocks = Vec::with_capacity(total_blocks);
         let mut c2_blocks = Vec::with_capacity(total_blocks);
-        swa_blocks.push(BlockMeta { ref_count: 1, hash: None, in_free_queue: false }); // block 0 reserved
-        c2_blocks.push(BlockMeta { ref_count: 1, hash: None, in_free_queue: false });  // block 0 reserved
+        swa_blocks.push(BlockMeta { ref_count: 1, pin_ref_count: 0, hash: None, in_free_queue: false }); // block 0 reserved
+        c2_blocks.push(BlockMeta { ref_count: 1, pin_ref_count: 0, hash: None, in_free_queue: false });  // block 0 reserved
         let usable = total_blocks.saturating_sub(1);
         let mut swa_free = VecDeque::with_capacity(usable);
         let mut c2_free = VecDeque::with_capacity(usable);
         for id in 1..total_blocks {
-            swa_blocks.push(BlockMeta { ref_count: 0, hash: None, in_free_queue: true });
-            c2_blocks.push(BlockMeta { ref_count: 0, hash: None, in_free_queue: true });
+            swa_blocks.push(BlockMeta { ref_count: 0, pin_ref_count: 0, hash: None, in_free_queue: true });
+            c2_blocks.push(BlockMeta { ref_count: 0, pin_ref_count: 0, hash: None, in_free_queue: true });
             swa_free.push_back(id as i32);
             c2_free.push_back(id as i32);
         }
@@ -170,6 +187,10 @@ impl PrefixBlockManager {
             c2_free,
             free_c2_count: usable,
             apc_map: HashMap::new(),
+            pins: HashMap::new(),
+            pin_order: VecDeque::new(),
+            pin_seq: 0,
+            pinned_swa_blocks: 0,
             prefix_cache_queries: 0,
             prefix_cache_hits: 0,
         }
@@ -185,6 +206,189 @@ impl PrefixBlockManager {
 
     pub fn free_c2_blocks(&self) -> usize {
         self.free_c2_count
+    }
+
+    pub fn pinned_context_count(&self) -> usize {
+        self.pins.len()
+    }
+
+    pub fn pinned_swa_block_count(&self) -> usize {
+        self.pinned_swa_blocks
+    }
+
+    pub fn apc_chunk_count(&self) -> usize {
+        self.apc_map.len()
+    }
+
+    /// Read-only deep prefix cache hit probe (zero state mutation, zero metric inflation).
+    /// Returns exact cached token count (multiple of 256) currently resident in this DP replica's APC.
+    pub fn probe_prefix_hit_tokens(&self, prompt_tokens: &[i32]) -> usize {
+        let max_chunks = if prompt_tokens.len() <= 1 {
+            0
+        } else {
+            (prompt_tokens.len() - 1) / 256
+        };
+        let mut parent = 0u64;
+        let mut matched_chunks = 0usize;
+        for c in 0..max_chunks {
+            let chunk = &prompt_tokens[c * 256..(c + 1) * 256];
+            let h = Self::hash_256(parent, chunk);
+            if self.apc_map.contains_key(&h) {
+                matched_chunks += 1;
+                parent = h;
+            } else {
+                break;
+            }
+        }
+        matched_chunks * 256
+    }
+
+    /// Pin all currently APC-cached 256-token chunks of `prompt_tokens` under `ctx_id` for `ttl`,
+    /// preventing FIFO/LRU eviction while an agent is in `tool_wait` or holding an OASP context handle.
+    /// Caps pinned residency at 75% of usable blocks so active decode sequences keep headroom.
+    /// Returns `(pinned_tokens, pinned_swa_blocks_for_ctx)`.
+    pub fn pin_prefix(
+        &mut self,
+        ctx_id: String,
+        prompt_tokens: &[i32],
+        ttl: Duration,
+        now: Instant,
+    ) -> (usize, usize) {
+        self.expire_pins(now);
+        self.unpin_ctx(&ctx_id);
+        let max_chunks = prompt_tokens.len() / 256;
+        if max_chunks == 0 {
+            return (0, 0);
+        }
+        let usable = self.usable_blocks();
+        let max_pinned_swa = (usable * 3) / 4; // cap at 75% of physical KV blocks
+        let mut swa_out = Vec::new();
+        let mut c2_out = Vec::new();
+        let mut parent = 0u64;
+        for c in 0..max_chunks {
+            let chunk = &prompt_tokens[c * 256..(c + 1) * 256];
+            let h = Self::hash_256(parent, chunk);
+            let Some(&(b0, b1, c2)) = self.apc_map.get(&h) else {
+                break;
+            };
+            let new_pin_swa = usize::from(self.swa_blocks[b0 as usize].pin_ref_count == 0)
+                + usize::from(self.swa_blocks[b1 as usize].pin_ref_count == 0);
+            if self.pinned_swa_blocks + new_pin_swa > max_pinned_swa {
+                break;
+            }
+            for &b in &[b0, b1] {
+                let m = &mut self.swa_blocks[b as usize];
+                if m.ref_count == 0 {
+                    self.free_swa_count = self.free_swa_count.saturating_sub(1);
+                }
+                if m.pin_ref_count == 0 {
+                    self.pinned_swa_blocks += 1;
+                }
+                m.ref_count += 1;
+                m.pin_ref_count += 1;
+            }
+            {
+                let mc = &mut self.c2_blocks[c2 as usize];
+                if mc.ref_count == 0 {
+                    self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                }
+                mc.ref_count += 1;
+                mc.pin_ref_count += 1;
+            }
+            swa_out.push(b0);
+            swa_out.push(b1);
+            c2_out.push(c2);
+            parent = h;
+        }
+        if swa_out.is_empty() {
+            return (0, 0);
+        }
+        let pinned_tokens = c2_out.len() * 256;
+        let pinned_swa = swa_out.len();
+        self.pin_seq = self.pin_seq.wrapping_add(1);
+        let seq = self.pin_seq;
+        let expires_at = now + ttl;
+        self.pins.insert(
+            ctx_id.clone(),
+            PinnedPrefix {
+                swa_blocks: swa_out,
+                c2_blocks: c2_out,
+                expires_at,
+                seq,
+            },
+        );
+        self.pin_order.push_back((ctx_id, seq));
+        (pinned_tokens, pinned_swa)
+    }
+
+    fn release_pinned_entry(&mut self, entry: PinnedPrefix) {
+        for &bid in &entry.swa_blocks {
+            if bid <= 0 {
+                continue;
+            }
+            let m = &mut self.swa_blocks[bid as usize];
+            if m.pin_ref_count > 0 {
+                m.pin_ref_count -= 1;
+                if m.pin_ref_count == 0 {
+                    self.pinned_swa_blocks = self.pinned_swa_blocks.saturating_sub(1);
+                }
+            }
+        }
+        for &bid in &entry.c2_blocks {
+            if bid <= 0 {
+                continue;
+            }
+            let m = &mut self.c2_blocks[bid as usize];
+            if m.pin_ref_count > 0 {
+                m.pin_ref_count -= 1;
+            }
+        }
+        self.free_sequence_blocks(&entry.swa_blocks, &entry.c2_blocks);
+    }
+
+    /// Release any OASP KV pin held by `ctx_id`. Returns `true` if a pin existed.
+    pub fn unpin_ctx(&mut self, ctx_id: &str) -> bool {
+        if let Some(entry) = self.pins.remove(ctx_id) {
+            self.release_pinned_entry(entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release all OASP KV pins whose TTL has elapsed. Returns number of expired pins released.
+    pub fn expire_pins(&mut self, now: Instant) -> usize {
+        if self.pins.is_empty() {
+            return 0;
+        }
+        let expired: Vec<String> = self
+            .pins
+            .iter()
+            .filter_map(|(k, v)| if now >= v.expires_at { Some(k.clone()) } else { None })
+            .collect();
+        let n = expired.len();
+        for cid in expired {
+            self.unpin_ctx(&cid);
+        }
+        if self.pins.is_empty() {
+            self.pin_order.clear();
+        }
+        n
+    }
+
+    /// Gracefully evict the oldest OASP KV pin to satisfy active sequence KV allocation pressure
+    /// (ensures pinned idle contexts can NEVER deadlock or OOM active running sequences).
+    pub fn evict_oldest_pin(&mut self) -> bool {
+        while let Some((cid, seq)) = self.pin_order.pop_front() {
+            let matches = self.pins.get(&cid).is_some_and(|p| p.seq == seq);
+            if matches {
+                return self.unpin_ctx(&cid);
+            }
+        }
+        if let Some(cid) = self.pins.keys().next().cloned() {
+            return self.unpin_ctx(&cid);
+        }
+        false
     }
 
     #[inline]
@@ -393,5 +597,56 @@ mod tests {
         assert_eq!(mgr.free_swa_blocks(), 1);
         assert!(mgr.alloc_swa_block().is_ok());
         assert_eq!(mgr.free_swa_blocks(), 0);
+    }
+
+    #[test]
+    fn prefix_block_manager_oasp_kv_pin_survives_eviction_and_yields_on_oom() {
+        let mut mgr = PrefixBlockManager::new(13); // 12 usable blocks (75% cap = 9 blocks)
+        let now = Instant::now();
+
+        // Agent A seals 1 chunk (2 SWA + 1 C2) -> pins it for 30s
+        let a0 = mgr.alloc_swa_block().unwrap();
+        let a1 = mgr.alloc_swa_block().unwrap();
+        let ac2 = mgr.alloc_c2_block().unwrap();
+        let toks_a: Vec<i32> = (1000..1300).collect();
+        let ha = PrefixBlockManager::hash_256(0, &toks_a[..256]);
+        mgr.seal_256_chunk(a0, a1, ac2, ha);
+        let (ptoks, pblks) = mgr.pin_prefix("ctx_a".into(), &toks_a, Duration::from_secs(30), now);
+        assert_eq!(ptoks, 256);
+        assert_eq!(pblks, 2);
+        mgr.free_sequence_blocks(&[a0, a1], &[ac2]);
+        assert_eq!(mgr.free_swa_blocks(), 10);
+        assert_eq!(mgr.pinned_swa_block_count(), 2);
+        assert_eq!(mgr.probe_prefix_hit_tokens(&toks_a), 256);
+
+        // Agent B seals 1 chunk WITHOUT pinning -> releases to free queue
+        let b0 = mgr.alloc_swa_block().unwrap();
+        let b1 = mgr.alloc_swa_block().unwrap();
+        let bc2 = mgr.alloc_c2_block().unwrap();
+        let toks_b: Vec<i32> = (2000..2300).collect();
+        let hb = PrefixBlockManager::hash_256(0, &toks_b[..256]);
+        mgr.seal_256_chunk(b0, b1, bc2, hb);
+        mgr.free_sequence_blocks(&[b0, b1], &[bc2]);
+        assert_eq!(mgr.free_swa_blocks(), 10);
+
+        // Competing churn allocates all 10 unpinned SWA blocks -> evicts B, NEVER evicts pinned A!
+        let mut churn = Vec::new();
+        for _ in 0..10 {
+            churn.push(mgr.alloc_swa_block().unwrap());
+        }
+        assert_eq!(mgr.free_swa_blocks(), 0);
+        assert_eq!(mgr.probe_prefix_hit_tokens(&toks_a), 256); // pinned A survived!
+        assert_eq!(mgr.probe_prefix_hit_tokens(&toks_b), 0);   // unpinned B evicted!
+
+        // Under real active OOM (11th block needed), evict_oldest_pin gracefully yields A's blocks
+        assert!(mgr.alloc_swa_block().is_err());
+        assert!(mgr.evict_oldest_pin());
+        assert_eq!(mgr.pinned_context_count(), 0);
+        assert_eq!(mgr.pinned_swa_block_count(), 0);
+        assert_eq!(mgr.free_swa_blocks(), 2);
+
+        mgr.free_sequence_blocks(&churn, &[]);
+        assert_eq!(mgr.free_swa_blocks(), 12);
+        assert_eq!(mgr.free_c2_blocks(), 12);
     }
 }
