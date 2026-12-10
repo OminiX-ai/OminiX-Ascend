@@ -2,7 +2,7 @@
 
 ## DeepSeek-V4.1-Flash（8× Ascend 910B1 Atlas 800T A2，Pure-Rust CANN 9.3，100% Byte-Exact）
 
-> 完整 127 任务三阶段编码智能体基准报告与原始逐任务 CSV 见 **[AGENT_FULL_SUITE_RESULTS.md](benchmarks/AGENT_FULL_SUITE_RESULTS.md)**（[TB2.1](benchmarks/tb21_low_20261207.csv) · [Algo20](benchmarks/algo20_low_20261207.csv) · [FCS20](benchmarks/fcs20_low_20261207.csv)）。
+> 完整 127 任务三阶段编码智能体基准报告与原始逐任务 CSV 见 **[AGENT_FULL_SUITE_RESULTS.md](benchmarks/AGENT_FULL_SUITE_RESULTS.md)**（[TB2.1 OASP A/B](benchmarks/tb21_native_oasp_low_20261209.csv) · [TB2.1 OpenAI A/B](benchmarks/tb21_openai_matched_low_20261209.csv) · [TB2.1 Dec 7](benchmarks/tb21_low_20261207.csv) · [Algo20](benchmarks/algo20_low_20261207.csv) · [FCS20](benchmarks/fcs20_low_20261207.csv)）。
 
 ### 推理吞吐与延迟（vs `vLLM-Ascend`，均开启 DSpark MTP + APC）
 
@@ -32,6 +32,8 @@
 | `octos 2.1.0` `C=4` / `C=8` (OminiX v6) | **原生 OASP WS `/v1/oasp/ws`** | **70.60 s (`377.8 t/s`) / 68.50 s (`444.7 t/s`)** | **89.9% / 90.6%** | **~264 KB (`-89%`)** | **`C=4` `1.36×` vs OpenAI (`95.8 s`) · `C=8` `1.85×` vs vLLM OASP** |
 | `octos 2.1.0` `C=4` / `C=8` (OminiX v6) | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | 95.80 s (`335.5 t/s`) / 58.7–66.6 s (`428–506 t/s`) | 90.9% / 89.2–91.0% | 1,960 KB | 低并发无驱逐下中位延迟接近 |
 | `octos 2.1.0` `C=8` (`vLLM-Ascend`) | OASP WS `/v1/oasp/ws` (`effort=low`) | 125.08 s (`246.5 t/s`) | — / 85.4% APC | incremental | vLLM `effort=low` baseline |
+| **Terminal-Bench 2.1 (`87` 任务全量 A/B, `N=4`, 对齐 `low`)** | **原生 OASP WS `/v1/oasp/ws` + HBM Pin** | **`3h 23m 53s` (`181.0 s` 中位, `107.4 t/s`)** | **`51/87` (`58.6%`) · 洁净 80 题 `51/80` (`63.8%`)** | **双跳增量** | **`+5.0 pp` 洁净通过率 · `1.63×` 中位提速 · `-31%` 输出 token · `0` 错误** |
+| **Terminal-Bench 2.1 (`87` 任务全量 A/B, `N=4`, 对齐 `low`)** | OpenAI HTTP `/v1/chat/completions` (`grok-4-dsv41`) | `4h 19m 57s` (`335.7 s` 中位, `100.3 t/s`) | `49/87` (`56.3%`) · 洁净 80 题 `47/80` (`58.8%`) | 全量历史 | `17` 超时 + `1` apt 失败；剥离历史 `reasoning_content`（详见报告审计） |
 
 ### 全套三阶段编码智能体测试（127 Tasks，`15h 15m` 零故障，OASP，`EFFORT=low`）
 

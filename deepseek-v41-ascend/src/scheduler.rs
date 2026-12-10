@@ -1460,7 +1460,9 @@ fn scheduler_loop(
             }
         }
 
-        // Deep-prefix-aware + OASP sticky DP routing (prevents DP0<->DP1 KV bounce while keeping load balanced!)
+        // Deep-prefix-aware + KV-headroom-aware OASP sticky DP routing:
+        // Keeps hot multi-turn conversations on their cached DP while immediately migrating
+        // evicted contexts away from congested DPs (preventing same-DP ping-pong eviction).
         for req in new_reqs {
             if req.tx.is_closed() {
                 continue;
@@ -1479,36 +1481,16 @@ fn scheduler_loop(
                     .iter()
                     .map(|r| r.active.len() + r.waiting.len())
                     .collect();
-                let min_load = *loads.iter().min().unwrap();
                 let hits: Vec<usize> = replicas
                     .iter()
                     .map(|r| r.blk_mgr.probe_prefix_hit_tokens(&req.prompt_ids))
                     .collect();
-                let max_hit = *hits.iter().max().unwrap();
-                let min_hit = *hits.iter().min().unwrap();
-
-                if let Some(pref) = req.preferred_dp.filter(|&d| d < dp_size) {
-                    // Explicit OASP sticky DP affinity: honor when within +2 load of min and not cache-worse
-                    if loads[pref] <= min_load + 2 && hits[pref] + 512 >= max_hit {
-                        pref
-                    } else if max_hit >= min_hit + 512 {
-                        (0..dp_size)
-                            .filter(|&d| loads[d] <= min_load + 2)
-                            .max_by_key(|&d| (hits[d], usize::MAX - loads[d]))
-                            .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
-                    } else {
-                        loads.iter().position(|&l| l == min_load).unwrap()
-                    }
-                } else if max_hit >= min_hit + 512 {
-                    // Deep KV prefix affinity: keep multi-turn conversations on their cached DP!
-                    (0..dp_size)
-                        .filter(|&d| loads[d] <= min_load + 2)
-                        .max_by_key(|&d| (hits[d], usize::MAX - loads[d]))
-                        .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
-                } else {
-                    // Equal prefix hits across DPs -> strict load balance
-                    loads.iter().position(|&l| l == min_load).unwrap()
-                }
+                let free_swa: Vec<usize> = replicas
+                    .iter()
+                    .map(|r| r.blk_mgr.free_swa_blocks())
+                    .collect();
+                let need_swa = (req.prompt_ids.len() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                select_target_dp(&loads, &hits, &free_swa, need_swa, req.preferred_dp)
             };
             if replicas[target_dp].waiting.is_empty() {
                 replicas[target_dp].admit_blocked_by_kv = false;
@@ -2158,6 +2140,79 @@ fn scheduler_loop(
     }
 }
 
+/// Select the target DP replica balancing exclusive prefix-cache residency, physical KV headroom,
+/// and active queue depth.
+///
+/// Key invariant: `preferred_dp` is ONLY sticky when that replica either holds an *exclusive*
+/// prefix-cache advantage (`hits[pref] >= min_hit + 512`) or is unloaded with ample free KV blocks.
+/// When a large context has been evicted down to the shared system prompt (`max_hit < min_hit + 512`)
+/// on a congested DP, this immediately migrates it to the DP with the most free KV headroom instead
+/// of trapping two 60K+ contexts in a same-DP eviction ping-pong.
+pub(crate) fn select_target_dp(
+    loads: &[usize],
+    hits: &[usize],
+    free_swa: &[usize],
+    need_swa: usize,
+    preferred_dp: Option<usize>,
+) -> usize {
+    let dp_size = loads.len();
+    if dp_size <= 1 {
+        return 0;
+    }
+    let min_load = *loads.iter().min().unwrap();
+    let max_hit = *hits.iter().max().unwrap();
+    let min_hit = *hits.iter().min().unwrap();
+    let max_free = *free_swa.iter().max().unwrap();
+    let fits = |d: usize| -> bool {
+        let cached_blocks = hits[d] / KV_BLOCK_SIZE;
+        free_swa[d] >= need_swa.saturating_sub(cached_blocks)
+    };
+    let pref = preferred_dp.filter(|&d| d < dp_size);
+
+    if max_hit >= min_hit + 512 {
+        // Exclusive prefix-cache advantage exists on at least one DP.
+        // IMPORTANT: Prioritize `fits(d)` (does not evict pinned/active KV) ahead of small shared
+        // system-prompt hits so a new 40K context does not land on a congested DP just to save a
+        // 1K-8K system prompt at the cost of evicting a 45K pinned context! Returning warm contexts
+        // need very few *new* blocks (`need_swa - hits[d]/128`), so `fits(d)` stays true for them.
+        if let Some(p) = pref {
+            let pref_has_exclusive = hits[p] >= min_hit + 512 && hits[p] + 512 >= max_hit;
+            let any_fits = (0..dp_size).any(|d| d != p && loads[d] <= min_load + 2 && fits(d));
+            if pref_has_exclusive && loads[p] <= min_load + 2 && (fits(p) || !any_fits) {
+                return p;
+            }
+        }
+        return (0..dp_size)
+            .filter(|&d| loads[d] <= min_load + 2)
+            .max_by_key(|&d| (fits(d), hits[d], free_swa[d], usize::MAX - loads[d]))
+            .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap());
+    }
+
+    // Equal prefix hits across DPs (cold request OR evicted down to shared system prompt):
+    // honor preferred_dp only if it is at min_load, fits the request, and is not KV-starved vs peers.
+    if let Some(p) = pref {
+        if loads[p] == min_load && fits(p) && free_swa[p] + 32 >= max_free {
+            return p;
+        }
+    }
+
+    // Otherwise prefer the DP that physically fits the request without evicting pins,
+    // breaking ties by lowest active load, highest free KV blocks, and sticky preference.
+    (0..dp_size)
+        .filter(|&d| loads[d] <= min_load + 1)
+        .max_by_key(|&d| {
+            (
+                fits(d),
+                free_swa[d] >= need_swa / 2,
+                if fits(d) { usize::MAX - loads[d] } else { 0 },
+                free_swa[d],
+                usize::MAX - loads[d],
+                pref == Some(d),
+            )
+        })
+        .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2360,5 +2415,44 @@ mod tests {
         rep.admit_waiting(8);
         assert_eq!(rep.waiting.len(), 0);
         assert!(!rep.admit_blocked_by_kv);
+    }
+
+    #[test]
+    fn select_target_dp_breaks_same_dp_eviction_ping_pong() {
+        // Two 60K+ OASP contexts collided on DP0: DP0 has only 100 free SWA blocks (other ctx pinned),
+        // DP1 has 520 free SWA blocks. Both only match the shared 8,448-token system prompt.
+        // Request needs 470 blocks (~60K tokens) and carries preferred_dp=Some(0).
+        // Must migrate to DP1 instead of staying trapped on DP0!
+        let dp = select_target_dp(&[0, 0], &[8448, 8448], &[100, 520], 470, Some(0));
+        assert_eq!(dp, 1);
+
+        // Even when DP0 has active load=1 and DP1 is idle (load=0), evicted request migrates to DP1.
+        let dp_busy = select_target_dp(&[1, 0], &[8448, 8448], &[150, 600], 200, Some(0));
+        assert_eq!(dp_busy, 1);
+
+        // New 40K context sharing only a 1,280-token system prompt on DP1 (where a 45K context is
+        // pinned, leaving 269 free blocks < 302 needed) must route to empty DP0 instead of evicting
+        // the 45K pinned context just to save 1,280 system-prompt tokens!
+        let dp_spread = select_target_dp(&[0, 0], &[0, 1280], &[623, 269], 312, None);
+        assert_eq!(dp_spread, 0);
+    }
+
+    #[test]
+    fn select_target_dp_honors_exclusive_prefix_hit_and_idle_affinity() {
+        // Exclusive prefix hit on DP0 (32K vs 8.4K): stays sticky on DP0 even when DP1 is idle.
+        let dp_hit = select_target_dp(&[1, 0], &[32768, 8448], &[250, 600], 260, Some(0));
+        assert_eq!(dp_hit, 0);
+
+        // Unloaded, ample free KV on both DPs with equal shared hits: stays sticky on preferred_dp=Some(1).
+        let dp_idle = select_target_dp(&[0, 0], &[8448, 8448], &[600, 590], 100, Some(1));
+        assert_eq!(dp_idle, 1);
+
+        // OpenAI (preferred_dp=None) deep prefix affinity picks DP1 when DP1 holds cached conversation.
+        let dp_oai = select_target_dp(&[0, 1], &[8448, 40960], &[600, 300], 330, None);
+        assert_eq!(dp_oai, 1);
+
+        // Cold request with preferred_dp=None load-balances onto idle DP1 with more KV headroom.
+        let dp_cold = select_target_dp(&[1, 0], &[0, 0], &[500, 623], 80, None);
+        assert_eq!(dp_cold, 1);
     }
 }

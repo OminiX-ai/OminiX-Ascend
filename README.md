@@ -35,7 +35,8 @@ OminiX 框架支持多种模态的模型推理：
 | **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Shared, Byte-Exact)** | **138.2 t/s** (`126.2` Cold) | vLLM-Ascend 42.0 t/s | **3.29x** |
 | **DeepSeek-V4.1-Flash (原生 OASP 长上下文 KV 驱逐压测, `30.4K` tok)** | **TTFT `118.7 ms` · 缓存保持 `99.43%` · 回合 `672 ms`** | `ominix-api` OpenAI HTTP `5,101.6 ms` TTFT (`0.0%` 命中) | **42.98x TTFT / 8.62x 回合** (`158.8x` 低流量) |
 | **DeepSeek-V4.1-Flash (`octos` Agent C=16, Native OASP vs OpenAI)** | **16/16 PASS · `79.5 s` (`51.5 s` med, `12.08 t/m`, `717.5 t/s`, `90.3%` hit)** | `ominix-api` OpenAI HTTP `98.7 s` (`66.0 s` med, `9.72 t/m`, `664.7 t/s`, `88.8%` hit) | **1.24x wall / 1.28x med** (`+7.9%` tok/s) |
-| **DeepSeek-V4.1-Flash (Full 3-Stage Agent Suite, 127 trials, OASP)** | **TB2.1 50/87 (57.5%) · Algo20 2.658x · FCS20 23.33** | 15h 15m, `92.6M` prompt tok (`88.9%` cached), `0` backend errors | [详细报告 & CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) |
+| **DeepSeek-V4.1-Flash (Terminal-Bench 2.1 87 题全量 A/B, `N=4`, `low`)** | **原生 OASP: `51/87` (`58.6%`, `3h 24m`, `181.0 s` med; 洁净 80 题 `51/80` `63.8%`)** | `ominix-api` OpenAI HTTP `49/87` (`56.3%`, `4h 20m`, `335.7 s` med; 洁净 `47/80` `58.8%`) | **`+5.0 pp` 洁净通过率 · `1.63x` 中位提速** ([CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)) |
+| **DeepSeek-V4.1-Flash (Full 3-Stage Agent Suite, 127 trials, OASP)** | **TB2.1 50–51/87 · Algo20 2.658x · FCS20 23.33** | 15h 15m, `92.6M` prompt tok (`88.9%` cached), `0` backend errors | [详细报告 & CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
 | Qwen3.5-9B | **28 t/s** | Torch-npu 8.9 t/s | 3.1x |
@@ -103,6 +104,18 @@ OminiX 框架支持多种模态的模型推理：
 | OminiX Pure-Rust v6 | OpenAI HTTP `/v1/chat/completions` (对齐 `low`) | `C=16` | 16/16 | 98.72 s | 66.00 s | 9.72 | 664.7 | 88.8% / 97.62% | KV 竞争导致单任务命中跌至 `76.0%`（`155` vs `141` 次调用） |
 | OminiX Pure-Rust v6 | OpenAI HTTP `/v1/chat/completions` (默认 CLI) | `C=8` | 8/8 | 115.74 s | 60.59 s | 4.15 | 410.4 | 85.4% / 97.60% | `octos` 在非官方 OpenAI URL 剥离 `reasoning_effort` 回退至 `high` |
 | vLLM-Ascend (`throughput`) | OASP WS `/v1/oasp/ws` (`effort=low`) | `C=8` | 8/8 | 125.08 s | 65.52 s | 3.84 | 246.5 | — / 85.4% | vLLM `effort=low` baseline |
+
+**(c) 全量 87 题 Terminal-Bench 2.1 对比（`N=4`，`octos 2.1.0`，严格对齐 `effort=low`，同机同服连续 A/B）**
+
+完整逐任务 CSV：[tb21_native_oasp_low_20261209.csv](docs/benchmarks/tb21_native_oasp_low_20261209.csv) · [tb21_openai_matched_low_20261209.csv](docs/benchmarks/tb21_openai_matched_low_20261209.csv)，完整审计见 [AGENT_FULL_SUITE_RESULTS.md](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)：
+
+| 配置（`8× Ascend 910B1`, `N=4`, `effort=low`） | 通过率（全量 87 / 洁净 80 题） | 总耗时 (Wall) | Agent 中位耗时（全量 / 洁净 80） | 总调用数 / 输出 token | 解码速率 (med) | 超时 / 服务端错误 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **原生 OASP WS `/v1/oasp/ws` + HBM Pin** | **`51/87` (`58.6%`) / `51/80` (`63.8%`)** | **`3h 23m 53s`** | **`181.0 s` / `165.3 s`** | **`1,835` / `2.04M`** | **`107.4 t/s`** | **`9` / `0`** |
+| `ominix-api` OpenAI HTTP (对齐 `low`) | `49/87` (`56.3%`) / `47/80` (`58.8%`) | `4h 19m 57s` | `335.7 s` / `270.0 s` | `2,321` / `3.31M` | `100.3 t/s` | `17` / `0`（1 apt） |
+| 2026-12-07 非原生 OASP 基线 | `50/87` (`57.5%`) / — | `4h 30m 51s` | `357.8 s` / — | `2,126` / `2.66M` | `92.2 t/s` | `15` / `0` |
+
+*注：原生 OASP 引擎内保留 DeepSeek-V4.1 交错 `reasoning_content`（`Δprompt/prev_out = 1.03` vs OpenAI `0.18`），在洁净 80 题配对子集中实现 **`+5.0 pp` 通过率、`1.63×` 中位提速、`-17%` 调用与 `-31%` 输出 token**；本次长跑同时暴露并随即修复了 2 个引擎边界问题（双 60K+ 上下文同 DP 驱逐乒乓的 `select_target_dp` 迁移修复，以及 `>79,744` 历史推理自动裁剪 + 标准 `context_length_exceeded` 错误码）。*
 
 #### 5. 全套三阶段编码智能体长时基准测试（`octos 2.1.0` + `octoscode 0.4.0-rc.1`，OASP，`EFFORT=low`，100% Byte-Exact）
 
