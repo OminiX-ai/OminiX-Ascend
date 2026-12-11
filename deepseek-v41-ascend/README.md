@@ -79,6 +79,33 @@ Cumulative telemetry (`15h 15m`): `3,693` LLM calls, `92.65M` prompt tokens (`88
 
 ---
 
+## Custom Ascend C (`dav-c220-vec`) AIV & ARM64 NEON Kernels
+
+All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in production** + 1 retained bit-exact Cube-vs-AIV study kernel) live in [kernels/dsv41_aiv_kernels.cpp](kernels/dsv41_aiv_kernels.cpp), compile at `cargo build` time via `ccec` + `ld.lld` ([build.rs](build.rs)), and run inside `AclGraph` via `aclrtLaunchKernelWithHostArgs` with zero ACLNN workspace allocations (~1,300+ kernel launches eliminated per step). Details: [docs/deepseek_v41_architecture.md](../docs/deepseek_v41_architecture.md) §4.2 and [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md).
+
+| # | Kernel | Scope / Fused Ops (Launches) | Hardware Parity | Speedup (910B1) | Status |
+| :---: | :--- | :--- | :--- | :---: | :---: |
+| 1 | `dsv41_fused_router` | Target `AllToAllV` prefill (`t_ep > 2048`) top-6 router (`400 -> 40`) | `id_mis=0`, `cos=1.0` | **`16.61×`** | Active |
+| 2 | `dsv41_fused_router_pack_ep8_i8` | Target ZeroSync EP8 pre-AllGather router + 64B I8 pack (`440 -> 40`) | **100% bit-exact** | **`7.38×`** (#2+#3) | Active |
+| 3 | `dsv41_fused_unpack_mask_i8` | Target ZeroSync EP8 post-AllGather unpack + local mask (`400 -> 40`) | **100% bit-exact** | *(with #2)* | Active |
+| 4 | `dsv41_fused_router_pack_ep8_bf16` | DSpark ZeroSync EP8 pre-AllGather `E=128, K=3` + BF16 pack (`33 -> 3`) | **100% bit-exact** | Verified | Active |
+| 5 | `dsv41_fused_unpack_mask_bf16` | DSpark ZeroSync EP8 post-AllGather unpack + local mask (`24 -> 3`) | **100% bit-exact** | Verified | Active |
+| 6 | `dsv41_fused_rms_norm_bf16_i8` | Single-pass UB FFN RMSNorm emitting `y_bf16` + `(y_i8, y_sc)` (`80 -> 40`) | `max=0`, `max_sc_d=0.0` | **`2.42×`** | Active |
+| 7 | `dsv41_fused_engram_gate` | Engram layers `1, 14` (replaces 950-only `aclnnEngramGate`, `62 -> 2`) | `cos=1.0`, `max_abs=0.0` | **`6.90×`** | Active |
+| 8 | `dsv41_fused_mhc_collapse` | Eager / standalone 4-stream mHC delayed collapse (`4 -> 1`) | `cos=1.0`, `max_abs=0.0` | **`3.40×–3.64×`** | Active |
+| 9 | `dsv41_fused_clipped_swiglu_quant_i8` | 40L W8A8 shared experts `clipped_swiglu(10.0) + quant(I8)` (`80 -> 40`) | **`0 / 110,592` diffs** | **`3.25×`** (`1.96×` vs CANN) | Active |
+| 10 | `dsv41_fused_qli_prep` | 8L QLI RoPE + `WholeReduceMax` I8 quant + `iw` + `pad64` (`80–112 -> 8`) | `sc=0`, `iw=0`, `max_iq=1` | **`5.29×`** | Active |
+| 11 | `dsv41_fused_c2_pool_norm` | C2 layers `2, 8, 14` carry + exact IEEE `sigmoid` pool + norm (`42 -> 3`) | **`0 / 24,576` diffs** | **`8.59×`** | Active |
+| 12 | `dsv41_fused_cast_f32_argmax` | Target LM-head `BF16 -> F32` cast + local Top-1 argmax (`2 -> 1`) | **`exact=true`** | **`7.15×`** | Active |
+| 13 | `dsv41_fused_markov_local_argmax` | DSpark 5-step Markov argmax (`30 -> 5`, zero `[B, V]` F32 HBM) | **`exact=true`** | **`7.63×`** | Active |
+| 14 | `dsv41_fused_engram_gate_quarot` | `cast + QuaRot[32×32] + engram_gate` study ([ADR-0003](../docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md), `33 -> 1`) | **`0 / 983,040` diffs** | `0.29×` vs AIC Cube | Retained *(Cube faster)* |
+| 15 | `dsv41_fused_kv_norm_rope_scatter` | Target (`40L`) + DSpark (`3L`) `RMSNorm + RoPE + paged scatter` (`120 -> 40`) | **`0` bit diffs** | **`5.85×–12.24×`** | Active |
+| 16 | `dsv41_fused_mhc_collapse_norm` | Boundary `mhc_collapse + RMSNorm` (L0, post-Engram L1/L14, DSpark) | **100% bit-exact** | Boundary fusion | Active |
+| 17 | `dsv41_fused_mhc_post_collapse_norm` | `mhc_post + collapse(next_pre) + RMSNorm (+ I8)` (hides 80× `mhc_pre`) | **`0/0/0` diffs** | **`3.30×–5.65×`** | Active |
+| *CPU* | `dequant_engram_row_256` | Kunpeng-920 192-core 16-lane ARM64 NEON INT8+E8M0 → BF16 ([engram.rs](src/engram.rs)) | **100% bit-exact** | Zero-stall `188.84 GiB` | Active |
+
+---
+
 ## Build, Verify & Run
 
 ```bash

@@ -115,7 +115,7 @@ OminiX 框架支持多种模态的模型推理：
 | `ominix-api` OpenAI HTTP (对齐 `low`) | `49/87` (`56.3%`) / `47/80` (`58.8%`) | `4h 19m 57s` | `335.7 s` / `270.0 s` | `2,321` / `3.31M` | `100.3 t/s` | `17` / `0`（1 apt） |
 | 2026-12-07 非原生 OASP 基线 | `50/87` (`57.5%`) / — | `4h 30m 51s` | `357.8 s` / — | `2,126` / `2.66M` | `92.2 t/s` | `15` / `0` |
 
-*注：原生 OASP 引擎内保留 DeepSeek-V4.1 交错 `reasoning_content`（`Δprompt/prev_out = 1.03` vs OpenAI `0.18`），在洁净 80 题配对子集中实现 **`+5.0 pp` 通过率、`1.63×` 中位提速、`-17%` 调用与 `-31%` 输出 token**；本次长跑同时暴露并随即修复了 2 个引擎边界问题（双 60K+ 上下文同 DP 驱逐乒乓的 `select_target_dp` 迁移修复，以及 `>79,744` 历史推理自动裁剪 + 标准 `context_length_exceeded` 错误码）。*
+*注：原生 OASP 引擎内保留 DeepSeek-V4.1 交错 `reasoning_content`（`Δprompt/prev_out = 1.03` vs OpenAI `0.18`），在洁净 80 题配对子集中实现 **`+5.0 pp` 通过率、`1.63×` 中位提速、`-17%` 调用与 `-31%` 输出 token**；本次长跑同时暴露并随即修复了 2 个边界问题：引擎侧 `select_target_dp` 容量优先 DP 路由消除双 60K+ 上下文同 DP 驱逐乒乓，同时引擎保持 100% 官方 DeepSeek 模板并返回标准 `400 context_length_exceeded`（映射至 `oasp-sdk v0.1.1` `-32015`），由 `octos`（PR #4174）在客户端完成 `reasoning_content` 预算估算与 `CompactAndRetry` 压缩恢复。*
 
 #### 5. 全套三阶段编码智能体长时基准测试（`octos 2.1.0` + `octoscode 0.4.0-rc.1`，OASP，`EFFORT=low`，100% Byte-Exact）
 
@@ -127,6 +127,31 @@ OminiX 框架支持多种模态的模型推理：
 | **2/3** | **AlgoTune `algo20`** | 20 / 20 | `N=1` | `6h 26m 24s` | **Mean `2.658x`**（clipped HMean **`1.229x`**，GMean **`1.552x`**，最高 **`21.57x`**） | 974 | `31.94M` / `97.8%` | **0** |
 | **3/3** | **Frontier-CS `fcs20`** | 20 / 20 | `N=2` | `4h 17m 42s` | **Mean `0.2333` (`23.33/100`)**，`11/20` 非零（最高 `0.603`） | 593 | `13.81M` / `89.0%` | **0** |
 | **合计** | **全套三阶段** | **127 / 127** | — | **`15h 15m 12s`** | 服务端零重启、`18.69M` 计算 tokens、`98.97%` APC 块命中、`3.423 tok/step` DSpark 接受、`14` 次无损 KV 抢占 | **3,693** | **`92.65M` / `88.9%`** | **0** |
+
+#### 6. 自研 Ascend C (`dav-c220-vec`) 融合 AIV 算子与 ARM64 NEON 算子一览
+
+[deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp](deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp) 内置 **17 个自研独立 Ascend C (`dav-c220-vec`) AIV 算子**（**16 个生产热路径激活** + 1 个 bit-exact Cube-vs-AIV 对比留存算子），编译期经 `ccec` + `ld.lld` 打包内嵌为 ELF，在 `AclGraph` 内通过 `aclrtLaunchKernelWithHostArgs` 零 workspace 启动，单步消除 **~1,300+ 次 NPU 算子发射**；主机侧配合 Kunpeng-920 显式 **ARM64 NEON** 算子实现 188.84 GiB CPU Engram 零停顿 bit-exact 反量化（详见 [架构文档 §4.2](docs/deepseek_v41_architecture.md) 与 [ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md)）：
+
+| # | 算子名称 | 适用路径 / 作用 | 融合发射缩减 | 硬件精度 | 910B1 实测加速 | 状态 |
+| :---: | :--- | :--- | :---: | :--- | :---: | :---: |
+| 1 | `dsv41_fused_router` | Target `AllToAllV` 大块 Prefill (`t_ep > 2048`) Top-6 路由 | `400 -> 40` | `id_mis=0`, `cos=1.0000000` | **`16.61×`** | 生产激活 |
+| 2 | `dsv41_fused_router_pack_ep8_i8` | Target ZeroSync EP8 `AllGather` 前：路由 + 64B 对齐 INT8 打包 | `440 -> 40` | **100% bit-exact** | **`7.38×`** (#2+#3 联合) | 生产激活 |
+| 3 | `dsv41_fused_unpack_mask_i8` | Target ZeroSync EP8 `AllGather` 后：解包 + 本地专家掩码 | `400 -> 40` | **100% bit-exact** | *(同 #2 联合)* | 生产激活 |
+| 4 | `dsv41_fused_router_pack_ep8_bf16` | DSpark ZeroSync EP8 `AllGather` 前：`E=128, K=3` 路由 + BF16 打包 | `33 -> 3` | **100% bit-exact** | `dsv41-op-test` 通过 | 生产激活 |
+| 5 | `dsv41_fused_unpack_mask_bf16` | DSpark ZeroSync EP8 `AllGather` 后：解包 + 本地 16 专家掩码 | `24 -> 3` | **100% bit-exact** | `dsv41-op-test` 通过 | 生产激活 |
+| 6 | `dsv41_fused_rms_norm_bf16_i8` | FFN 单趟 UB 驻留 RMSNorm 同时输出 `y_bf16` 与 `(y_i8, y_sc)` | `80 -> 40` | `max=0`, `max_sc_d=0.0` | **`2.42×`** | 生产激活 |
+| 7 | `dsv41_fused_engram_gate` | Engram 层 `1, 14` 门控融合（替代仅限 950 的 `aclnnEngramGate`） | `62 -> 2` | `cos=1.0`, `max_abs=0.0` | **`6.90×`** | 生产激活 |
+| 8 | `dsv41_fused_mhc_collapse` | Eager / 独立 4 流 mHC 延迟折叠（`cast+mul+reduce_sum+cast`） | `4 -> 1` | `cos=1.0`, `max_abs=0.0` | **`3.40×–3.64×`** | 生产激活 |
+| 9 | `dsv41_fused_clipped_swiglu_quant_i8` | 40 层 W8A8 共享专家 `clipped_swiglu(10.0) + dynamic_quant(I8)` | `80 -> 40` | **`0 / 110,592` 差异** | **`3.25×`**（`1.96×` vs CANN） | 生产激活 |
+| 10 | `dsv41_fused_qli_prep` | 8 层 QLI 索引预处理：交错 RoPE + `WholeReduceMax` I8 量化 + `pad64` | `80–112 -> 8` | `sc=0`, `iw=0`, `max_iq=1` | **`5.29×`** | 生产激活 |
+| 11 | `dsv41_fused_c2_pool_norm` | C2 压缩层 `2, 8, 14`：carry 合并 + 精确 IEEE `sigmoid` 池化 + RMSNorm | `42 -> 3` | **`0 / 24,576` BF16 差异** | **`8.59×`** | 生产激活 |
+| 12 | `dsv41_fused_cast_f32_argmax` | Target 词表并行 LM Head：`BF16 -> F32` 转换 + 本地 Top-1 argmax | `2 -> 1` | **`exact=true`** | **`7.15×`** | 生产激活 |
+| 13 | `dsv41_fused_markov_local_argmax` | DSpark 5 步 Markov 投机头：消除全部 `[B, V]` F32 HBM 中间流量 | `30 -> 5` | **`exact=true`** | **`7.63×`** | 生产激活 |
+| 14 | `dsv41_fused_engram_gate_quarot` | `cast + QuaRot[32×32] + engram_gate` 单趟融合（Cube vs AIV 研究） | `33 -> 1` | **`0 / 983,040` 差异** | `0.29×` vs AIC Cube | 留存 *(Cube 更快)* |
+| 15 | `dsv41_fused_kv_norm_rope_scatter` | Target (`40L`) + DSpark (`3L`) 单趟 `RMSNorm + RoPE + 分页 KV Scatter` | `120 -> 40` | **`0` bit 差异** | **`5.85×–12.24×`** | 生产激活 |
+| 16 | `dsv41_fused_mhc_collapse_norm` | Layer 0、Engram 后 L1/L14 及 DSpark 边界 `mhc_collapse + RMSNorm` | `5 -> 1` | **100% bit-exact** | 边界折叠归一化融合 | 生产激活 |
+| 17 | `dsv41_fused_mhc_post_collapse_norm` | `mhc_post + collapse(next_pre) + RMSNorm (+ I8)`，支撑 80× `mhc_pre` 全隐藏 | 80×/步融合 | **`0/0/0` 差异** | **`3.30×–5.65×`** | 生产激活 |
+| *CPU* | `dequant_engram_row_256` | Kunpeng-920 192 核 ARM64 NEON INT8+E8M0 → BF16（[engram.rs](deepseek-v41-ascend/src/engram.rs)） | 16-lane NEON + `prfm` | **100% bit-exact** | `188.84 GiB` 零停顿 | 生产激活 |
 
 ## CANN 后端
 
