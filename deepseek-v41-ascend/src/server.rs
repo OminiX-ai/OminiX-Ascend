@@ -746,95 +746,38 @@ fn context_length_exceeded_response(prompt_len: usize, max_model_len: usize) -> 
         .into_response()
 }
 
-/// Strip `reasoning_content` from the oldest assistant messages while preserving the most recent
-/// `keep_recent` turns that have reasoning. Returns the number of assistant messages pruned.
-/// Visible `content` and `tool_calls` are never modified.
-fn strip_oldest_reasoning_content(messages: &mut [Value], keep_recent: usize) -> usize {
-    let idxs: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| {
-            let is_asst = m.get("role").and_then(|v| v.as_str()) == Some("assistant");
-            let has_reasoning = m
-                .get("reasoning_content")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty());
-            if is_asst && has_reasoning {
-                Some(i)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if idxs.len() <= keep_recent {
-        return 0;
-    }
-    let to_strip = idxs.len() - keep_recent;
-    for &i in &idxs[..to_strip] {
-        if let Some(obj) = messages[i].as_object_mut() {
-            obj.remove("reasoning_content");
-        }
-    }
-    to_strip
-}
-
-/// Render and tokenize OASP messages; if stored historical `reasoning_content` pushes the prompt
-/// beyond `max_model_len - min_gen_headroom`, prune older turns' `reasoning_content` in place
-/// (preserving visible `content` and `tool_calls`, keeping the newest turns first) so long-running
-/// agents do not fail prematurely when client-side token estimates exclude server-stored reasoning.
+/// Render and tokenize OASP messages using the model's official chat template without mutating
+/// conversation history. Returns OpenAI-standard `400 context_length_exceeded` when the prompt
+/// exceeds `max_model_len` so agent clients (e.g. `octos`) perform context management/compaction.
 fn render_and_encode_oasp_prompt(
     st: &ServerState,
-    messages: &mut Vec<Value>,
+    messages: &[Value],
     tools: &Option<Value>,
     thinking: bool,
     effort: &Option<Value>,
-    min_gen_headroom: usize,
 ) -> Result<Vec<i32>, Response> {
-    let encode_once = |msgs: &[Value]| -> Result<Vec<i32>, Response> {
-        let rendered = st
-            .template
-            .render_prompt(&ChatRequest {
-                messages: Value::Array(msgs.to_vec()),
-                tools: tools.clone(),
-                thinking,
-                effort: effort.clone(),
-            })
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error": {"message": format!("Template error: {e}")}})),
-                )
-                    .into_response()
-            })?;
-        st.tokens.encode(&rendered).map_err(|e| {
+    let rendered = st
+        .template
+        .render_prompt(&ChatRequest {
+            messages: Value::Array(messages.to_vec()),
+            tools: tools.clone(),
+            thinking,
+            effort: effort.clone(),
+        })
+        .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": format!("Tokenize error: {e}")}})),
+                Json(json!({"error": {"message": format!("Template error: {e}")}})),
             )
                 .into_response()
-        })
-    };
-
-    let mut prompt_ids = encode_once(messages)?;
-    let target_limit = st.max_model_len.saturating_sub(min_gen_headroom);
-    if prompt_ids.len() > target_limit {
-        let orig_len = prompt_ids.len();
-        for keep_recent in [2usize, 0usize] {
-            let stripped = strip_oldest_reasoning_content(messages, keep_recent);
-            if stripped > 0 {
-                prompt_ids = encode_once(messages)?;
-                tracing::warn!(
-                    "OASP context auto-pruned reasoning_content from {stripped} older assistant turn(s) \
-                     (keep_recent={keep_recent}): {orig_len} -> {} prompt tokens (max={})",
-                    prompt_ids.len(),
-                    st.max_model_len
-                );
-                if prompt_ids.len() <= target_limit {
-                    break;
-                }
-            }
-        }
-    }
+        })?;
+    let prompt_ids = st.tokens.encode(&rendered).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("Tokenize error: {e}")}})),
+        )
+            .into_response()
+    })?;
 
     if prompt_ids.is_empty() {
         return Err((
@@ -853,7 +796,7 @@ fn render_and_encode_oasp_prompt(
 }
 
 async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
-    let (mut messages, tools, preferred_dp, parent_id, thinking, effort) =
+    let (messages, tools, preferred_dp, parent_id, thinking, effort) =
         match resolve_oasp_messages(&st, &body).await {
             Ok(v) => v,
             Err((status, err)) => return (status, Json(err)).into_response(),
@@ -861,11 +804,10 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 
     let prompt_ids = match render_and_encode_oasp_prompt(
         &st,
-        &mut messages,
+        &messages,
         &tools,
         thinking,
         &effort,
-        1,
     ) {
         Ok(ids) => ids,
         Err(resp) => return resp,
@@ -983,7 +925,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 }
 
 async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
-    let (mut messages, tools, preferred_dp, parent_id, thinking, effort) =
+    let (messages, tools, preferred_dp, parent_id, thinking, effort) =
         match resolve_oasp_messages(&st, &body).await {
             Ok(v) => v,
             Err((status, err)) => return (status, Json(err)).into_response(),
@@ -995,14 +937,12 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         .map(|a| !a.is_empty())
         .unwrap_or(false);
 
-    let min_gen_headroom = 2048usize.min(st.max_model_len / 4);
     let prompt_ids = match render_and_encode_oasp_prompt(
         &st,
-        &mut messages,
+        &messages,
         &tools,
         thinking,
         &effort,
-        min_gen_headroom,
     ) {
         Ok(ids) => ids,
         Err(resp) => return resp,
@@ -1296,34 +1236,6 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strip_oldest_reasoning_preserves_recent_and_tool_calls() {
-        let mut msgs = vec![
-            json!({"role": "system", "content": "sys"}),
-            json!({"role": "user", "content": "u1"}),
-            json!({"role": "assistant", "content": null, "reasoning_content": "r1", "tool_calls": [{"id": "c1"}]}),
-            json!({"role": "tool", "tool_call_id": "c1", "content": "t1"}),
-            json!({"role": "assistant", "content": "a2", "reasoning_content": "r2"}),
-            json!({"role": "assistant", "content": "a3", "reasoning_content": "r3"}),
-            json!({"role": "assistant", "content": "a4", "reasoning_content": "r4"}),
-        ];
-
-        let stripped = strip_oldest_reasoning_content(&mut msgs, 2);
-        assert_eq!(stripped, 2);
-        assert!(msgs[2].get("reasoning_content").is_none());
-        assert_eq!(msgs[2]["tool_calls"][0]["id"], "c1");
-        assert!(msgs[4].get("reasoning_content").is_none());
-        assert_eq!(msgs[4]["content"], "a2");
-        assert_eq!(msgs[5]["reasoning_content"], "r3");
-        assert_eq!(msgs[6]["reasoning_content"], "r4");
-
-        let stripped_all = strip_oldest_reasoning_content(&mut msgs, 0);
-        assert_eq!(stripped_all, 2);
-        assert!(msgs[5].get("reasoning_content").is_none());
-        assert!(msgs[6].get("reasoning_content").is_none());
-        assert_eq!(strip_oldest_reasoning_content(&mut msgs, 0), 0);
-    }
 
     #[tokio::test]
     async fn context_length_exceeded_response_has_openai_standard_code() {
