@@ -1,6 +1,6 @@
 # OminiX-Ascend
 
-OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**两套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
+OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**三套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
 
 ## 项目定位
 
@@ -24,7 +24,7 @@ OminiX 框架支持多种模态的模型推理：
 | **图像生成** | Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
 | **视频生成 & 世界模型** | Wan2.2、Cosmos |
 | **VLM & VLA（视觉语言/动作模型）** | Moxin-VLA、OpenVLA、Qwen-VL、Vote、Pi-0.5、AntVLA |
-| **语音识别** | Qwen ASR、Qwen TTS、Whisper、GPT-SoVITS、Fun-ASR |
+| **语音识别与合成 (ASR / TTS)** | Qwen3-ASR-1.7B、Qwen3-TTS-12Hz-1.7B（原生 CANN 9.3 零 `llama.cpp` 引擎 + 10 个自研 Ascend C AIV 算子）；Whisper、GPT-SoVITS、Fun-ASR |
 
 ## 性能测试
 
@@ -156,6 +156,32 @@ OminiX 框架支持多种模态的模型推理：
 | 17 | `dsv41_fused_mhc_post_collapse_norm` | `mhc_post + collapse(next_pre) + RMSNorm (+ I8)`，支撑 80× `mhc_pre` 全隐藏 | 80×/步融合 | **`0/0/0` 差异** | **`3.30×–5.65×`** | 生产激活 |
 | *CPU* | `dequant_engram_row_256` | Kunpeng-920 192 核 ARM64 NEON INT8+E8M0 → BF16（[engram.rs](deepseek-v41-ascend/src/engram.rs)） | 16-lane NEON + `prfm` | **100% bit-exact** | `188.84 GiB` 零停顿 | 生产激活 |
 
+### Qwen3-ASR & Qwen3-TTS 原生 CANN 9.3 引擎详细实测（Zero-`llama.cpp`）
+
+硬件平台：单卡 Ascend 910B1（`64 GiB HBM`，CANN `9.3.0`，支持 8 卡纯数据并行线性扩展）。全部 4 个生产产物（`qwen_asr`、`libqwen_asr_api.so`、`qwen_tts`、`libqwen_tts_api.so`）已彻底移除 `llama.cpp`（零 `libllama` / `llama.h`），集成 **10 个自研 `dav-c220-vec` Ascend C AIV 融合算子**（[qwen_aiv_kernels.cpp](tools/qwen_common/ascend_kernels/qwen_aiv_kernels.cpp)）、W8A8 Fractal-NZ `aclnnQuantMatmulWeightNz`（含原生 F16 bias 融合）、零同步 15-Group CP `AclGraph`、批处理 `AudioEncoderCann` 与多路并发 TTS 解码，并通过 `ggml-cann` `aclnnRmsNorm` 4D `rstd` 修复解锁 **`CANN0` 神经声码器（比 16 核 CPU 快 `12–15×`）**。完整技术细节与调优分析见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化报告](docs/qwen_asr_tts_cann93_opt.md)**。
+
+#### 1. Qwen3-ASR-1.7B（14 条实测音频 / `103.06 s`，13 条标注 / 785 字）
+
+| 模式（单卡 Ascend 910B1） | 总耗时 | 单卡实时倍率 (`×RT`) | 对比历史 F16 / A16W8 | CER | 8 卡纯 DP 线性扩展 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 历史原生 F16 (`B=1`, CANN 8.5) | `8.71 s` (`7.95 s` 暖) | `12.1× RT` | baseline | `0.13%` | `~97× RT` |
+| 历史原生 A16W8 (`B=1`, CANN 8.5) | `5.77 s` (`5.08 s` 暖) | `19.0× RT` | `1.57x` | `0.13%` | `~152× RT` |
+| **原生 CANN 9.3 `B=1`（W8A8 NZ + 10 AIV）** | **`1.72 s`** (`3.86 ms/tok`) | **`56.1× RT`** (`259 tok/s`) | **`4.6×` / `3.0×`** | **`0.26%` (`2/785`)** | **`~449× RT`** |
+| **原生 CANN 9.3 `B=8`（批处理编解码 + AclGraph）** | **`0.642 s`** | **`160.5× RT`** | **`13.3×` / `8.4×`** | **`0.38%` (`3/785`)** | **`~1,284× RT`** |
+| **原生 CANN 9.3 `B=14`（全量单波次端到端）** | **`0.480 s`** (`RTF 0.00466`) | **`214.7× RT`** | **`17.7×` / `11.3×`** | **`0.38%` (`3/785`)** | **`~1,718× RT`** |
+
+#### 2. Qwen3-TTS-12Hz-1.7B 吞吐与低延迟流式 TTFA（15 RVQ 组，24 kHz，全量 Qwen3-ASR 回环验证）
+
+| 模式（单卡 Ascend 910B1，`--seed 42`） | 吞吐 / 帧率 | 单步 / 声码器耗时 | 暖态 TTFA / 端到端 RTF | 对比历史基线 | 8 卡线性扩展 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 历史原生 F16 (`xvec B=1`) | `17.6 fps` (`1.41× RT`) | — | 非流式 | baseline | `~141 fps` |
+| 历史最优 A16W8 + CP Graph (`xvec B=1`) | `35.9–36.6 fps` | — | 非流式 | `2.08x` | `~293 fps` |
+| **原生 CANN 9.3 `xvec B=1`（W8A8 NZ + 零同步 CP）** | **`86.8 fps`** (稳态 `94.1 fps`) | Talker `3.43 ms` + CP `7.20 ms` | 非流式 | **`4.9×` F16 / `2.4×` A16W8** | **`~694 fps`** |
+| **原生 CANN 9.3 `xvec B=4`（4 路独立并发）** | **`188.6 fps`** (稳态 `285 fps`) | Talker `4.86 ms` + CP `9.18 ms` | 4/4 回环 ASR 通过 | **`10.7×` F16 / `5.2×` A16W8** | **`~1,509 fps`** |
+| **原生 CANN 9.3 `xvec B=8`（8 路独立并发, ZH/EN）** | **`331.7 / 306.3 fps`** (稳态 **`497 fps`**) | Talker `5.31 ms` + CP `10.80 ms` | 21/21 回环 ASR 无串音 | **`18.8×` F16 / `9.1×` A16W8** | **`~2,654 fps`** (稳态 `~3,976`) |
+| **Tier-4 低延迟流式 (`CANN0`, `first_chunk=4`, ZH/EN)** | `86.8 fps` Talker+CP | 首块声码器 **`48.1 / 52.2 ms`** | **TTFA `133.1 / 133.3 ms`** · **`RTF 0.246`** (`4.07× RT`) | **`7.4×` TTFA** vs CPU 流式 (`985 ms`) | 独立单卡低延迟 |
+| **Tier-4 低延迟流式 (`CANN0`, `first_chunk=8`, 默认)** | `86.8 fps` Talker+CP | 首块声码器 **`70.5 / 70.8 ms`** | **TTFA `196.9–200.3 ms`** · **`RTF 0.258`** (`3.88× RT`) | **9/9 音频 ASR 逐字回环通过** | 支持 C11 `qwen_tts_synthesize_stream` |
+
 ## CANN 后端
 
 CANN（Compute Architecture for Neural Networks）后端是 OminiX-Ascend 的核心组件，位于 `ggml/src/ggml-cann/`：
@@ -176,34 +202,38 @@ CANN（Compute Architecture for Neural Networks）后端是 OminiX-Ascend 的核
   - 华为 Atlas 800T A2（8× Ascend 910B1 64 GiB HBM，`>= 512 GiB` 主机内存用于 CPU Engram）
   - Huawei CANN `9.3.0`（含 `ccec`、`ld.lld`、`libascendcl.so`、`libhccl.so`、`libopapi_transformer.so`）
   - Rust `1.85+`（`cargo`）与 `g++`（提供 `ccec` 所需 C++ 标准库头文件）
-- **C++ `ggml-cann` / `llama.cpp` 多模态引擎（LLM / SD / ASR / TTS）**：
+- **Qwen3-ASR / Qwen3-TTS 原生 CANN 9.3 引擎（`tools/qwen_asr/`、`tools/qwen_tts/`，零 `llama.cpp`）**：
+  - 华为 Ascend 910B（支持单卡及多卡纯 DP 水平扩展）
+  - Huawei CANN `9.3.0`、CMake >= 3.14、C++17 + OpenMP（10 个 `dav-c220-vec` AIV 算子已以 ELF 头文件形式内置，可选通过 `compile_kernels.sh` 重新编译）
+- **C++ `ggml-cann` / `llama.cpp` 多模态引擎（LLM / SD）**：
   - 华为 Ascend NPU 硬件（Atlas 300T A2 / Atlas 300I Duo / Atlas 800T A2）
   - CANN Toolkit（8.x / 9.x 版本）
   - CMake >= 3.14、C++ 编译器（支持 C++17）
 
 ### 编译构建
 
-一条命令统一编译 LLM、SD、ASR 全部模块：
+一条命令统一编译 LLM、SD、ASR、TTS 全部模块：
 
 ```bash
 # 设置 CANN 环境变量（根据实际安装路径调整）
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
-# 统一编译（LLM + SD + ASR）
+# 统一编译（LLM + SD + 原生 ASR/TTS）
 cmake -B build -DGGML_CANN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release -j$(nproc)
 ```
 
 编译产物：
 
-| 二进制文件 | 功能 |
+| 二进制文件 / 动态库 | 功能 |
 |-----------|------|
 | `build/bin/llama-cli` | LLM 交互式推理 |
 | `build/bin/llama-bench` | LLM 性能基准测试 |
 | `build/bin/llama-server` | LLM HTTP 服务 |
 | `build/bin/ominix-diffusion-cli` | SD 图像生成 |
 | `build/bin/ominix-diffusion-server` | SD HTTP 服务 |
-| `build/bin/qwen_asr` | 语音识别 (ASR) |
+| `build/bin/qwen_asr` / `libqwen_asr_api.so` | Qwen3-ASR 原生语音识别 CLI & C11 ABI（零 `llama.cpp`） |
+| `build/bin/qwen_tts` / `libqwen_tts_api.so` | Qwen3-TTS 原生语音合成 CLI & 流式 C11 ABI（零 `llama.cpp`） |
 
 ### 运行推理
 
@@ -319,13 +349,12 @@ TALKER_CANN93_FAST=1 TALKER_CP_ZERO_SYNC=1 ./build/bin/qwen_tts \
 
 ### 验证测试结果
 
-在 Ascend 910B2 (62GB HBM) + CANN 8.5.0 上的实测数据：
-
-| 模块 | 模型 | 关键指标 |
-|------|------|----------|
-| LLM | Qwen3-8B-Q8_0 | Prompt 245.4 t/s, Generation 42.5 t/s |
-| ASR | Qwen-ASR (Q8_0) | 9.36s 音频 → 1.2s 完成识别 |
-| SD | Qwen-Image-Q8_0 (1024x1024) | 20步采样 32.04s (1.59s/it), NaN 检查全部通过 |
+| 硬件 / CANN | 模块 | 模型 | 关键指标 |
+|------|------|------|----------|
+| 1× Ascend 910B1 · CANN 9.3 | ASR | Qwen3-ASR-1.7B (W8A8 NZ, Zero-`llama.cpp`) | **`214.7× RT`** (`B=14`, 103.06s 音频 → `0.480 s`, CER `0.38%`)；`B=1` **`56.1× RT`** (`259 tok/s`, CER `0.26%`) |
+| 1× Ascend 910B1 · CANN 9.3 | TTS | Qwen3-TTS-12Hz-1.7B (W8A8 NZ, Zero-`llama.cpp`) | **`86.8 fps`** (`B=1`) · **`331.7 fps`** (`B=8`, 稳态 `497 fps`) · **`133.1 ms` 暖态 TTFA** (`CANN0` 流式, `RTF 0.246`) |
+| 1× Ascend 910B2 · CANN 8.5 | LLM | Qwen3-8B-Q8_0 | Prompt 245.4 t/s, Generation 42.5 t/s |
+| 1× Ascend 910B2 · CANN 8.5 | SD | Qwen-Image-Q8_0 (1024x1024) | 20步采样 32.04s (1.59s/it), NaN 检查全部通过 |
 
 更多 CANN 后端优化细节请参考 [LLM_CANN_OPTIMIZATIONS.md](LLM_CANN_OPTIMIZATIONS.md)。
 
@@ -355,15 +384,16 @@ OminiX-Ascend/
 │   ├── quantize/               #   └── 模型量化工具
 │   ├── ominix_diffusion/       #   └── SD 图像生成模块（cli / server）
 │   ├── qwen_image_edit/        #   └── Qwen-Image 图像编辑模块
-│   ├── qwen_asr/               #   └── Qwen-ASR 语音识别
-│   ├── qwen_tts/               #   └── Qwen-TTS 语音合成
-│   └── qwen_common/            #   └── ASR/TTS 共享模块
+│   ├── qwen_asr/               #   ├── Qwen3-ASR 原生 CANN 9.3 语音识别 + C11 ABI（零 llama.cpp）
+│   ├── qwen_tts/               #   ├── Qwen3-TTS 原生 CANN 9.3 流式/批处理语音合成 + C11 ABI（零 llama.cpp）
+│   └── qwen_common/            #   └── ASR/TTS 共享模块（含 10 个 dav-c220-vec Ascend C AIV 融合算子）
 ├── examples/                   # 示例应用
 │   └── diffusion/              #   └── Dream LLM diffusion 示例
 ├── gguf-py/                    # Python GGUF 文件操作库
 ├── docs/                       # 文档与评测基准
 │   ├── adr/                    #   ├── ADR-0001 ~ ADR-0005（DS4F 架构与优化决策记录）
 │   ├── benchmarks/             #   ├── 127 任务三阶段编码智能体完整报告与原始 CSV
+│   ├── qwen_asr_tts_cann93_opt.md # ├── Qwen3-ASR & Qwen3-TTS CANN 9.3 优化与流式 TTFA 完整报告
 │   └── backend/CANN.md         #   └── ggml-cann 后端详细文档
 └── .devops/                    # Docker 配置
     └── cann.Dockerfile         #   └── CANN 构建镜像
@@ -373,6 +403,7 @@ OminiX-Ascend/
 
 - **[OminiX-ds4f-ascend 独立仓库](https://github.com/OminiX-ai/OminiX-ds4f-ascend)**（面向 DeepSeek-V4.1-Flash 8×910B1 的精简独立仓库，与 Apple Silicon `OminiX-ds4f-cluster` 对齐）
 - **[DeepSeek-V4.1-Flash 纯 Rust 8×910B1 架构设计详解](docs/deepseek_v41_architecture.md)**
+- **[Qwen3-ASR & Qwen3-TTS 原生 CANN 9.3 优化与流式 TTFA 报告](docs/qwen_asr_tts_cann93_opt.md)**
 - **[127 任务三阶段编码智能体完整评测报告 & 原始 CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)**
 - **架构决策记录（ADRs）：** [ADR-0001](docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) · [ADR-0002](docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) · [ADR-0003](docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) · [ADR-0004](docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) · [ADR-0005](docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md)
 - **[deepseek-v41-ascend Crate 使用说明](deepseek-v41-ascend/README.md)**
