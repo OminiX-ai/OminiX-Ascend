@@ -17,16 +17,27 @@ set(SRC_FILES
 )
 
 # Native CP CANN engine: optional, enabled on Ascend where CANN headers exist.
-# We dlopen the CANN libs at runtime (see cp_cann_symbols.cpp) so nothing
-# needs to be linked — just need the toolkit headers + libdl.
+# Supports both CANN 9.x (ASCEND_HOME_PATH) and CANN 8.x (ASCEND_TOOLKIT_HOME).
+set(QWEN_CANN_HOME "")
+if(DEFINED ENV{ASCEND_HOME_PATH} AND EXISTS "$ENV{ASCEND_HOME_PATH}/aarch64-linux/include/acl/acl.h")
+    set(QWEN_CANN_HOME "$ENV{ASCEND_HOME_PATH}")
+elseif(DEFINED ENV{ASCEND_TOOLKIT_HOME} AND EXISTS "$ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include/acl/acl.h")
+    set(QWEN_CANN_HOME "$ENV{ASCEND_TOOLKIT_HOME}")
+endif()
 option(QWEN_TTS_CP_CANN "Build native CP CANN engine (Ascend only)" OFF)
-if(DEFINED ENV{ASCEND_TOOLKIT_HOME} AND EXISTS "$ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include/acl/acl.h")
+if(NOT "${QWEN_CANN_HOME}" STREQUAL "")
     set(QWEN_TTS_CP_CANN ON CACHE BOOL "" FORCE)
 endif()
 if(QWEN_TTS_CP_CANN)
-    list(APPEND SRC_FILES cp_cann_engine.cpp cp_cann_symbols.cpp
-                          talker_cann_engine.cpp)
-    message(STATUS "qwen_tts: CP CANN engine ENABLED (+ native Talker)")
+    list(APPEND SRC_FILES
+        cp_cann_engine.cpp
+        cp_cann_engine_v2.cpp
+        cp_cann_symbols.cpp
+        talker_cann_engine.cpp
+        talker_cann_engine_v2.cpp
+        ../qwen_common/ascend_kernels/qwen_aiv_runtime.cpp
+    )
+    message(STATUS "qwen_tts: CP CANN engine ENABLED (+ native Talker + CANN 9.3 AIV V2 from ${QWEN_CANN_HOME})")
 endif()
 
 # -----------------------------------------------------------------------------
@@ -60,18 +71,7 @@ if(QWEN_TTS_ASCENDC)
     message(STATUS "qwen_tts: AscendC kernels ENABLED (W4.1 fused_attn_sublayer)")
 endif()
 
-# llama.cpp fallback Talker path: optional, default OFF. When OFF, the
-# `--llama_fallback` runtime flag prints a clear error and exits; the
-# native TalkerCannEngine is the only backbone path. When ON, llama.cpp
-# is linked and `--llama_fallback` runs the original hybrid code path.
-option(QWEN_TTS_LLAMA "Link llama.cpp fallback into qwen_tts" OFF)
-if(QWEN_TTS_LLAMA)
-    message(STATUS "qwen_tts: llama.cpp fallback ENABLED (QWEN_TTS_LLAMA=ON)")
-else()
-    message(STATUS "qwen_tts: llama.cpp fallback DISABLED "
-                   "(native-only; enable with -DQWEN_TTS_LLAMA=ON)")
-endif()
-
+# Native-only Ascend CANN build — ZERO llama.cpp (libllama / llama.h) dependency!
 # kissfft library for STFT computation
 set(KISSFFT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/kissfft)
 set(KISSFFT_SRC
@@ -82,16 +82,8 @@ list(APPEND SRC_FILES ${KISSFFT_SRC})
 
 add_executable(${TARGET} ${SRC_FILES})
 
-# Base deps. llama is only linked when QWEN_TTS_LLAMA=ON. The `llama.h`
-# header is still included by talker.h for type declarations (llama_batch
-# field, etc.) so we keep the include path visible in both configs; the
-# actual library is skipped in the OFF case.
+# Base deps: pure ggml + qwen_common (ZERO llama.cpp / libllama / llama.h).
 target_link_libraries     (${TARGET} PUBLIC ggml qwen_common)
-target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/include)
-if(QWEN_TTS_LLAMA)
-    target_link_libraries     (${TARGET} PUBLIC llama)
-    target_compile_definitions(${TARGET} PRIVATE QWEN_TTS_LLAMA=1)
-endif()
 
 # Native CP CANN engine: implemented via dlopen/dlsym at runtime to sidestep
 # CANN stub-lib circular deps. We only need libdl + the toolkit headers.
@@ -100,7 +92,8 @@ if(QWEN_TTS_CP_CANN)
     target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS})
     target_compile_definitions(${TARGET} PRIVATE QWEN_TTS_HAS_CP_CANN=1)
     target_include_directories(${TARGET} PRIVATE
-        $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include)
+        ${QWEN_CANN_HOME}/aarch64-linux/include
+        ${QWEN_CANN_HOME}/include)
 endif()
 if(QWEN_TTS_ASCENDC)
     # Static link with the AscendC library + the auto-generated host stub
@@ -129,18 +122,11 @@ endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties     (${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_compile_definitions(${TARGET} PRIVATE LLAMA_BUILD)
-    target_compile_definitions(${TARGET} PUBLIC  LLAMA_SHARED)
 endif()
 
 set_target_properties(${TARGET} PROPERTIES OUTPUT_NAME ${TARGET})
 if(LLAMA_TOOLS_INSTALL)
     install(TARGETS ${TARGET} RUNTIME)
-endif()
-# `common` is llama.cpp's utility lib (PUBLIC-links libllama). Only needed
-# when we're actually on the llama.cpp path. qwen_tts sources don't use it.
-if(QWEN_TTS_LLAMA)
-    target_link_libraries  (${TARGET} PRIVATE common)
 endif()
 target_link_libraries  (${TARGET} PRIVATE Threads::Threads)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
@@ -176,8 +162,11 @@ set(API_SRC_FILES
 if(QWEN_TTS_CP_CANN)
     list(APPEND API_SRC_FILES
         cp_cann_engine.cpp
+        cp_cann_engine_v2.cpp
         cp_cann_symbols.cpp
         talker_cann_engine.cpp
+        talker_cann_engine_v2.cpp
+        ../qwen_common/ascend_kernels/qwen_aiv_runtime.cpp
     )
 endif()
 
@@ -194,22 +183,17 @@ target_link_libraries     (${API_TARGET} PUBLIC ggml qwen_common)
 target_link_libraries     (${API_TARGET} PRIVATE Threads::Threads)
 target_include_directories(${API_TARGET} PUBLIC  .)
 target_include_directories(${API_TARGET} PRIVATE
-    ${CMAKE_SOURCE_DIR}/include   # llama.h visible for talker.h (fallback types)
     ../.. ../../vendor ${KISSFFT_DIR}
     $ENV{ASCEND_TOOLKIT_HOME}/include)
 target_compile_features   (${API_TARGET} PRIVATE cxx_std_17)
 set_target_properties     (${API_TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-if(QWEN_TTS_LLAMA)
-    target_link_libraries     (${API_TARGET} PUBLIC llama)
-    target_compile_definitions(${API_TARGET} PRIVATE QWEN_TTS_LLAMA=1)
-endif()
-
 if(QWEN_TTS_CP_CANN)
     target_link_libraries(${API_TARGET} PRIVATE ${CMAKE_DL_LIBS})
     target_compile_definitions(${API_TARGET} PRIVATE QWEN_TTS_HAS_CP_CANN=1)
     target_include_directories(${API_TARGET} PRIVATE
-        $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include)
+        ${QWEN_CANN_HOME}/aarch64-linux/include
+        ${QWEN_CANN_HOME}/include)
 endif()
 if(QWEN_TTS_ASCENDC)
     target_link_libraries(${API_TARGET} PRIVATE qwen_tts_ascendc_kernels)
@@ -261,60 +245,18 @@ install(TARGETS ${API_TARGET}
     RUNTIME DESTINATION bin)
 install(FILES qwen_tts_api.h DESTINATION include)
 
-# Test: Code Predictor verification
-set(TEST_CP_SRC
-    test_code_predictor.cpp
-    talker.cpp
-    model_defs.cpp
-)
-add_executable(test_code_predictor ${TEST_CP_SRC})
-target_link_libraries     (test_code_predictor PUBLIC ggml llama qwen_common)
-target_link_libraries     (test_code_predictor PRIVATE Threads::Threads common)
-target_include_directories(test_code_predictor PUBLIC  .)
-target_include_directories(test_code_predictor PRIVATE ../.. ../../vendor)
-target_compile_definitions(test_code_predictor PRIVATE QWEN_TTS_LLAMA=1)
-target_compile_features   (test_code_predictor PRIVATE cxx_std_17)
-
-# Test: Talker LLM integration
-set(TEST_TALKER_SRC
-    test_talker.cpp
-    talker.cpp
-    model_defs.cpp
-)
-add_executable(test_talker ${TEST_TALKER_SRC})
-target_link_libraries     (test_talker PUBLIC ggml llama qwen_common)
-target_link_libraries     (test_talker PRIVATE Threads::Threads common)
-target_include_directories(test_talker PUBLIC  .)
-target_include_directories(test_talker PRIVATE ../.. ../../vendor)
-target_compile_definitions(test_talker PRIVATE QWEN_TTS_LLAMA=1)
-target_compile_features   (test_talker PRIVATE cxx_std_17)
-
-# Test: Speech Tokenizer Encoder
+# Test: Speech Tokenizer Encoder (zero llama.cpp)
 set(TEST_ENCODER_SRC
     test_encoder.cpp
     speech_tokenizer_encoder.cpp
     model_defs.cpp
 )
 add_executable(test_encoder ${TEST_ENCODER_SRC})
-target_link_libraries     (test_encoder PUBLIC ggml llama qwen_common)
-target_link_libraries     (test_encoder PRIVATE Threads::Threads common)
+target_link_libraries     (test_encoder PUBLIC ggml qwen_common)
+target_link_libraries     (test_encoder PRIVATE Threads::Threads)
 target_include_directories(test_encoder PUBLIC  .)
 target_include_directories(test_encoder PRIVATE ../.. ../../vendor)
 target_compile_features   (test_encoder PRIVATE cxx_std_17)
-
-# Test: CP autoregressive flow
-set(TEST_CP_FLOW_SRC
-    test_cp_flow.cpp
-    talker.cpp
-    model_defs.cpp
-)
-add_executable(test_cp_flow ${TEST_CP_FLOW_SRC})
-target_link_libraries     (test_cp_flow PUBLIC ggml llama qwen_common)
-target_link_libraries     (test_cp_flow PRIVATE Threads::Threads common)
-target_include_directories(test_cp_flow PUBLIC  .)
-target_include_directories(test_cp_flow PRIVATE ../.. ../../vendor)
-target_compile_definitions(test_cp_flow PRIVATE QWEN_TTS_LLAMA=1)
-target_compile_features   (test_cp_flow PRIVATE cxx_std_17)
 
 # Test: BPE Tokenizer
 add_executable(test_tokenizer test_tokenizer.cpp)
@@ -322,74 +264,65 @@ target_link_libraries     (test_tokenizer PRIVATE Threads::Threads qwen_common)
 target_include_directories(test_tokenizer PRIVATE . ../.. ../../vendor)
 target_compile_features   (test_tokenizer PRIVATE cxx_std_17)
 
-# Test: native TalkerCannEngine (Ascend only). Only built when the CANN
-# engine source is present — it depends on cp_cann_symbols + the aclnn
-# headers. The test pulls in the engine and its symbol loader directly; it
-# does NOT link talker.cpp (no need for the llama.cpp Talker path).
+# Test: native TalkerCannEngine (Ascend only, zero llama.cpp).
 if(QWEN_TTS_CP_CANN)
     add_executable(test_talker_native
         test_talker_native.cpp
         talker_cann_engine.cpp
+        talker_cann_engine_v2.cpp
+        ../qwen_common/ascend_kernels/qwen_aiv_runtime.cpp
         cp_cann_symbols.cpp
         model_defs.cpp
     )
-    target_link_libraries     (test_talker_native PUBLIC ggml llama qwen_common)
-    target_link_libraries     (test_talker_native PRIVATE Threads::Threads common
-                                                           ${CMAKE_DL_LIBS})
+    target_link_libraries     (test_talker_native PUBLIC ggml qwen_common)
+    target_link_libraries     (test_talker_native PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_include_directories(test_talker_native PUBLIC  .)
     target_include_directories(test_talker_native PRIVATE ../.. ../../vendor
-        $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include
-        $ENV{ASCEND_TOOLKIT_HOME}/include)
+        ${QWEN_CANN_HOME}/aarch64-linux/include
+        ${QWEN_CANN_HOME}/include)
     target_compile_definitions(test_talker_native PRIVATE QWEN_TTS_HAS_CP_CANN=1)
     target_compile_features   (test_talker_native PRIVATE cxx_std_17)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
         target_compile_options(test_talker_native PRIVATE -march=armv8.2-a+fp16)
     endif()
 
-    # Diagnostic harness: batched vs iterative forward_prefill cos-sim on
-    # synthetic scales + real-embedding-dump replay (see Track A §8 entry
-    # in NATIVE_TTS_CONTRACT.md for the use case).
     add_executable(test_prefill_diff
         test_prefill_diff.cpp
         talker_cann_engine.cpp
+        talker_cann_engine_v2.cpp
+        ../qwen_common/ascend_kernels/qwen_aiv_runtime.cpp
         cp_cann_symbols.cpp
         model_defs.cpp
     )
-    target_link_libraries     (test_prefill_diff PUBLIC ggml llama qwen_common)
-    target_link_libraries     (test_prefill_diff PRIVATE Threads::Threads common
-                                                           ${CMAKE_DL_LIBS})
+    target_link_libraries     (test_prefill_diff PUBLIC ggml qwen_common)
+    target_link_libraries     (test_prefill_diff PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_include_directories(test_prefill_diff PUBLIC  .)
     target_include_directories(test_prefill_diff PRIVATE ../.. ../../vendor
-        $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include
-        $ENV{ASCEND_TOOLKIT_HOME}/include)
+        ${QWEN_CANN_HOME}/aarch64-linux/include
+        ${QWEN_CANN_HOME}/include)
     target_compile_definitions(test_prefill_diff PRIVATE QWEN_TTS_HAS_CP_CANN=1)
     target_compile_features   (test_prefill_diff PRIVATE cxx_std_17)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
         target_compile_options(test_prefill_diff PRIVATE -march=armv8.2-a+fp16)
     endif()
 
-    # W4.1.2 offline-diff harness: dispatch the fused_attn_sublayer AscendC
-    # kernel on a synthetic fixture and compare its output against the same
-    # math run in host-F32. Gate: max-abs-diff ≤ 1e-2.
     if(QWEN_TTS_ASCENDC)
         add_executable(test_fused_attn_diff
             ascendc/test_fused_attn_diff.cpp
             cp_cann_symbols.cpp
         )
-        target_link_libraries     (test_fused_attn_diff PUBLIC ggml llama qwen_common)
-        target_link_libraries     (test_fused_attn_diff PRIVATE Threads::Threads common
+        target_link_libraries     (test_fused_attn_diff PUBLIC ggml qwen_common)
+        target_link_libraries     (test_fused_attn_diff PRIVATE Threads::Threads
                                                                  ${CMAKE_DL_LIBS}
                                                                  qwen_tts_ascendc_kernels)
         target_include_directories(test_fused_attn_diff PUBLIC  .)
         target_include_directories(test_fused_attn_diff PRIVATE ../.. ../../vendor
-            $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include
-            $ENV{ASCEND_TOOLKIT_HOME}/include
+            ${QWEN_CANN_HOME}/aarch64-linux/include
+            ${QWEN_CANN_HOME}/include
             ${CMAKE_BINARY_DIR}/include/qwen_tts_ascendc_kernels)
         target_compile_definitions(test_fused_attn_diff PRIVATE QWEN_TTS_HAS_CP_CANN=1
                                                                  QWEN_TTS_HAS_ASCENDC=1)
         target_compile_features   (test_fused_attn_diff PRIVATE cxx_std_17)
-        # The ascendc_library() macro produces PIC object files; any target
-        # that links it must also be PIC.
         set_target_properties     (test_fused_attn_diff PROPERTIES
                                     POSITION_INDEPENDENT_CODE ON)
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
@@ -397,51 +330,34 @@ if(QWEN_TTS_CP_CANN)
         endif()
     endif()
 
-    # Diagnostic: per-row aclnnMm(W, X_col) vs batched aclnnMm(X, W^T strided).
-    # Verifies the strided-weight view pattern used in forward_prefill matches
-    # the contiguous-weight pattern used in forward_decode.
     add_executable(test_mm_diff
         test_mm_diff.cpp
         cp_cann_symbols.cpp
     )
-    target_link_libraries     (test_mm_diff PUBLIC ggml llama qwen_common)
-    target_link_libraries     (test_mm_diff PRIVATE Threads::Threads common
-                                                           ${CMAKE_DL_LIBS})
+    target_link_libraries     (test_mm_diff PUBLIC ggml qwen_common)
+    target_link_libraries     (test_mm_diff PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     target_include_directories(test_mm_diff PUBLIC  .)
     target_include_directories(test_mm_diff PRIVATE ../.. ../../vendor
-        $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include
-        $ENV{ASCEND_TOOLKIT_HOME}/include)
+        ${QWEN_CANN_HOME}/aarch64-linux/include
+        ${QWEN_CANN_HOME}/include)
     target_compile_definitions(test_mm_diff PRIVATE QWEN_TTS_HAS_CP_CANN=1)
     target_compile_features   (test_mm_diff PRIVATE cxx_std_17)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
         target_compile_options(test_mm_diff PRIVATE -march=armv8.2-a+fp16)
     endif()
 
-    # -------------------------------------------------------------------------
-    # G1 HARD GATE feasibility probe: test_aclgraph_smoke.
-    #
-    # Answers the single open question from G0: does
-    # `aclmdlRICaptureTaskUpdateBegin/End` accept rebinding of RoPE slice
-    # ptrs / KV-cache write offset / FIAv2 `seq_len` on an already-captured
-    # `aclOpExecutor`? See ACLGRAPH_CONTRACT.md §5 G1 for the gate logic.
-    #
-    # Gated on QWEN_TTS_ACLGRAPH_SMOKE=ON (default OFF; only built when the
-    # G1 agent is running). No behavioural impact on the main qwen_tts
-    # binary — this is a standalone harness.
-    # -------------------------------------------------------------------------
     option(QWEN_TTS_ACLGRAPH_SMOKE "Build G1 aclGraph capture/replay smoke test" OFF)
     if(QWEN_TTS_ACLGRAPH_SMOKE)
         add_executable(test_aclgraph_smoke
             test_aclgraph_smoke.cpp
             cp_cann_symbols.cpp
         )
-        target_link_libraries     (test_aclgraph_smoke PUBLIC ggml llama qwen_common)
-        target_link_libraries     (test_aclgraph_smoke PRIVATE Threads::Threads common
-                                                                 ${CMAKE_DL_LIBS})
+        target_link_libraries     (test_aclgraph_smoke PUBLIC ggml qwen_common)
+        target_link_libraries     (test_aclgraph_smoke PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
         target_include_directories(test_aclgraph_smoke PUBLIC  .)
         target_include_directories(test_aclgraph_smoke PRIVATE ../.. ../../vendor
-            $ENV{ASCEND_TOOLKIT_HOME}/aarch64-linux/include
-            $ENV{ASCEND_TOOLKIT_HOME}/include)
+            ${QWEN_CANN_HOME}/aarch64-linux/include
+            ${QWEN_CANN_HOME}/include)
         target_compile_definitions(test_aclgraph_smoke PRIVATE QWEN_TTS_HAS_CP_CANN=1
                                                                 TALKER_CP_ACLGRAPH_SMOKE=1)
         target_compile_features   (test_aclgraph_smoke PRIVATE cxx_std_17)

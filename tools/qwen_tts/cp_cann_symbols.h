@@ -507,6 +507,116 @@ struct CannSyms {
     aclError (*aclmdlRICaptureTaskUpdateBegin)(aclrtStream, aclrtTaskGrp);
     aclError (*aclmdlRICaptureTaskUpdateEnd)(aclrtStream);
 
+    // ---- Custom Ascend C Binary Loading & Kernel Launch (CANN 9.3+) --------
+    // Loads precompiled dav-c220-vec ELF binaries directly from memory and
+    // dispatches fused AIV kernels with host-packed argument structs.
+    // Struct types come from <acl/acl_rt.h> (CANN 9.3+); on older headers we
+    // keep void* compatible signatures via forward/opaque pointers so older
+    // toolkits still compile cleanly.
+    aclError (*aclrtBinaryLoadFromData)(
+        const void *data, size_t length, const void *options,
+        void **binHandle);
+    aclError (*aclrtBinaryUnLoad)(void *binHandle);
+    aclError (*aclrtBinaryGetFunction)(
+        const void *binHandle, const char *kernelName, void **funcHandle);
+    aclError (*aclrtLaunchKernelWithHostArgs)(
+        void *funcHandle, uint32_t numBlocks, aclrtStream stream,
+        void *cfg, void *hostArgs, size_t argsSize,
+        void *placeHolderArray, size_t placeHolderNum);
+    aclError (*aclrtCreateEventExWithFlag)(aclrtEvent *event, uint32_t flag);
+
+    // ---- CANN 9.3+ FRACTAL_NZ Format Cast (supports INT8 & F16 NZ) ---------
+    // Converts [K, N] ND weights into hardware-optimal FRACTAL_NZ_C0_32 (INT8)
+    // or FRACTAL_NZ_C0_16 (F16) buffers for aclnnQuantMatmulWeightNz /
+    // aclnnMatmulWeightNz.
+    aclnnStatus (*aclnnNpuFormatCastCalculateSizeAndFormat)(
+        const aclTensor *srcTensor, int dstFormat, int additionalDtype,
+        int64_t **dstShape, uint64_t *dstShapeSize, int *actualFormat);
+    aclnnStatus (*aclnnNpuFormatCastGetWorkspaceSize)(
+        const aclTensor *srcTensor, aclTensor *dstTensor,
+        uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnNpuFormatCast)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    // ---- CANN 9.3+ True W8A8 Quantized Matmul (NZ + ND) --------------------
+    // INT8 x INT8 -> F16 on Cube cores with per-token F32 activation scale
+    // (`x1Scale`) and per-channel F32 weight scale (`x2Scale`). Works for BOTH
+    // prefill (M > 1) and decode (M = 1), replacing A16W8 dequant overhead.
+    aclnnStatus (*aclnnQuantMatmulWeightNzGetWorkspaceSize)(
+        const aclTensor *x1, const aclTensor *x2,
+        const aclTensor *x1Scale, const aclTensor *x2Scale,
+        const aclTensor *yScale, const aclTensor *x1Offset,
+        const aclTensor *x2Offset, const aclTensor *yOffset,
+        const aclTensor *bias, bool transposeX1, bool transposeX2,
+        int64_t groupSize, aclTensor *out, uint64_t *workspaceSize,
+        aclOpExecutor **executor);
+    aclnnStatus (*aclnnQuantMatmulWeightNz)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    aclnnStatus (*aclnnQuantMatmulV5GetWorkspaceSize)(
+        const aclTensor *x1, const aclTensor *x2,
+        const aclTensor *x1Scale, const aclTensor *x2Scale,
+        const aclTensor *yScale, const aclTensor *x1Offset,
+        const aclTensor *x2Offset, const aclTensor *yOffset,
+        const aclTensor *bias, bool transposeX1, bool transposeX2,
+        int64_t groupSize, aclTensor *out, uint64_t *workspaceSize,
+        aclOpExecutor **executor);
+    aclnnStatus (*aclnnQuantMatmulV5)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    // ---- Dynamic per-token INT8 quantization fallback (aclnnDynamicQuant) --
+    aclnnStatus (*aclnnDynamicQuantGetWorkspaceSize)(
+        const aclTensor *x, const aclTensor *smoothScalesOptional,
+        const aclTensor *yOut, const aclTensor *scaleOut,
+        uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnDynamicQuant)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    // ---- Native Conv2D / AudioEncoder / ASR Decode Ops ---------------------
+    aclnnStatus (*aclnnConvolutionGetWorkspaceSize)(
+        const aclTensor *input, const aclTensor *weight, const aclTensor *bias,
+        const aclIntArray *stride, const aclIntArray *padding,
+        const aclIntArray *dilation, bool transposed,
+        const aclIntArray *outputPadding, int64_t groups, aclTensor *output,
+        int8_t cubeMathType, uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnConvolution)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    aclnnStatus (*aclnnArgMaxGetWorkspaceSize)(
+        const aclTensor *self, int64_t dim, bool keepdim, aclTensor *out,
+        uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnArgMax)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    aclnnStatus (*aclnnEmbeddingGetWorkspaceSize)(
+        const aclTensor *weight, const aclTensor *indices, const aclTensor *out,
+        uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnEmbedding)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    aclnnStatus (*aclnnAddmmGetWorkspaceSize)(
+        const aclTensor *self, const aclTensor *mat1, const aclTensor *mat2,
+        const aclScalar *beta, const aclScalar *alpha, aclTensor *out,
+        int8_t cubeMathType, uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnAddmm)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
+    aclnnStatus (*aclnnAddmmWeightNzGetWorkspaceSize)(
+        const aclTensor *self, const aclTensor *mat1, const aclTensor *mat2,
+        const aclScalar *beta, const aclScalar *alpha, aclTensor *out,
+        int8_t cubeMathType, uint64_t *workspaceSize, aclOpExecutor **executor);
+    aclnnStatus (*aclnnAddmmWeightNz)(
+        void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
+        aclrtStream stream);
+
     bool is_ready() const { return aclrtMalloc != nullptr; }
 
     // Separate capability flag: aclGraph is optional. Callers that want to
@@ -631,6 +741,62 @@ struct CannSyms {
     bool has_layer_norm() const {
         return aclnnLayerNormGetWorkspaceSize != nullptr &&
                aclnnLayerNorm                 != nullptr;
+    }
+
+    bool has_custom_aiv() const {
+        return aclrtBinaryLoadFromData       != nullptr &&
+               aclrtBinaryUnLoad             != nullptr &&
+               aclrtBinaryGetFunction        != nullptr &&
+               aclrtLaunchKernelWithHostArgs != nullptr;
+    }
+
+    bool has_npu_format_cast() const {
+        return aclnnNpuFormatCastCalculateSizeAndFormat != nullptr &&
+               aclnnNpuFormatCastGetWorkspaceSize       != nullptr &&
+               aclnnNpuFormatCast                       != nullptr;
+    }
+
+    bool has_quant_matmul_nz() const {
+        return aclnnQuantMatmulWeightNzGetWorkspaceSize != nullptr &&
+               aclnnQuantMatmulWeightNz                 != nullptr &&
+               has_npu_format_cast();
+    }
+
+    bool has_quant_matmul_v5() const {
+        return aclnnQuantMatmulV5GetWorkspaceSize != nullptr &&
+               aclnnQuantMatmulV5                 != nullptr;
+    }
+
+    bool has_dynamic_quant() const {
+        return aclnnDynamicQuantGetWorkspaceSize != nullptr &&
+               aclnnDynamicQuant                 != nullptr;
+    }
+
+    bool has_convolution() const {
+        return aclnnConvolutionGetWorkspaceSize != nullptr &&
+               aclnnConvolution                 != nullptr &&
+               aclCreateIntArray                != nullptr &&
+               aclDestroyIntArray               != nullptr;
+    }
+
+    bool has_argmax() const {
+        return aclnnArgMaxGetWorkspaceSize != nullptr &&
+               aclnnArgMax                 != nullptr;
+    }
+
+    bool has_embedding() const {
+        return aclnnEmbeddingGetWorkspaceSize != nullptr &&
+               aclnnEmbedding                 != nullptr;
+    }
+
+    bool has_addmm() const {
+        return aclnnAddmmGetWorkspaceSize != nullptr &&
+               aclnnAddmm                 != nullptr;
+    }
+
+    bool has_addmm_nz() const {
+        return aclnnAddmmWeightNzGetWorkspaceSize != nullptr &&
+               aclnnAddmmWeightNz                 != nullptr;
     }
 };
 

@@ -457,89 +457,35 @@ TalkerLLM::~TalkerLLM() {
         talker_cann_engine_ = nullptr;
     }
 #endif
-#if defined(QWEN_TTS_LLAMA)
-    if (cp_llama_ctx_) {
-        llama_free(cp_llama_ctx_);
-        cp_llama_ctx_ = nullptr;
-    }
-    if (cp_llama_model_) {
-        llama_model_free(cp_llama_model_);
-        cp_llama_model_ = nullptr;
-    }
-    if (llama_ctx_) {
-        llama_free(llama_ctx_);
-        llama_ctx_ = nullptr;
-    }
-    if (llama_model_) {
-        llama_model_free(llama_model_);
-        llama_model_ = nullptr;
-    }
-    if (talker_step_batch_ready_) {
-        llama_batch_free(talker_step_batch_);
-        talker_step_batch_ready_ = false;
-    }
-#endif
 }
 
 // ============================================================================
 // TalkerLLM: load_model
 // ============================================================================
 
-bool TalkerLLM::load_model(const std::string &talker_llama_path,
+static void read_embedding_row(ggml_tensor *t, int row, float *out, int dim);
+
+bool TalkerLLM::load_model(const std::string &talker_backbone_path,
                              const std::string &talker_embed_path,
                              const std::string &code_predictor_path,
                              int n_threads,
                              int n_gpu_layers,
-                             const std::string &cp_llama_path,
+                             const std::string &cp_legacy_unused,
                              bool use_cp_cann,
                              bool use_talker_cann) {
-    // 1. Load custom embedding/head tensors from original Talker GGUF
+    (void)n_gpu_layers;
+    (void)cp_legacy_unused;
+
+    // 1. Load custom embedding/head tensors from Talker GGUF
     ContextParams embed_params;
     embed_params.n_threads = n_threads;
     embed_session_ =
         std::make_unique<InferenceSession<TalkerEmbeddingModel>>(
             talker_embed_path, embed_params);
     talker_config_ = embed_session_->get_model().config;
-
-    // 2. Load Talker backbone via llama.cpp (llama-compatible GGUF)
-#if defined(QWEN_TTS_LLAMA)
-    llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = n_gpu_layers;
-
-    llama_model_ = llama_model_load_from_file(talker_llama_path.c_str(),
-                                               model_params);
-    if (!llama_model_) {
-        printf("[talker] failed to load llama.cpp backbone from %s\n",
-               talker_llama_path.c_str());
-        return false;
-    }
-
-    n_embd_ = llama_model_n_embd(llama_model_);
-    printf("[talker] llama.cpp backbone: n_embd=%d\n", n_embd_);
-
-    llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = 4096;
-    ctx_params.n_threads = n_threads;
-    ctx_params.n_threads_batch = n_threads;
-    ctx_params.embeddings = true;   // Get hidden states, not logits
-    ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-
-    llama_ctx_ = llama_init_from_model(llama_model_, ctx_params);
-    if (!llama_ctx_) {
-        printf("[talker] failed to create llama context\n");
-        return false;
-    }
-    printf("[talker] llama.cpp backbone loaded\n");
-#else
-    // Built without QWEN_TTS_LLAMA — native Talker CANN engine is the only
-    // backbone path. n_embd_ is populated from the embedding GGUF below.
     n_embd_ = talker_config_.hidden_size;
-    printf("[talker] llama.cpp disabled at build time (QWEN_TTS_LLAMA=OFF); "
-           "native path required\n");
-    (void)n_gpu_layers;
-#endif
 
-    // 3. Load Code Predictor
+    // 2. Load Code Predictor weights
     ContextParams cp_params;
     cp_params.n_threads = n_threads;
     cp_session_ =
@@ -550,89 +496,48 @@ bool TalkerLLM::load_model(const std::string &talker_llama_path,
     // Set thread count for CP parallel matvec
     cp_n_threads = n_threads;
 
-    // 4. Optionally load CP transformer via llama.cpp (for NPU acceleration)
-#if defined(QWEN_TTS_LLAMA)
-    if (!cp_llama_path.empty()) {
-        printf("[talker] loading CP llama.cpp backend from %s\n",
-               cp_llama_path.c_str());
-
-        llama_model_params cp_model_params = llama_model_default_params();
-        cp_model_params.n_gpu_layers = n_gpu_layers;
-
-        cp_llama_model_ = llama_model_load_from_file(cp_llama_path.c_str(),
-                                                       cp_model_params);
-        if (!cp_llama_model_) {
-            printf("[talker] WARN: failed to load CP llama model, falling back to CPU\n");
-        } else {
-            int cp_n_embd = llama_model_n_embd(cp_llama_model_);
-            printf("[talker] CP llama.cpp: n_embd=%d\n", cp_n_embd);
-
-            llama_context_params cp_ctx_params = llama_context_default_params();
-            cp_ctx_params.n_ctx = 32;         // CP max seq = 17
-            cp_ctx_params.n_threads = n_threads;
-            cp_ctx_params.n_threads_batch = n_threads;
-            cp_ctx_params.embeddings = true;  // Get hidden states, not logits
-            cp_ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-
-            cp_llama_ctx_ = llama_init_from_model(cp_llama_model_, cp_ctx_params);
-            if (!cp_llama_ctx_) {
-                printf("[talker] WARN: failed to create CP llama context, falling back to CPU\n");
-                llama_model_free(cp_llama_model_);
-                cp_llama_model_ = nullptr;
-            } else {
-                cp_use_llama_ = true;
-                printf("[talker] CP llama.cpp backend loaded (NPU-accelerated)\n");
-            }
-        }
-    }
-#else
-    if (!cp_llama_path.empty()) {
-        printf("[talker] --cp_model ignored: built without QWEN_TTS_LLAMA "
-               "(rebuild with -DQWEN_TTS_LLAMA=ON to enable llama.cpp CP path)\n");
-    }
-#endif
-
-    // 5. Optionally enable native CP CANN engine (direct ACL ops).
-    //    Takes precedence over llama.cpp CP path when both are requested.
+    // 3. Initialize native CP CANN engine (direct ACL ops + V2 zero-sync single-graph).
 #if defined(QWEN_TTS_HAS_CP_CANN)
     if (use_cp_cann) {
         init_cp_f32_weights();
         cp_cann_engine_ = new CpCannEngine();
-        // Stretch S1: TALKER_W8_QUANT=1 env toggles A16W8 INT8 weight matmul
-        // in the CP engine. Mirrors the existing TALKER_NZ_WEIGHTS pattern
-        // inside CpCannEngine::init — we call the setter here so the flag is
-        // live before init() runs (init re-checks the env and honours either
-        // path). Empty / "0" values count as "off" to match the engine-side
-        // gating.
         {
             const char *w8_env = getenv("TALKER_W8_QUANT");
             if (w8_env && w8_env[0] != '\0' && w8_env[0] != '0') {
                 cp_cann_engine_->set_use_w8_weights(true);
             }
         }
-        // CpWeightsF32 mirrors TalkerLLM::CPWeightsF32 field-for-field; this
-        // avoids a deep copy but relies on the two structs staying in sync.
         const CpWeightsF32 &cp_view =
             *reinterpret_cast<const CpWeightsF32 *>(&cp_f32_);
         if (cp_cann_engine_->init(cp_view, cp_config_, 0)) {
             cp_use_cann_ = true;
-            // Native CANN owns CP now; release the llama.cpp CP context to
-            // avoid holding duplicate NPU KV buffers.
-#if defined(QWEN_TTS_LLAMA)
-            if (cp_llama_ctx_) {
-                llama_free(cp_llama_ctx_);
-                cp_llama_ctx_ = nullptr;
+            // CANN 9.3+ Zero-Sync Single-Graph CP: upload all 15 CP codec
+            // embedding tables as F16 onto NPU so predict_code_groups() runs
+            // all 15 RVQ groups in ONE single captured aclGraph with 1 sync!
+            if (cp_cann_engine_->v2_w8a8_ready() && cp_session_) {
+                auto &cp_m = cp_session_->get_model();
+                const int ng = static_cast<int>(cp_m.codec_embeddings_.size());
+                const int vocab_sz = cp_config_.vocab_size;
+                const int t_dim = cp_config_.talker_hidden_size;
+                std::vector<std::vector<float>> emb_storage(ng);
+                std::vector<const float *> emb_ptrs(ng, nullptr);
+                bool emb_ok = (ng == cp_config_.num_code_groups - 1);
+                for (int g = 0; emb_ok && g < ng; ++g) {
+                    emb_storage[g].resize(static_cast<size_t>(vocab_sz) * t_dim);
+                    for (int r = 0; r < vocab_sz; ++r) {
+                        read_embedding_row(cp_m.codec_embeddings_[g], r,
+                                           emb_storage[g].data() + static_cast<size_t>(r) * t_dim,
+                                           t_dim);
+                    }
+                    emb_ptrs[g] = emb_storage[g].data();
+                }
+                if (emb_ok) {
+                    cp_cann_engine_->upload_codec_embeddings_f16(
+                        emb_ptrs, vocab_sz, t_dim);
+                }
             }
-            if (cp_llama_model_) {
-                llama_model_free(cp_llama_model_);
-                cp_llama_model_ = nullptr;
-            }
-#endif
-            cp_use_llama_ = false;
         } else {
-            printf("[talker] WARN: CP CANN engine init failed, "
-                   "falling back to %s path\n",
-                   cp_use_llama_ ? "llama.cpp" : "CPU");
+            printf("[talker] WARN: CP CANN engine init failed, falling back to CPU CP path\n");
             delete cp_cann_engine_;
             cp_cann_engine_ = nullptr;
         }
@@ -643,48 +548,61 @@ bool TalkerLLM::load_model(const std::string &talker_llama_path,
 
     printf("[talker] all components loaded (hidden=%d, groups=%d, cp_threads=%d, cp=%s)\n",
            n_embd_, talker_config_.num_code_groups, cp_n_threads,
-           cp_use_cann_ ? "cann-native" : (cp_use_llama_ ? "llama.cpp" : "cpu"));
+           cp_use_cann_ ? "cann-native" : "cpu");
 
-    // 6. Optionally enable native Talker backbone engine.
-    //    When active, it replaces llama.cpp for the main Talker transformer.
+    // 4. Initialize native Talker backbone engine (zero llama.cpp).
 #if defined(QWEN_TTS_HAS_CP_CANN)
     if (use_talker_cann) {
         talker_cann_engine_ = new TalkerCannEngine();
-        // Stretch S1: TALKER_W8_QUANT=1 env toggles A16W8 INT8 weight matmul
-        // in the Talker backbone. Engine's init_from_gguf reads the same env
-        // var internally; calling the setter here makes the opt-in explicit
-        // at the call site for readability. Same empty/"0" = "off" semantics.
         {
             const char *w8_env = getenv("TALKER_W8_QUANT");
             if (w8_env && w8_env[0] != '\0' && w8_env[0] != '0') {
                 talker_cann_engine_->set_use_w8_weights(true);
             }
         }
-        if (talker_cann_engine_->init_from_gguf(talker_llama_path,
+        if (talker_cann_engine_->init_from_gguf(talker_backbone_path,
                                                   talker_config_, 0)) {
             talker_use_cann_ = true;
             printf("[talker] native TalkerCannEngine initialized\n");
+            // Tier-2 Zero-Host TTS: upload codec_head (W8A8 FRACTAL_NZ) +
+            // codec_embedding (F16) onto NPU so Talker<->CP loop stays 100%
+            // device-resident with zero CPU matvec or embedding sum!
+            if ((talker_cann_engine_->w8a8_nz_applied() ||
+                 talker_cann_engine_->w4_applied()) &&
+                embed_session_) {
+                init_head_f32_weights();
+                auto &em = embed_session_->get_model();
+                const int cv = talker_config_.vocab_size;
+                std::vector<float> codec_emb_all(static_cast<size_t>(cv) * n_embd_);
+                for (int r = 0; r < cv; ++r) {
+                    read_embedding_row(em.codec_embedding_w, r,
+                                       codec_emb_all.data() + static_cast<size_t>(r) * n_embd_,
+                                       n_embd_);
+                }
+                if (talker_cann_engine_->init_tts_codec_head_and_emb(
+                        codec_head_w_.data(), codec_emb_all.data(), cv)) {
+                    if (cp_use_cann_ && cp_cann_engine_ &&
+                        cp_cann_engine_->has_zero_sync_graph()) {
+                        // Share single physical stream for zero-sync FIFO Talker<->CP handoff!
+                        cp_cann_engine_->set_stream(talker_cann_engine_->get_primary_stream());
+                    }
+                }
+            }
         } else {
-            printf("[talker] WARN: native TalkerCannEngine init failed, "
-                   "falling back to llama.cpp Talker\n");
+            printf("[talker] ERROR: native TalkerCannEngine init failed\n");
             delete talker_cann_engine_;
             talker_cann_engine_ = nullptr;
         }
     }
 #else
+    (void)talker_backbone_path;
     (void)use_talker_cann;
 #endif
 
-#if !defined(QWEN_TTS_LLAMA)
-    // Built without llama.cpp: the native TalkerCannEngine is the only
-    // backbone path. If the caller disabled it (e.g. --llama_fallback),
-    // we have nothing to run.
     if (!talker_use_cann_) {
-        printf("[talker] llama.cpp fallback not compiled in "
-               "(build with -DQWEN_TTS_LLAMA=ON)\n");
+        printf("[talker] ERROR: native TalkerCannEngine is required (zero llama.cpp build)\n");
         return false;
     }
-#endif
     return true;
 }
 
@@ -976,11 +894,6 @@ void TalkerLLM::reset_cache_public() {
         talker_cann_engine_->reset_kv_cache();
     }
 #endif
-#if defined(QWEN_TTS_LLAMA)
-    if (llama_ctx_) {
-        llama_memory_clear(llama_get_memory(llama_ctx_), true);
-    }
-#endif
     api_cur_pos_ = 0;
 }
 
@@ -990,9 +903,6 @@ int TalkerLLM::forward_public(const float *input_embeds, int seq_len,
     cache_tts_embeddings();
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-    // Native path: bypass llama.cpp entirely for the Talker backbone.
-    // Prefill: seq_len > 1 → forward_prefill, advance cursor by seq_len.
-    // Decode:  seq_len == 1 → forward_decode at current position.
     if (talker_use_cann_ && talker_cann_engine_) {
         std::vector<float> hidden(dim);
         if (seq_len == 1) {
@@ -1015,64 +925,12 @@ int TalkerLLM::forward_public(const float *input_embeds, int seq_len,
     }
 #endif
 
-#if defined(QWEN_TTS_LLAMA)
-    if (!llama_ctx_) return -1;
-
-    llama_batch batch = llama_batch_init(seq_len, dim, 1);
-    batch.n_tokens = seq_len;
-    memcpy(batch.embd, input_embeds, (size_t)seq_len * dim * sizeof(float));
-
-    // For MROPE: position tensor needs 4× entries [temporal, h, w, extra]
-    // TTS uses temporal only: h=0, w=0, extra=0
-    bool use_mrope = talker_config_.language_ids.size() > 0 &&
-                     !talker_config_.language_ids.empty(); // crude check; real check is rope_sections
-    // Actually just check if we have mrope sections
-    // For safety, always zero-fill 4× positions when mrope is possible
-    // llama_batch_init allocates pos for n_tokens, but llama.cpp may read 4*n_tokens
-    // Reallocate pos to 4× size
-    free(batch.pos);
-    batch.pos = (llama_pos *)calloc(4 * seq_len, sizeof(llama_pos));  // calloc zeros all
-    for (int i = 0; i < seq_len; i++) {
-        batch.pos[i] = api_cur_pos_ + i;  // temporal positions
-        // batch.pos[seq_len + i] = 0;    // h = 0 (already zeroed by calloc)
-        // batch.pos[2*seq_len + i] = 0;  // w = 0
-        // batch.pos[3*seq_len + i] = 0;  // extra = 0
-    }
-    for (int i = 0; i < seq_len; i++) {
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i] = (i == seq_len - 1) ? 1 : 0;
-    }
-
-    int rc = llama_decode(llama_ctx_, batch);
-    llama_batch_free(batch);
-    if (rc != 0) return rc;
-
-    api_cur_pos_ += seq_len;
-
-    // Extract hidden state
-    float *embd = llama_get_embeddings_ith(llama_ctx_, -1);
-    if (!embd) return -1;
-
-    if (hidden_out) {
-        memcpy(hidden_out, embd, dim * sizeof(float));
-    }
-
-    // Apply codec head → logits
-    if (logits_out) {
-        apply_codec_head(embd, logits_out);
-    }
-
-    return 0;
-#else
     (void)input_embeds;
     (void)seq_len;
     (void)logits_out;
     (void)hidden_out;
-    printf("[talker] llama.cpp fallback not compiled in "
-           "(build with -DQWEN_TTS_LLAMA=ON)\n");
+    printf("[talker] native TalkerCannEngine not initialized\n");
     return -1;
-#endif
 }
 
 // ============================================================================
@@ -1663,6 +1521,28 @@ bool TalkerLLM::predict_code_groups(
             prof_tick(prof_emb_ms, t0);
         }
 
+        // CANN 9.3+ Zero-Sync Single-Graph 15-Group Fast Path:
+        // Replaces 30 host syncs + 30 D2H/H2D + 16 separate launches with ONE
+        // single aclGraph replay + ONE 60-byte D2H!
+        if (cp_cann_engine_->has_zero_sync_graph()) {
+            auto t_zs0 = cp_clock::now();
+            static uint64_t frame_rng_counter = 0x9E3779B97F4A7C15ULL;
+            uint64_t seed = ++frame_rng_counter * 0xBF58476D1CE4E5B9ULL ^
+                            static_cast<uint64_t>(group0_token);
+            if (cp_cann_engine_->predict_all_groups_on_device(
+                    hidden_states, g0_emb.data(), group_tokens.data(),
+                    sampling.cp_top_k, sampling.cp_temperature,
+                    sampling.cp_do_sample, seed)) {
+                if (cp_prof_on) {
+                    double zs_ms = std::chrono::duration<double, std::milli>(
+                        cp_clock::now() - t_zs0).count();
+                    fprintf(stderr, "[cp-prof] zero_sync=%.2f ms (n_groups=%d)\n",
+                            zs_ms, n_groups);
+                }
+                return true;
+            }
+        }
+
         if (cp_pos_batch_on) {
             auto t0 = cp_clock::now();
             cp_cann_engine_->forward_two_tokens_launch(hidden_states,
@@ -1788,94 +1668,8 @@ bool TalkerLLM::predict_code_groups(
     }
 #endif
 
-    if (cp_use_llama_) {
-#if defined(QWEN_TTS_LLAMA)
-        // ============================================================
-        // NPU path: CP transformer via llama.cpp
-        // input_proj and lm_heads remain on CPU (NEON-accelerated)
-        // ============================================================
-        llama_memory_clear(llama_get_memory(cp_llama_ctx_), true);
-
-        std::vector<float> projected(cp_hidden);
-        std::vector<float> logits(vocab_size);
-        std::vector<float> emb_buf(talker_hidden);
-
-        // Positions 0+1: batch prefill (talker hidden + group0 embedding)
-        cp_matvec_f32(cp_f32_.proj_w.data(), cp_f32_.proj_b.data(),
-                      hidden_states, projected.data(), cp_hidden, talker_hidden);
-
-        std::vector<float> projected1(cp_hidden);
-        lookup_codec_embedding(group0_token, emb_buf.data());
-        cp_matvec_f32(cp_f32_.proj_w.data(), cp_f32_.proj_b.data(),
-                      emb_buf.data(), projected1.data(), cp_hidden, talker_hidden);
-
-        {
-            llama_batch batch = llama_batch_init(2, cp_hidden, 1);
-            batch.n_tokens = 2;
-            memcpy(batch.embd, projected.data(), cp_hidden * sizeof(float));
-            memcpy(batch.embd + cp_hidden, projected1.data(), cp_hidden * sizeof(float));
-            batch.pos[0] = 0;
-            batch.pos[1] = 1;
-            batch.n_seq_id[0] = 1;
-            batch.n_seq_id[1] = 1;
-            batch.seq_id[0][0] = 0;
-            batch.seq_id[1][0] = 0;
-            batch.logits[0] = 0;
-            batch.logits[1] = 1;  // only need output from pos 1
-            llama_decode(cp_llama_ctx_, batch);
-            llama_batch_free(batch);
-        }
-
-        // Get hidden state after position 1
-        float *llama_embd = llama_get_embeddings_ith(cp_llama_ctx_, -1);
-        std::vector<float> cp_out(cp_hidden);
-        memcpy(cp_out.data(), llama_embd, cp_hidden * sizeof(float));
-
-        // Decode groups 1-15 autoregressively
-        // Optimization: reuse a single batch object to avoid alloc/free per iteration
-        llama_batch step_batch = llama_batch_init(1, cp_hidden, 1);
-        step_batch.n_tokens = 1;
-        step_batch.n_seq_id[0] = 1;
-        step_batch.seq_id[0][0] = 0;
-        step_batch.logits[0] = 1;
-
-        for (int g = 0; g < n_groups; g++) {
-            // Apply lm_head on CPU (NEON: [2048, 1024] × [1024] → [2048])
-            cp_matvec_f32(cp_f32_.lm_head_w[g].data(), nullptr,
-                          cp_out.data(), logits.data(), vocab_size, cp_hidden);
-
-            int sampled = sample_token(logits.data(), vocab_size,
-                                        sampling.cp_temperature, sampling.cp_top_k,
-                                        sampling.cp_top_p, sampling.cp_do_sample);
-            group_tokens[g] = sampled;
-
-            // If not last group, feed this group's embedding for next iteration
-            if (g < n_groups - 1) {
-                read_embedding_row(cp_model.codec_embeddings_[g],
-                                    sampled, emb_buf.data(), talker_hidden);
-                cp_matvec_f32(cp_f32_.proj_w.data(), cp_f32_.proj_b.data(),
-                              emb_buf.data(), projected.data(), cp_hidden, talker_hidden);
-
-                memcpy(step_batch.embd, projected.data(), cp_hidden * sizeof(float));
-                step_batch.pos[0] = g + 2;
-                llama_decode(cp_llama_ctx_, step_batch);
-
-                llama_embd = llama_get_embeddings_ith(cp_llama_ctx_, -1);
-                memcpy(cp_out.data(), llama_embd, cp_hidden * sizeof(float));
-            }
-        }
-        llama_batch_free(step_batch);
-
-        return true;
-#else
-        printf("[talker] llama.cpp CP fallback not compiled in "
-               "(build with -DQWEN_TTS_LLAMA=ON)\n");
-        return false;
-#endif
-    }
-
     // ============================================================
-    // CPU path: original custom implementation
+    // CPU fallback path (when native CANN CP is unavailable)
     // ============================================================
 
     // Initialize KV cache if needed
@@ -1928,23 +1722,6 @@ bool TalkerLLM::predict_code_groups(
 }
 
 // ============================================================================
-// TalkerLLM: ensure_talker_step_batch (pre-allocate reusable batch)
-// ============================================================================
-
-void TalkerLLM::ensure_talker_step_batch() {
-#if defined(QWEN_TTS_LLAMA)
-    if (talker_step_batch_ready_) return;
-    int dim = n_embd_;
-    talker_step_batch_ = llama_batch_init(1, dim, 1);
-    talker_step_batch_.n_tokens = 1;
-    talker_step_batch_.n_seq_id[0] = 1;
-    talker_step_batch_.seq_id[0][0] = 0;
-    talker_step_batch_.logits[0] = 1;
-    talker_step_batch_ready_ = true;
-#endif
-}
-
-// ============================================================================
 // TalkerLLM: compute_next_embedding
 // Sum group 0 (Talker codec_emb) + groups 1-15 (CP codec_embs)
 // ============================================================================
@@ -1994,18 +1771,10 @@ bool TalkerLLM::generate(
 #else
         false;
 #endif
-#if defined(QWEN_TTS_LLAMA)
-    if (!use_native_talker && !llama_ctx_) {
-        printf("[talker] neither llama.cpp backbone nor native Talker loaded\n");
-        return false;
-    }
-#else
     if (!use_native_talker) {
-        printf("[talker] llama.cpp fallback not compiled in "
-               "(build with -DQWEN_TTS_LLAMA=ON)\n");
+        printf("[talker] native TalkerCannEngine not initialized\n");
         return false;
     }
-#endif
 
     int dim = n_embd_;
     int n_groups = talker_config_.num_code_groups;
@@ -2035,45 +1804,12 @@ bool TalkerLLM::generate(
     printf("[talker] prefill %d tokens (dim=%d)...\n", prefill_len, dim);
     auto prefill_t0 = std::chrono::high_resolution_clock::now();
 #if defined(QWEN_TTS_HAS_CP_CANN)
-    if (use_native_talker) {
-        talker_cann_engine_->reset_kv_cache();
-        talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
-                                              0, hidden.data());
-    } else
-#endif
-    {
-#if defined(QWEN_TTS_LLAMA)
-        llama_memory_clear(llama_get_memory(llama_ctx_), true);
-        llama_batch batch = llama_batch_init(prefill_len, dim, 1);
-        batch.n_tokens = prefill_len;
-        memcpy(batch.embd, prefill_embs.data(),
-               (size_t)prefill_len * dim * sizeof(float));
-        for (int i = 0; i < prefill_len; i++) {
-            batch.pos[i] = i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i] = (i == prefill_len - 1) ? 1 : 0;
-        }
-        int decode_rc = llama_decode(llama_ctx_, batch);
-        if (decode_rc != 0) {
-            printf("[talker] prefill failed\n");
-            llama_batch_free(batch);
-            return false;
-        }
-        llama_batch_free(batch);
-
-        float *embd_llama = llama_get_embeddings_ith(llama_ctx_, -1);
-        if (!embd_llama) {
-            printf("[talker] failed to get embeddings after prefill\n");
-            return false;
-        }
-        memcpy(hidden.data(), embd_llama, dim * sizeof(float));
+    talker_cann_engine_->reset_kv_cache();
+    talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
+                                          0, hidden.data());
 #else
-        printf("[talker] llama.cpp fallback not compiled in "
-               "(build with -DQWEN_TTS_LLAMA=ON)\n");
-        return false;
+    return false;
 #endif
-    }
     auto prefill_t1 = std::chrono::high_resolution_clock::now();
     double talker_prefill_ms = std::chrono::duration<double, std::milli>(prefill_t1 - prefill_t0).count();
 
@@ -2117,9 +1853,6 @@ bool TalkerLLM::generate(
     double total_llm_ms = 0, total_cp_ms = 0, total_emb_ms = 0, total_head_ms = 0;
     double total_sample_ms = 0, total_trailing_ms = 0, total_loop_ms = 0;
 
-    // Pre-allocate reusable batch for per-step talker decode
-    ensure_talker_step_batch();
-
     // ------------------------------------------------------------------
     // M6.2 Track J — speculative-embedding ICL loop.
     //
@@ -2150,6 +1883,94 @@ bool TalkerLLM::generate(
     // would be stale for the next utterance.  The non-speculative fallback
     // path still uses capture when enabled.
     // ------------------------------------------------------------------
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    const bool use_zero_host_tts =
+        use_native_talker &&
+        talker_cann_engine_->has_tts_npu_head() &&
+        cp_use_cann_ && cp_cann_engine_ &&
+        cp_cann_engine_->has_zero_sync_graph() &&
+        (sampling.cp_max_groups <= 0 ||
+         sampling.cp_max_groups >= talker_config_.num_code_groups - 1);
+
+    if (use_zero_host_tts) {
+        cp_cann_engine_->set_stream(talker_cann_engine_->get_primary_stream());
+        talker_cann_engine_->upload_tts_trailing_text(
+            trailing_text_len_ > 0 ? trailing_text_.data() : nullptr,
+            trailing_text_len_,
+            tts_pad_embed_.data());
+
+        void *cur_hidden_dev = talker_cann_engine_->get_prefill_last_output_f16_dev();
+        auto th0_init = std::chrono::high_resolution_clock::now();
+        talker_cann_engine_->forward_tts_codec_head(cur_hidden_dev, logits_buf.data());
+        total_head_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - th0_init).count();
+
+        static uint64_t icl_rng_counter = 0x9E3779B97F4A7C15ULL;
+        const int n_cp_groups = talker_config_.num_code_groups - 1;
+        std::vector<int> group_tokens(n_cp_groups);
+
+        for (int step = 0; step < max_new_tokens; step++) {
+            auto loop_t0 = std::chrono::high_resolution_clock::now();
+
+            auto head_t0 = loop_t0;
+            suppress_special_tokens(logits_buf.data(), vocab_size,
+                                     talker_config_.codec_eos_token_id);
+            apply_repetition_penalty(logits_buf.data(), vocab_size,
+                                      generated_g0, sampling.repetition_penalty);
+            int group0_token = sample_token(logits_buf.data(), vocab_size,
+                                             sampling.temperature, sampling.top_k,
+                                             sampling.top_p, sampling.do_sample);
+            generated_g0.push_back(group0_token);
+            auto head_t1 = std::chrono::high_resolution_clock::now();
+            total_sample_ms += std::chrono::duration<double, std::milli>(head_t1 - head_t0).count();
+
+            if (group0_token == talker_config_.codec_eos_token_id) {
+                printf("[talker] EOS at step %d\n", step);
+                break;
+            }
+
+            bool is_special = (group0_token >= 2048);
+            void *cp_accum_ptr = nullptr;
+            if (!is_special) {
+                auto cp_t0 = std::chrono::high_resolution_clock::now();
+                void *g0_dev = talker_cann_engine_->prep_tts_g0_emb_dev(group0_token);
+                uint64_t seed = ++icl_rng_counter * 0xBF58476D1CE4E5B9ULL ^
+                                static_cast<uint64_t>(group0_token);
+                if (!cp_cann_engine_->predict_all_groups_from_dev_f16(
+                        cur_hidden_dev, g0_dev, group_tokens.data(),
+                        sampling.cp_top_k, sampling.cp_temperature,
+                        sampling.cp_do_sample, seed)) {
+                    printf("[talker] zero-host code predictor failed at step %d\n", step);
+                    return false;
+                }
+                codec_tokens[0].push_back(group0_token);
+                for (int g = 0; g < n_cp_groups; g++) {
+                    codec_tokens[g + 1].push_back(group_tokens[g]);
+                }
+                cp_accum_ptr = cp_cann_engine_->get_talker_accum_f16_dev();
+                auto cp_t1 = std::chrono::high_resolution_clock::now();
+                total_cp_ms += std::chrono::duration<double, std::milli>(cp_t1 - cp_t0).count();
+            }
+
+            int gen_step = (int)codec_tokens[0].size();
+            auto llm_t0 = std::chrono::high_resolution_clock::now();
+            talker_cann_engine_->build_tts_next_input_dev(group0_token, cp_accum_ptr, gen_step);
+            talker_cann_engine_->forward_decode_tts_step(cur_pos, logits_buf.data());
+            cur_hidden_dev = talker_cann_engine_->get_output_f16_dev();
+            cur_pos++;
+            auto llm_t1 = std::chrono::high_resolution_clock::now();
+            total_llm_ms += std::chrono::duration<double, std::milli>(llm_t1 - llm_t0).count();
+            total_loop_ms += std::chrono::duration<double, std::milli>(llm_t1 - loop_t0).count();
+
+            if ((step + 1) % 50 == 0) {
+                printf("[talker] step %d/%d, group0_token=%d, codec_frames=%zu\n",
+                       step + 1, max_new_tokens, group0_token,
+                       codec_tokens[0].size());
+            }
+        }
+    } else
+#endif
+    {
 #if defined(QWEN_TTS_HAS_CP_CANN)
     const bool pipeline_base = use_native_talker &&
                                 cp_use_cann_ &&
@@ -2390,35 +2211,14 @@ bool TalkerLLM::generate(
                                                         cur_pos, cp_event);
             talker_cann_engine_->forward_decode_fetch(hidden.data());
             cur_pos++;
-        } else if (use_native_talker) {
+        } else {
             talker_cann_engine_->forward_decode(next_emb.data(), cur_pos,
                                                   hidden.data());
             cur_pos++;
-        } else
-#endif
-        {
-#if defined(QWEN_TTS_LLAMA)
-            memcpy(talker_step_batch_.embd, next_emb.data(), dim * sizeof(float));
-            talker_step_batch_.pos[0] = cur_pos;
-
-            if (llama_decode(llama_ctx_, talker_step_batch_) != 0) {
-                printf("[talker] decode failed at step %d\n", step);
-                return false;
-            }
-            cur_pos++;
-
-            float *embd_step = llama_get_embeddings_ith(llama_ctx_, -1);
-            if (!embd_step) {
-                printf("[talker] failed to get embeddings at step %d\n", step);
-                return false;
-            }
-            memcpy(hidden.data(), embd_step, dim * sizeof(float));
-#else
-            printf("[talker] llama.cpp fallback not compiled in "
-                   "(build with -DQWEN_TTS_LLAMA=ON)\n");
-            return false;
-#endif
         }
+#else
+        return false;
+#endif
         auto llm_t1 = std::chrono::high_resolution_clock::now();
         total_llm_ms += std::chrono::duration<double, std::milli>(llm_t1 - llm_t0).count();
         total_loop_ms += std::chrono::duration<double, std::milli>(llm_t1 - loop_t0).count();
@@ -2431,14 +2231,11 @@ bool TalkerLLM::generate(
     }
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-    // Restore CP to its own primary stream so callers outside `generate`
-    // (e.g. a follow-up utterance that doesn't go through the pipelined
-    // path) don't end up running CP ops on a stream the Talker engine
-    // doesn't own anymore.
     if (pipeline_native) {
         cp_cann_engine_->set_stream(nullptr);
     }
 #endif
+    } // end else (!use_zero_host_tts)
 
     printf("[talker] generated %zu codec frames\n", codec_tokens[0].size());
 
@@ -2461,7 +2258,7 @@ bool TalkerLLM::generate(
     printf("[talker]   CP:        %7.0f ms (predict_code_groups)\n", total_cp_ms);
     printf("[talker]   EMB:       %7.0f ms (compute_next_embedding)\n", total_emb_ms);
     printf("[talker]   trailing:  %7.0f ms (trailing_text_hidden)\n", total_trailing_ms);
-    printf("[talker]   LLM:       %7.0f ms (llama_decode + get_embd)\n", total_llm_ms);
+    printf("[talker]   LLM:       %7.0f ms (TalkerCannEngine)\n", total_llm_ms);
     printf("[talker]   loop_sum:  %7.0f ms (per-step wall clock)\n", total_loop_ms);
     double total_accounted = build_emb_ms + talker_prefill_ms + total_loop_ms;
     printf("[talker]   TOTAL:     %7.0f ms (build_emb + prefill + loop)\n", total_accounted);
@@ -2478,26 +2275,21 @@ bool TalkerLLM::generate_xvec(
     const std::string &language,
     std::vector<std::vector<int>> &codec_tokens,
     int max_new_tokens,
-    const TalkerSamplingParams &sampling) {
+    const TalkerSamplingParams &sampling,
+    std::function<bool(const std::vector<int> &frame16, int frame_idx)> on_frame) {
 
-    // B6.2 — Dispatch: native TalkerCannEngine (when available and its
-    // GGUF carries `qwen3.rope.dimension_sections` so set_use_mrope_xvec_layout
-    // can take effect) → llama.cpp fallback → unavailable.
     const bool use_native_talker =
 #if defined(QWEN_TTS_HAS_CP_CANN)
         talker_use_cann_ && talker_cann_engine_ != nullptr;
 #else
         false;
 #endif
-#if !defined(QWEN_TTS_LLAMA)
     if (!use_native_talker) {
         (void)target_text_tokens; (void)spk_embedding; (void)language;
         (void)codec_tokens; (void)max_new_tokens; (void)sampling;
-        printf("[talker] x-vec mode: no backbone available "
-               "(native TalkerCannEngine not ready and llama.cpp not compiled in)\n");
+        printf("[talker] x-vec mode: native TalkerCannEngine not ready\n");
         return false;
     }
-#endif
 
     int dim = n_embd_;
     int n_groups = talker_config_.num_code_groups;
@@ -2542,41 +2334,15 @@ bool TalkerLLM::generate_xvec(
 #endif
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-    if (dispatch_native) {
-        printf("[talker] x-vec prefill %d tokens (native TalkerCannEngine, "
-               "mrope_xvec_layout on)...\n", prefill_len);
-        talker_cann_engine_->reset_kv_cache();
-        talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
-                                              0, hidden.data());
-    } else
-#endif
-    {
-#if defined(QWEN_TTS_LLAMA)
-        if (!llama_ctx_) { printf("[talker] backbone not loaded\n"); return false; }
-        llama_memory_clear(llama_get_memory(llama_ctx_), true);
-        llama_batch batch = llama_batch_init(prefill_len, dim, 1);
-        batch.n_tokens = prefill_len;
-        memcpy(batch.embd, prefill_embs.data(), (size_t)prefill_len * dim * sizeof(float));
-        // MRoPE: position tensor needs 4× entries [temporal, h, w, extra]
-        // TTS uses temporal only: h=w=extra=0
-        free(batch.pos);
-        batch.pos = (llama_pos *)calloc(4 * prefill_len, sizeof(llama_pos));
-        for (int i = 0; i < prefill_len; i++) {
-            batch.pos[i] = i;  // temporal positions; h/w/extra = 0 (calloc)
-            batch.n_seq_id[i] = 1;  batch.seq_id[i][0] = 0;
-            batch.logits[i] = (i == prefill_len - 1) ? 1 : 0;
-        }
-        printf("[talker] x-vec prefill %d tokens (llama.cpp MRoPE 4×pos)...\n", prefill_len);
-        if (llama_decode(llama_ctx_, batch) != 0) { llama_batch_free(batch); return false; }
-        llama_batch_free(batch);
-
-        float *embd = llama_get_embeddings_ith(llama_ctx_, -1);
-        if (!embd) return false;
-        memcpy(hidden.data(), embd, dim * sizeof(float));
+    if (!dispatch_native) return false;
+    printf("[talker] x-vec prefill %d tokens (native TalkerCannEngine, "
+           "mrope_xvec_layout on)...\n", prefill_len);
+    talker_cann_engine_->reset_kv_cache();
+    talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
+                                          0, hidden.data());
 #else
-        return false;
+    return false;
 #endif
-    }
 
     // Autoregressive loop (shared by native + llama.cpp paths).
     int cur_pos = prefill_len;
@@ -2584,22 +2350,117 @@ bool TalkerLLM::generate_xvec(
     std::vector<float> logits_buf(vocab_size), next_emb(dim);
     std::vector<int> generated_g0;
 
+    double xvec_cp_ms = 0.0, xvec_talker_ms = 0.0, xvec_head_ms = 0.0, xvec_cb_ms = 0.0;
+    std::vector<int> frame16_buf(n_groups);
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    const bool use_zero_host_xvec =
+        talker_cann_engine_->has_tts_npu_head() &&
+        cp_use_cann_ && cp_cann_engine_ &&
+        cp_cann_engine_->has_zero_sync_graph() &&
+        (sampling.cp_max_groups <= 0 ||
+         sampling.cp_max_groups >= talker_config_.num_code_groups - 1);
+
+    if (use_zero_host_xvec) {
+        cp_cann_engine_->set_stream(talker_cann_engine_->get_primary_stream());
+        talker_cann_engine_->upload_tts_trailing_text(
+            trailing_text_len_ > 0 ? trailing_text_.data() : nullptr,
+            trailing_text_len_,
+            tts_pad_embed_.data());
+
+        void *cur_hidden_dev = talker_cann_engine_->get_prefill_last_output_f16_dev();
+        auto th0_init = std::chrono::high_resolution_clock::now();
+        talker_cann_engine_->forward_tts_codec_head(cur_hidden_dev, logits_buf.data());
+        xvec_head_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - th0_init).count();
+
+        static uint64_t xvec_rng_counter = 0x9E3779B97F4A7C15ULL;
+        const int n_cp_groups = talker_config_.num_code_groups - 1;
+        std::vector<int> group_tokens(n_cp_groups);
+
+        for (int step = 0; step < max_new_tokens; step++) {
+            auto th0 = std::chrono::high_resolution_clock::now();
+            suppress_special_tokens(logits_buf.data(), vocab_size, talker_config_.codec_eos_token_id);
+            apply_repetition_penalty(logits_buf.data(), vocab_size, generated_g0, sampling.repetition_penalty);
+            int g0 = sample_token(logits_buf.data(), vocab_size, sampling.temperature,
+                                   sampling.top_k, sampling.top_p, sampling.do_sample);
+            xvec_head_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - th0).count();
+            generated_g0.push_back(g0);
+            if (g0 == talker_config_.codec_eos_token_id) { printf("[talker] EOS at step %d\n", step); break; }
+
+            bool is_special = (g0 >= 2048);
+            void *cp_accum_ptr = nullptr;
+            if (!is_special) {
+                auto tcp0 = std::chrono::high_resolution_clock::now();
+                void *g0_dev = talker_cann_engine_->prep_tts_g0_emb_dev(g0);
+                uint64_t seed = ++xvec_rng_counter * 0xBF58476D1CE4E5B9ULL ^
+                                static_cast<uint64_t>(g0);
+                if (!cp_cann_engine_->predict_all_groups_from_dev_f16(
+                        cur_hidden_dev, g0_dev, group_tokens.data(),
+                        sampling.cp_top_k, sampling.cp_temperature,
+                        sampling.cp_do_sample, seed)) {
+                    return false;
+                }
+                xvec_cp_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - tcp0).count();
+                codec_tokens[0].push_back(g0);
+                for (int g = 0; g < n_cp_groups; g++) codec_tokens[g + 1].push_back(group_tokens[g]);
+                cp_accum_ptr = cp_cann_engine_->get_talker_accum_f16_dev();
+                if (on_frame) {
+                    frame16_buf[0] = g0;
+                    for (int g = 0; g < n_cp_groups; g++) frame16_buf[g + 1] = group_tokens[g];
+                    auto tcb0 = std::chrono::high_resolution_clock::now();
+                    bool keep_going = on_frame(frame16_buf, (int)codec_tokens[0].size() - 1);
+                    xvec_cb_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - tcb0).count();
+                    if (!keep_going) break;
+                }
+            }
+
+            int gen_step = (int)codec_tokens[0].size();
+            auto tt0 = std::chrono::high_resolution_clock::now();
+            talker_cann_engine_->build_tts_next_input_dev(g0, cp_accum_ptr, gen_step);
+            talker_cann_engine_->forward_decode_tts_step(cur_pos, logits_buf.data());
+            cur_hidden_dev = talker_cann_engine_->get_output_f16_dev();
+            xvec_talker_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - tt0).count();
+            cur_pos++;
+        }
+    } else
+#endif
     for (int step = 0; step < max_new_tokens; step++) {
+        auto th0 = std::chrono::high_resolution_clock::now();
         apply_codec_head(hidden.data(), logits_buf.data());
         suppress_special_tokens(logits_buf.data(), vocab_size, talker_config_.codec_eos_token_id);
         apply_repetition_penalty(logits_buf.data(), vocab_size, generated_g0, sampling.repetition_penalty);
 
         int g0 = sample_token(logits_buf.data(), vocab_size, sampling.temperature,
                                sampling.top_k, sampling.top_p, sampling.do_sample);
+        xvec_head_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - th0).count();
         generated_g0.push_back(g0);
         if (g0 == talker_config_.codec_eos_token_id) { printf("[talker] EOS at step %d\n", step); break; }
 
         bool is_special = (g0 >= 2048);
         if (!is_special) {
+            auto tcp0 = std::chrono::high_resolution_clock::now();
             std::vector<int> group_tokens;
             if (!predict_code_groups(hidden.data(), 1, g0, group_tokens, sampling)) return false;
+            xvec_cp_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - tcp0).count();
             codec_tokens[0].push_back(g0);
             for (int g = 0; g < (int)group_tokens.size(); g++) codec_tokens[g + 1].push_back(group_tokens[g]);
+            if (on_frame) {
+                frame16_buf[0] = g0;
+                for (int g = 0; g < (int)group_tokens.size() && g + 1 < n_groups; g++) {
+                    frame16_buf[g + 1] = group_tokens[g];
+                }
+                auto tcb0 = std::chrono::high_resolution_clock::now();
+                bool keep_going = on_frame(frame16_buf, (int)codec_tokens[0].size() - 1);
+                xvec_cb_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - tcb0).count();
+                if (!keep_going) break;
+            }
             compute_next_embedding(g0, group_tokens, next_emb.data());
         } else {
             lookup_codec_embedding(g0, next_emb.data());
@@ -2615,33 +2476,269 @@ bool TalkerLLM::generate_xvec(
         }
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-        if (dispatch_native) {
-            talker_cann_engine_->forward_decode(next_emb.data(), cur_pos, hidden.data());
-            cur_pos++;
-            continue;
-        }
-#endif
-#if defined(QWEN_TTS_LLAMA)
-        // Forward one step (reuse pre-allocated batch)
-        ensure_talker_step_batch();
-        memcpy(talker_step_batch_.embd, next_emb.data(), dim * sizeof(float));
-        talker_step_batch_.pos[0] = cur_pos;
-        if (llama_decode(llama_ctx_, talker_step_batch_) != 0) return false;
+        auto tt0 = std::chrono::high_resolution_clock::now();
+        talker_cann_engine_->forward_decode(next_emb.data(), cur_pos, hidden.data());
+        xvec_talker_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - tt0).count();
         cur_pos++;
-        float *embd = llama_get_embeddings_ith(llama_ctx_, -1);
-        if (!embd) return false;
-        memcpy(hidden.data(), embd, dim * sizeof(float));
 #else
         return false;
 #endif
     }
 
     auto gen_t1 = std::chrono::high_resolution_clock::now();
-    printf("[talker] x-vec generate: %d frames in %.1f ms (%s)\n",
-           (int)codec_tokens[0].size(),
-           std::chrono::duration<double, std::milli>(gen_t1 - gen_t0).count(),
-           dispatch_native ? "native" : "llama.cpp");
+    double gen_wall_ms = std::chrono::duration<double, std::milli>(gen_t1 - gen_t0).count();
+    double gen_total_ms = std::max(0.0, gen_wall_ms - xvec_cb_ms);
+    int n_frames = (int)codec_tokens[0].size();
+    printf("[talker] x-vec generate: %d frames in %.1f ms (%.1f fps, %.2f ms/frame | talker=%.1f ms [%.2f/f] cp=%.1f ms [%.2f/f] head=%.1f ms%s, native)\n",
+           n_frames, gen_total_ms,
+           gen_total_ms > 0.0 ? (n_frames * 1000.0 / gen_total_ms) : 0.0,
+           n_frames > 0 ? (gen_total_ms / n_frames) : 0.0,
+           xvec_talker_ms, n_frames > 0 ? (xvec_talker_ms / n_frames) : 0.0,
+           xvec_cp_ms, n_frames > 0 ? (xvec_cp_ms / n_frames) : 0.0,
+           xvec_head_ms,
+           xvec_cb_ms > 0.0 ? (" cb=" + std::to_string((int)std::round(xvec_cb_ms)) + "ms").c_str() : "");
     return true;
+}
+
+// ============================================================================
+// generate_xvec_batch: Multi-stream batched x-vector TTS (B = 1..16 streams)
+// Runs ALL B streams simultaneously through batched Talker 28L + codec_head
+// aclGraph AND batched single-graph 15-group CP aclGraph!
+// ============================================================================
+
+bool TalkerLLM::generate_xvec_batch(
+    const std::vector<std::vector<int>> &target_text_tokens_batch,
+    const std::vector<float> &spk_embedding,
+    const std::string &language,
+    std::vector<std::vector<std::vector<int>>> &codec_tokens_batch,
+    int max_new_tokens,
+    const TalkerSamplingParams &sampling) {
+
+    const int B = static_cast<int>(target_text_tokens_batch.size());
+    if (B <= 0) return false;
+    codec_tokens_batch.resize(static_cast<size_t>(B));
+    if (B == 1) {
+        return generate_xvec(target_text_tokens_batch[0], spk_embedding, language,
+                             codec_tokens_batch[0], max_new_tokens, sampling);
+    }
+
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    if (!talker_use_cann_ || !talker_cann_engine_ || !talker_cann_engine_->w8a8_nz_applied() ||
+        !talker_cann_engine_->has_tts_npu_head() || !cp_use_cann_ || !cp_cann_engine_ ||
+        !cp_cann_engine_->has_zero_sync_graph()) {
+        // Fallback to serial if fast zero-sync batched path is unavailable
+        for (int b = 0; b < B; ++b) {
+            if (!generate_xvec(target_text_tokens_batch[static_cast<size_t>(b)],
+                               spk_embedding, language,
+                               codec_tokens_batch[static_cast<size_t>(b)],
+                               max_new_tokens, sampling)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const int dim = n_embd_;
+    const int n_groups = talker_config_.num_code_groups;
+    const int n_cp_groups = n_groups - 1;
+    const int vocab_size = talker_config_.vocab_size;
+
+    auto gen_t0 = std::chrono::high_resolution_clock::now();
+    cache_tts_embeddings();
+
+    // 1. Build per-stream xvec prefills & capture each stream's trailing_text_
+    std::vector<std::vector<float>> prefill_embs(static_cast<size_t>(B));
+    std::vector<int32_t> prefill_lens(static_cast<size_t>(B), 0);
+    std::vector<std::vector<float>> trailings(static_cast<size_t>(B));
+    std::vector<int> trailing_lens(static_cast<size_t>(B), 0);
+    int max_prefill = 1;
+    for (int b = 0; b < B; ++b) {
+        codec_tokens_batch[static_cast<size_t>(b)].assign(n_groups, {});
+        int plen = 0;
+        if (!build_xvec_prefill(target_text_tokens_batch[static_cast<size_t>(b)],
+                                spk_embedding, language,
+                                prefill_embs[static_cast<size_t>(b)], plen)) {
+            return false;
+        }
+        prefill_lens[static_cast<size_t>(b)] = plen;
+        if (plen > max_prefill) max_prefill = plen;
+        trailings[static_cast<size_t>(b)]     = trailing_text_;
+        trailing_lens[static_cast<size_t>(b)] = trailing_text_len_;
+    }
+
+    struct MropeLayoutGuard {
+        TalkerCannEngine *eng;
+        bool prev;
+        ~MropeLayoutGuard() { if (eng) eng->set_use_mrope_xvec_layout(prev); }
+    };
+    bool prev_mrope = talker_cann_engine_->use_mrope_xvec_layout();
+    talker_cann_engine_->set_use_mrope_xvec_layout(true);
+    if (!talker_cann_engine_->use_mrope_xvec_layout()) return false;
+    MropeLayoutGuard mrope_guard = { talker_cann_engine_, prev_mrope };
+
+    const int max_kv_slot = std::min(512, max_prefill + max_new_tokens + 16);
+    if (!talker_cann_engine_->init_batch_kv(B, std::max(max_kv_slot, 512)) ||
+        !talker_cann_engine_->init_tts_batch_buffers(B)) {
+        return false;
+    }
+    cp_cann_engine_->set_stream(talker_cann_engine_->get_primary_stream());
+
+    std::vector<const float *> trail_ptrs(static_cast<size_t>(B), nullptr);
+    for (int b = 0; b < B; ++b) {
+        trail_ptrs[static_cast<size_t>(b)] =
+            trailing_lens[static_cast<size_t>(b)] > 0 ? trailings[static_cast<size_t>(b)].data() : nullptr;
+    }
+    talker_cann_engine_->upload_tts_batch_trailing(B, trail_ptrs, trailing_lens, tts_pad_embed_.data());
+
+    // 2. Pack [B, max_prefill, dim] F16 & run ONE batched 28L Talker prefill into batch KV!
+    std::vector<uint16_t> packed_f16(static_cast<size_t>(B) * max_prefill * dim, 0U);
+    for (int b = 0; b < B; ++b) {
+        const size_t n_copy = static_cast<size_t>(prefill_lens[static_cast<size_t>(b)]) * dim;
+        const float *src = prefill_embs[static_cast<size_t>(b)].data();
+        uint16_t *dst = packed_f16.data() + static_cast<size_t>(b) * max_prefill * dim;
+        for (size_t i = 0; i < n_copy; ++i) dst[i] = ggml_fp32_to_fp16(src[i]);
+    }
+    void *prefill_dev = nullptr;
+    const size_t prefill_bytes = packed_f16.size() * sizeof(uint16_t);
+    if (g_cann.aclrtMalloc(&prefill_dev, prefill_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        return false;
+    }
+    g_cann.aclrtMemcpyAsync(prefill_dev, prefill_bytes, packed_f16.data(), prefill_bytes,
+                            ACL_MEMCPY_HOST_TO_DEVICE, talker_cann_engine_->get_primary_stream());
+    talker_cann_engine_->forward_prefill_batch_from_dev_f16(
+        B, max_prefill, prefill_lens.data(), prefill_dev,
+        talker_cann_engine_->get_tts_batch_hid_dev());
+    g_cann.aclrtSynchronizeStream(talker_cann_engine_->get_primary_stream());
+    g_cann.aclrtFree(prefill_dev);
+
+    // 3. Initial batched codec_head on prefill last hidden [B, dim]
+    std::vector<float> logits_b(static_cast<size_t>(B) * vocab_size);
+    double batch_talker_ms = 0.0, batch_cp_ms = 0.0, batch_head_ms = 0.0;
+    {
+        auto th0 = std::chrono::high_resolution_clock::now();
+        talker_cann_engine_->forward_tts_codec_head_batch(
+            B, talker_cann_engine_->get_tts_batch_hid_dev(), logits_b.data());
+        batch_head_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - th0).count();
+    }
+
+    // 4. Lockstep batched decode loop (Talker B-stream graph + CP B-stream graph)
+    std::vector<int32_t> positions = prefill_lens;
+    std::vector<std::vector<int>> generated_g0(static_cast<size_t>(B));
+    std::vector<uint8_t> finished(static_cast<size_t>(B), 0);
+    std::vector<int> g0_tokens(static_cast<size_t>(B), 0);
+    std::vector<uint8_t> use_cp_mask(static_cast<size_t>(B), 0);
+    std::vector<int> gen_steps(static_cast<size_t>(B), 0);
+    std::vector<int> group_tokens_b15(static_cast<size_t>(B) * n_cp_groups, 0);
+    std::vector<uint64_t> seeds(static_cast<size_t>(B), 0);
+    static uint64_t batch_rng_counter = 0x517CC1B727220A95ULL;
+
+    int decode_steps = 0;
+    for (int step = 0; step < max_new_tokens; ++step) {
+        auto th0 = std::chrono::high_resolution_clock::now();
+        bool any_active = false;
+        bool any_need_cp = false;
+        for (int b = 0; b < B; ++b) {
+            if (finished[static_cast<size_t>(b)]) {
+                g0_tokens[static_cast<size_t>(b)] = 0;
+                use_cp_mask[static_cast<size_t>(b)] = 0;
+                continue;
+            }
+            float *lb = logits_b.data() + static_cast<size_t>(b) * vocab_size;
+            suppress_special_tokens(lb, vocab_size, talker_config_.codec_eos_token_id);
+            apply_repetition_penalty(lb, vocab_size, generated_g0[static_cast<size_t>(b)],
+                                     sampling.repetition_penalty);
+            int g0 = sample_token(lb, vocab_size, sampling.temperature,
+                                  sampling.top_k, sampling.top_p, sampling.do_sample);
+            generated_g0[static_cast<size_t>(b)].push_back(g0);
+            if (g0 == talker_config_.codec_eos_token_id) {
+                finished[static_cast<size_t>(b)] = 1;
+                g0_tokens[static_cast<size_t>(b)] = 0;
+                use_cp_mask[static_cast<size_t>(b)] = 0;
+            } else {
+                any_active = true;
+                g0_tokens[static_cast<size_t>(b)] = g0;
+                if (g0 < 2048) {
+                    use_cp_mask[static_cast<size_t>(b)] = 1;
+                    any_need_cp = true;
+                } else {
+                    use_cp_mask[static_cast<size_t>(b)] = 0;
+                }
+            }
+            seeds[static_cast<size_t>(b)] =
+                (++batch_rng_counter) * 0xBF58476D1CE4E5B9ULL ^
+                static_cast<uint64_t>(g0_tokens[static_cast<size_t>(b)] + b * 131);
+        }
+        batch_head_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - th0).count();
+
+        if (!any_active) break;
+        ++decode_steps;
+
+        void *cp_accum_b = nullptr;
+        if (any_need_cp) {
+            auto tcp0 = std::chrono::high_resolution_clock::now();
+            void *g0_b_dev = talker_cann_engine_->prep_tts_batch_g0_emb_dev(B, g0_tokens.data());
+            if (!cp_cann_engine_->predict_all_groups_batch_from_dev_f16(
+                    B, talker_cann_engine_->get_tts_batch_hid_dev(), g0_b_dev,
+                    group_tokens_b15.data(),
+                    sampling.cp_top_k, sampling.cp_temperature,
+                    sampling.cp_do_sample, seeds.data())) {
+                return false;
+            }
+            batch_cp_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::high_resolution_clock::now() - tcp0).count();
+            cp_accum_b = cp_cann_engine_->get_v2_batch_talker_accum_f16_dev();
+
+            for (int b = 0; b < B; ++b) {
+                if (!use_cp_mask[static_cast<size_t>(b)]) continue;
+                auto &ct = codec_tokens_batch[static_cast<size_t>(b)];
+                ct[0].push_back(g0_tokens[static_cast<size_t>(b)]);
+                for (int g = 0; g < n_cp_groups; ++g) {
+                    ct[g + 1].push_back(group_tokens_b15[b * n_cp_groups + g]);
+                }
+            }
+        }
+
+        for (int b = 0; b < B; ++b) {
+            gen_steps[static_cast<size_t>(b)] =
+                static_cast<int>(codec_tokens_batch[static_cast<size_t>(b)][0].size());
+        }
+
+        auto tt0 = std::chrono::high_resolution_clock::now();
+        talker_cann_engine_->build_tts_batch_next_input_dev(
+            B, g0_tokens.data(), use_cp_mask.data(), cp_accum_b, gen_steps.data());
+        talker_cann_engine_->forward_decode_batch_tts_step(B, positions.data(), logits_b.data());
+        batch_talker_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - tt0).count();
+
+        for (int b = 0; b < B; ++b) {
+            if (!finished[static_cast<size_t>(b)] && positions[static_cast<size_t>(b)] + 1 < 512) {
+                positions[static_cast<size_t>(b)]++;
+            }
+        }
+    }
+
+    auto gen_t1 = std::chrono::high_resolution_clock::now();
+    double gen_total_ms = std::chrono::duration<double, std::milli>(gen_t1 - gen_t0).count();
+    int total_frames = 0;
+    for (int b = 0; b < B; ++b) {
+        total_frames += static_cast<int>(codec_tokens_batch[static_cast<size_t>(b)][0].size());
+    }
+    printf("[talker] x-vec BATCH(B=%d) generate: %d total frames (%d steps) in %.1f ms "
+           "(%.1f agg fps, %.2f ms/frame | talker=%.1f ms [%.2f/step] cp=%.1f ms [%.2f/step] head=%.1f ms)\n",
+           B, total_frames, decode_steps, gen_total_ms,
+           gen_total_ms > 0.0 ? (total_frames * 1000.0 / gen_total_ms) : 0.0,
+           total_frames > 0 ? (gen_total_ms / total_frames) : 0.0,
+           batch_talker_ms, decode_steps > 0 ? (batch_talker_ms / decode_steps) : 0.0,
+           batch_cp_ms, decode_steps > 0 ? (batch_cp_ms / decode_steps) : 0.0,
+           batch_head_ms);
+    return true;
+#else
+    (void)spk_embedding; (void)language; (void)max_new_tokens; (void)sampling;
+    return false;
+#endif
 }
 
 // ============================================================================
@@ -2656,22 +2753,18 @@ bool TalkerLLM::generate_customvoice(
     int max_new_tokens,
     const TalkerSamplingParams &sampling) {
 
-    // B6.2 — Same dispatch pattern as generate_xvec: native engine preferred
-    // when available and GGUF carries mrope_section; llama.cpp fallback.
     const bool use_native_talker =
 #if defined(QWEN_TTS_HAS_CP_CANN)
         talker_use_cann_ && talker_cann_engine_ != nullptr;
 #else
         false;
 #endif
-#if !defined(QWEN_TTS_LLAMA)
     if (!use_native_talker) {
         (void)target_text_tokens; (void)speaker; (void)language;
         (void)codec_tokens; (void)max_new_tokens; (void)sampling;
-        printf("[talker] customvoice mode: no backbone available\n");
+        printf("[talker] customvoice mode: native TalkerCannEngine not ready\n");
         return false;
     }
-#endif
 
     // Resolve speaker name to token ID
     auto spk_it = talker_config_.spk_ids.find(speaker);
@@ -2721,38 +2814,16 @@ bool TalkerLLM::generate_customvoice(
 #endif
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-    if (dispatch_native) {
-        printf("[talker] customvoice prefill %d tokens (speaker=%s, id=%d, "
-               "native TalkerCannEngine)...\n",
-               prefill_len, speaker.c_str(), spk_token_id);
-        talker_cann_engine_->reset_kv_cache();
-        talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
-                                              0, hidden.data());
-    } else
-#endif
-    {
-#if defined(QWEN_TTS_LLAMA)
-        if (!llama_ctx_) { printf("[talker] backbone not loaded\n"); return false; }
-        llama_memory_clear(llama_get_memory(llama_ctx_), true);
-        llama_batch batch = llama_batch_init(prefill_len, dim, 1);
-        batch.n_tokens = prefill_len;
-        memcpy(batch.embd, prefill_embs.data(), (size_t)prefill_len * dim * sizeof(float));
-        for (int i = 0; i < prefill_len; i++) {
-            batch.pos[i] = i;  batch.n_seq_id[i] = 1;  batch.seq_id[i][0] = 0;
-            batch.logits[i] = (i == prefill_len - 1) ? 1 : 0;
-        }
-        printf("[talker] customvoice prefill %d tokens (speaker=%s, id=%d, llama.cpp)...\n",
-               prefill_len, speaker.c_str(), spk_token_id);
-        if (llama_decode(llama_ctx_, batch) != 0) { llama_batch_free(batch); return false; }
-        llama_batch_free(batch);
-
-        float *embd = llama_get_embeddings_ith(llama_ctx_, -1);
-        if (!embd) return false;
-        memcpy(hidden.data(), embd, dim * sizeof(float));
+    if (!dispatch_native) return false;
+    printf("[talker] customvoice prefill %d tokens (speaker=%s, id=%d, "
+           "native TalkerCannEngine)...\n",
+           prefill_len, speaker.c_str(), spk_token_id);
+    talker_cann_engine_->reset_kv_cache();
+    talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
+                                          0, hidden.data());
 #else
-        return false;
+    return false;
 #endif
-    }
 
     // Autoregressive loop (same as x-vec/ICL)
     int cur_pos = prefill_len;
@@ -2790,32 +2861,17 @@ bool TalkerLLM::generate_customvoice(
         }
 
 #if defined(QWEN_TTS_HAS_CP_CANN)
-        if (dispatch_native) {
-            talker_cann_engine_->forward_decode(next_emb.data(), cur_pos, hidden.data());
-            cur_pos++;
-            continue;
-        }
-#endif
-#if defined(QWEN_TTS_LLAMA)
-        llama_batch sb = llama_batch_init(1, dim, 1);
-        sb.n_tokens = 1;  memcpy(sb.embd, next_emb.data(), dim * sizeof(float));
-        sb.pos[0] = cur_pos;  sb.n_seq_id[0] = 1;  sb.seq_id[0][0] = 0;  sb.logits[0] = 1;
-        if (llama_decode(llama_ctx_, sb) != 0) { llama_batch_free(sb); return false; }
-        llama_batch_free(sb);
+        talker_cann_engine_->forward_decode(next_emb.data(), cur_pos, hidden.data());
         cur_pos++;
-        float *embd = llama_get_embeddings_ith(llama_ctx_, -1);
-        if (!embd) return false;
-        memcpy(hidden.data(), embd, dim * sizeof(float));
 #else
         return false;
 #endif
     }
 
     auto gen_t1 = std::chrono::high_resolution_clock::now();
-    printf("[talker] customvoice generate: %d frames in %.1f ms (%s)\n",
+    printf("[talker] customvoice generate: %d frames in %.1f ms (native)\n",
            (int)codec_tokens[0].size(),
-           std::chrono::duration<double, std::milli>(gen_t1 - gen_t0).count(),
-           dispatch_native ? "native" : "llama.cpp");
+           std::chrono::duration<double, std::milli>(gen_t1 - gen_t0).count());
     return true;
 }
 

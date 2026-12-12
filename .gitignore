@@ -17,6 +17,7 @@
 *.log
 *.metallib
 *.o
+tools/qwen_common/ascend_kernels/*.elf
 *.so
 *.swp
 *.tmp

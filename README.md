@@ -5,7 +5,8 @@ OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend 
 ## 项目定位
 
 - **纯 Rust + Ascend C 原生引擎（`deepseek-v41-ascend/`，同步独立仓库 [OminiX-ds4f-ascend](https://github.com/OminiX-ai/OminiX-ds4f-ascend)）**：直接调用华为 CANN 9.3 C API（`libascendcl`/`libopapi`/`libhccl`）与 16 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子，**不依赖 `llama.cpp` 或 `ggml`**，面向 8× Ascend 910B1（Atlas 800T A2）提供 DeepSeek-V4.1-Flash W4A8 MoE + DSpark MTP + CPU Engram 100% 字节级确定性推理。
-- **C++ `ggml-cann` + `llama.cpp` 多模态引擎（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：基于 `ggml` 张量计算引擎与 `llama.cpp` 工具链（`llama-cli`、`llama-server`、`ominix-diffusion-cli`、`qwen_asr`、`qwen_tts`、`qwen_image_edit`），面向单卡/多卡 Ascend NPU 提供通用 LLM、图像生成、语音识别与语音合成推理。
+- **C++ 原生 CANN 9.3 语音引擎（`tools/qwen_asr/`、`tools/qwen_tts/`、`tools/qwen_common/`）**：**零 `llama.cpp` 依赖**（`qwen_asr` / `libqwen_asr_api.so` / `qwen_tts` / `libqwen_tts_api.so` 均不链接 `libllama`），直调 CANN 9.3 W8A8 Fractal-NZ、10 个自研 `dav-c220-vec` Ascend C AIV 融合算子与零同步 `AclGraph`，面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
+- **C++ `ggml-cann` + `llama.cpp` 多模态引擎（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：基于 `ggml` 张量计算引擎与 `llama.cpp` 工具链（`llama-cli`、`llama-server`、`ominix-diffusion-cli`、`qwen_image_edit`），面向单卡/多卡 Ascend NPU 提供通用 LLM 与图像生成推理。
 
 ## 架构概览
 
@@ -37,6 +38,8 @@ OminiX 框架支持多种模态的模型推理：
 | **DeepSeek-V4.1-Flash (`octos` Agent C=16, Native OASP vs OpenAI)** | **16/16 PASS · `79.5 s` (`51.5 s` med, `12.08 t/m`, `717.5 t/s`, `90.3%` hit)** | `ominix-api` OpenAI HTTP `98.7 s` (`66.0 s` med, `9.72 t/m`, `664.7 t/s`, `88.8%` hit) | **1.24x wall / 1.28x med** (`+7.9%` tok/s) |
 | **DeepSeek-V4.1-Flash (Terminal-Bench 2.1 87 题全量 A/B, `N=4`, `low`)** | **原生 OASP: `51/87` (`58.6%`, `3h 24m`, `181.0 s` med; 洁净 80 题 `51/80` `63.8%`)** | `ominix-api` OpenAI HTTP `49/87` (`56.3%`, `4h 20m`, `335.7 s` med; 洁净 `47/80` `58.8%`) | **`+5.0 pp` 洁净通过率 · `1.63x` 中位提速** ([CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md)) |
 | **DeepSeek-V4.1-Flash (Full 3-Stage Agent Suite, 127 trials, OASP)** | **TB2.1 50–51/87 · Algo20 2.658x · FCS20 23.33** | 15h 15m, `92.6M` prompt tok (`88.9%` cached), `0` backend errors | [详细报告 & CSV](docs/benchmarks/AGENT_FULL_SUITE_RESULTS.md) |
+| **Qwen3-ASR-1.7B (1×910B1, CANN 9.3, Zero-`llama.cpp`)** | **`214.7× RT`** (`B=14`, CER `0.38%`) · **`56.1× RT`** (`B=1`, `259 tok/s`, CER `0.26%`) | 历史原生 F16 `12.1× RT` / A16W8 `19.0× RT` | **17.7x** (`11.3x` vs A16W8) ([报告](docs/qwen_asr_tts_cann93_opt.md)) |
+| **Qwen3-TTS-12Hz-1.7B (1×910B1, CANN 9.3, Zero-`llama.cpp`)** | **`86.8 fps`** (`B=1`) · **`331.7 fps`** (`B=8`, 稳态 `497 fps`) · **`133.1 ms` TTFA** (`CANN0` 流式, `RTF 0.246`) | 历史原生 F16 `17.6 fps` / A16W8 `36.6 fps` / CPU 流式 `985 ms` TTFA | **9.1x–18.8x** 吞吐 · **7.4x** TTFA ([报告](docs/qwen_asr_tts_cann93_opt.md)) |
 | Deepseek OCR 2 | **33 t/s** | Torch-npu 5 t/s | 6.6x |
 | Qwen3-8B | **42 t/s** | Torch-npu 28 t/s | 1.5x |
 | Qwen3.5-9B | **28 t/s** | Torch-npu 8.9 t/s | 3.1x |
@@ -287,17 +290,24 @@ GGML_CANN_ACL_GRAPH=1 GGML_CANN_QUANT_BF16=on \
   -o output.png
 ```
 
-#### ASR 语音识别
+#### Qwen3-ASR 语音识别 & Qwen3-TTS 流式语音合成（原生 CANN 9.3，零 `llama.cpp`）
 
 ```bash
-./build/bin/qwen_asr \
-  --audio <audio_file>.wav \
-  --model_dir <gguf_dir> \
-  --encoder <gguf_dir>/qwen_asr_audio_encoder.gguf \
-  --decoder <gguf_dir>/qwen_asr_decoder_q8_0.gguf \
-  --gpu_layers 28 \
-  --threads 8
+# Qwen3-ASR（单条或批处理 --batch_size 14，支持 CANN 9.3 W8A8 NZ + 自研 AIV 算子）
+OMP_NUM_THREADS=16 ./build/bin/qwen_asr \
+  --model_dir <qwen3_asr_gguf_dir> \
+  --audio_dir <wav_dir> --batch_size 14 --cann93 --threads 16
+
+# Qwen3-TTS 低延迟流式合成（CANN0 声码器，暖态 TTFA ~133 ms，RTF 0.25）
+TALKER_CANN93_FAST=1 TALKER_CP_ZERO_SYNC=1 ./build/bin/qwen_tts \
+  -m <qwen3_tts_gguf_dir> --mode xvec --n_gpu_layers 1 --n_threads 16 \
+  -r tools/qwen_tts/data/ref_audios/ellen_ref_24k.wav \
+  -t "Hello, welcome to the voice synthesis system on Ascend." \
+  --target_lang English --stream --first_chunk 4 --chunk_frames 16 --overlap_frames 16 \
+  -o out_stream.wav
 ```
+
+完整架构、10 个自研 Ascend C AIV 算子、C ABI (`libqwen_asr_api.so` / `libqwen_tts_api.so`) 与端到端回环评测见 **[docs/qwen_asr_tts_cann93_opt.md](docs/qwen_asr_tts_cann93_opt.md)**。
 
 ### 环境变量参考
 

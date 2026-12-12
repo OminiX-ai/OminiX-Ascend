@@ -25,6 +25,7 @@ QWEN_TTS_API_1.0 {
         qwen_tts_extract_speaker;
         qwen_tts_synthesize;
         qwen_tts_pcm_free;
+        qwen_tts_synthesize_stream;
     local:
         *;
 };

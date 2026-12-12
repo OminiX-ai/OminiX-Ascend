@@ -9,7 +9,7 @@ struct TtsTransformer;
 #include "model_defs.h"
 #include "model_loader.h"
 #include "infer_session.hpp"
-#include "llama.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -182,24 +182,20 @@ public:
     TalkerLLM() = default;
     ~TalkerLLM();
 
-    // Load models:
-    //   talker_llama_path: llama.cpp-compatible GGUF (backbone)
+    // Load models (100% native CANN engine — zero llama.cpp dependency):
+    //   talker_backbone_path: Talker 28L backbone GGUF
     //   talker_embed_path: original Talker GGUF (embeddings + heads)
     //   code_predictor_path: Code Predictor GGUF
-    //   use_cp_cann: when true and cp_llama_path is empty, run CP via the
-    //     native CANN engine (direct ACL ops, bypasses llama.cpp).
-    //   use_talker_cann: when true, also run the Talker backbone via a
-    //     native aclnn engine instead of llama.cpp. Unifies the numerical
-    //     path with CP and eliminates framework-mixing artifacts that
-    //     produced audible fragments in the hybrid setup.
-    bool load_model(const std::string &talker_llama_path,
+    //   use_cp_cann: run CP via native CANN engine (V2 zero-sync single-graph)
+    //   use_talker_cann: run Talker 28L via native TalkerCannEngine (V2 W8A8 NZ)
+    bool load_model(const std::string &talker_backbone_path,
                     const std::string &talker_embed_path,
                     const std::string &code_predictor_path,
                     int n_threads = 4,
                     int n_gpu_layers = 0,
-                    const std::string &cp_llama_path = "",
-                    bool use_cp_cann = false,
-                    bool use_talker_cann = false);
+                    const std::string &cp_legacy_unused = "",
+                    bool use_cp_cann = true,
+                    bool use_talker_cann = true);
 
     // Generate codec tokens (ICL voice cloning mode)
     //   ref_text_tokens: tokenized ref text content (no role prefix/suffix)
@@ -216,12 +212,24 @@ public:
     // Generate codec tokens (x-vector voice cloning — no ref audio codec)
     //   Same as MLX synthesize_voice_clone: uses speaker embedding only.
     //   Prefill: [role(3)] + [codec_prefix(4) overlaid on tts_pad] + [spk(1)] + [bos+pad(1)] + [first_text+bos(1)]
+    //   Optional `on_frame` is invoked synchronously after each generated 16-group frame;
+    //   returning false stops generation early (used for low-TTFA streaming TTS).
     bool generate_xvec(const std::vector<int> &target_text_tokens,
                        const std::vector<float> &spk_embedding,
                        const std::string &language,
                        std::vector<std::vector<int>> &codec_tokens,
                        int max_new_tokens = 2048,
-                       const TalkerSamplingParams &sampling = TalkerSamplingParams());
+                       const TalkerSamplingParams &sampling = TalkerSamplingParams(),
+                       std::function<bool(const std::vector<int> &frame16, int frame_idx)> on_frame = nullptr);
+
+    // Multi-stream batched x-vector generation (B = 1..16 concurrent streams
+    // in lockstep: batched 28L Talker + batched single-graph 15-group CP!).
+    bool generate_xvec_batch(const std::vector<std::vector<int>> &target_text_tokens_batch,
+                             const std::vector<float> &spk_embedding,
+                             const std::string &language,
+                             std::vector<std::vector<std::vector<int>>> &codec_tokens_batch,
+                             int max_new_tokens = 2048,
+                             const TalkerSamplingParams &sampling = TalkerSamplingParams());
 
     // Generate codec tokens (CustomVoice built-in speaker mode — no ref audio)
     //   Uses discrete speaker token ID instead of continuous speaker embedding.
@@ -293,26 +301,16 @@ private:
     TalkerConfig talker_config_;
     CodePredictorConfig cp_config_;
 
-    // llama.cpp context for Talker backbone
-    llama_model *llama_model_ = nullptr;
-    llama_context *llama_ctx_ = nullptr;
     int n_embd_ = 0;
     int api_cur_pos_ = 0;  // Position counter for C API forward_public
 
-    // CP via llama.cpp (NPU acceleration)
-    llama_model *cp_llama_model_ = nullptr;
-    llama_context *cp_llama_ctx_ = nullptr;
-    bool cp_use_llama_ = false;
-
-    // CP via native CANN engine (direct ACL ops, lowest-overhead NPU path).
+    // CP via native CANN engine (direct ACL ops, zero-sync single-graph V2).
     // Raw pointer (not unique_ptr) so the destructor can be defined in
     // talker.cpp where CpCannEngine's full type is conditionally visible.
     CpCannEngine *cp_cann_engine_ = nullptr;
     bool cp_use_cann_ = false;
 
-    // Native Talker backbone (M2) — when enabled, bypasses llama.cpp's
-    // llama_decode for the Talker transformer too, running the full 28-layer
-    // forward through direct aclnn calls. Matches CpCannEngine pattern.
+    // Native Talker backbone (28L CANN 9.3 W8A8 FRACTAL_NZ + custom AIV).
     TalkerCannEngine *talker_cann_engine_ = nullptr;
     bool talker_use_cann_ = false;
 
@@ -332,11 +330,6 @@ private:
     std::vector<float> codec_head_w_;
     bool head_f32_ready_ = false;
     void init_head_f32_weights();
-
-    // Pre-allocated batch for per-step talker decode (avoids alloc/free per iteration)
-    llama_batch talker_step_batch_ = {};
-    bool talker_step_batch_ready_ = false;
-    void ensure_talker_step_batch();
 
     // Trailing text hidden for streaming ICL generation
     std::vector<float> trailing_text_;   // [trailing_text_len_ * dim] or [dim] if just tts_pad

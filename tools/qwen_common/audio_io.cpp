@@ -19,8 +19,8 @@ bool load_wav(const std::string &path, AudioData &audio) {
   }
 
   audio.sample_rate = decoder.outputSampleRate;
-  printf("[audio_io] loaded %s: sr=%d, channels=%d\n", path.c_str(), audio.sample_rate, audio.channels);
   audio.channels = decoder.outputChannels;
+  printf("[audio_io] loaded %s: sr=%d, channels=%d\n", path.c_str(), audio.sample_rate, audio.channels);
 
   // Get total frame count
   ma_uint64 total_frames;

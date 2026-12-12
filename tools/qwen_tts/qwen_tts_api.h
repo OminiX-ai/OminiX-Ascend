@@ -249,6 +249,55 @@ int qwen_tts_synthesize(
  */
 void qwen_tts_pcm_free(float* pcm);
 
+/**
+ * Streaming audio chunk callback for qwen_tts_synthesize_stream().
+ *
+ * Invoked synchronously on the calling thread as each 24kHz mono f32 PCM
+ * chunk becomes ready. The buffer `pcm` is valid only for the duration of
+ * the callback.
+ *
+ * chunk_idx:  0-based emitted chunk index (0 = first audio chunk, TTFA)
+ * elapsed_ms: wall-clock milliseconds since qwen_tts_synthesize_stream() entry
+ * user_data:  opaque caller context pointer
+ *
+ * Return non-zero to continue synthesis, or 0 to cancel early.
+ */
+typedef int (*qwen_tts_stream_cb_t)(
+    const float* pcm,
+    int          n_samples,
+    int          chunk_idx,
+    double       elapsed_ms,
+    void*        user_data
+);
+
+/**
+ * Low-TTFA streaming text-to-speech synthesis (xvec mode with cached speaker
+ * embedding and incremental chunked vocoding).
+ *
+ * first_chunk_frames: codec frames before emitting chunk 0 (0 = default 8)
+ * chunk_frames:       new codec frames per subsequent chunk (0 = default 16)
+ * overlap_frames:     left context overlap frames for seamless vocoding (0 = default 16)
+ * cb:                 chunk callback (may be NULL)
+ * user_data:          passed verbatim to cb
+ * ttfa_ms_out:        [out, optional] measured time-to-first-audio in ms
+ *
+ * Returns 0 on success (including early stop when cb returns 0).
+ * Error codes:
+ *   -1: ctx or params was NULL
+ *   -2: unsupported mode (streaming currently supports "xvec")
+ *   -3: synthesis or vocoding failed
+ */
+int qwen_tts_synthesize_stream(
+    qwen_tts_ctx_t*                ctx,
+    const qwen_tts_synth_params_t* params,
+    int                            first_chunk_frames,
+    int                            chunk_frames,
+    int                            overlap_frames,
+    qwen_tts_stream_cb_t           cb,
+    void*                          user_data,
+    double*                        ttfa_ms_out
+);
+
 #ifdef __cplusplus
 }
 #endif

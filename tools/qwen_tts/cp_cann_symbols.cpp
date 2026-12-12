@@ -6,17 +6,35 @@
 
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <vector>
 
 CannSyms g_cann = {};
 
 namespace {
 
-void *dlopen_first(const char *const *candidates) {
-    for (const char *const *p = candidates; *p; ++p) {
-        void *h = dlopen(*p, RTLD_LAZY | RTLD_GLOBAL);
-        if (h) return h;
+void *dlopen_lib(const char *soname, const char *const *subpaths) {
+    // 1. Default loader path (LD_LIBRARY_PATH / rpath / ld.so.cache).
+    if (void *h = dlopen(soname, RTLD_LAZY | RTLD_GLOBAL)) {
+        return h;
+    }
+    // 2. Environment-configured CANN home directories (CANN 8.x & 9.x).
+    const char *env_homes[] = {
+        std::getenv("ASCEND_HOME_PATH"),
+        std::getenv("ASCEND_TOOLKIT_HOME"),
+        "/usr/local/Ascend/ascend-toolkit/latest",
+    };
+    for (const char *home : env_homes) {
+        if (!home || !home[0]) continue;
+        for (const char *const *sp = subpaths; *sp; ++sp) {
+            std::string path = std::string(home) + "/" + *sp + "/" + soname;
+            if (void *h = dlopen(path.c_str(), RTLD_LAZY | RTLD_GLOBAL)) {
+                return h;
+            }
+        }
     }
     return nullptr;
 }
@@ -51,38 +69,42 @@ bool load_once() {
     // common paths (flat + aarch64-linux) to be robust against toolkit layout
     // changes. RTLD_GLOBAL so the aclnn ops can find their base symbols even
     // though we loaded them via dlopen rather than the linker.
-    const char *runtime_candidates[] = {
-        "libascendcl.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/runtime/lib64/libascendcl.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/lib64/libascendcl.so",
+    const char *runtime_subpaths[] = {
+        "aarch64-linux/lib64",
+        "x86_64-linux/lib64",
+        "runtime/lib64",
+        "lib64",
         nullptr,
     };
-    const char *nnopbase_candidates[] = {
-        "libnnopbase.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/lib64/libnnopbase.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/runtime/lib64/libnnopbase.so",
+    const char *nnopbase_subpaths[] = {
+        "aarch64-linux/lib64",
+        "x86_64-linux/lib64",
+        "lib64",
+        "runtime/lib64",
         nullptr,
     };
-    const char *opapi_candidates[] = {
-        "libopapi.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/lib64/libopapi.so",
-        "/usr/local/Ascend/ascend-toolkit/latest/opp/lib64/libopapi.so",
+    const char *opapi_subpaths[] = {
+        "aarch64-linux/lib64",
+        "x86_64-linux/lib64",
+        "lib64",
+        "opp/lib64",
+        "opp/built-in/op_impl/ai_core/tbe/op_tiling/lib/linux/aarch64",
         nullptr,
     };
 
-    void *h_rt = dlopen_first(runtime_candidates);
+    void *h_rt = dlopen_lib("libascendcl.so", runtime_subpaths);
     if (!h_rt) {
         fprintf(stderr, "[cp_cann] dlopen libascendcl.so failed: %s\n",
                 dlerror());
         return false;
     }
-    void *h_base = dlopen_first(nnopbase_candidates);
+    void *h_base = dlopen_lib("libnnopbase.so", nnopbase_subpaths);
     if (!h_base) {
         fprintf(stderr, "[cp_cann] dlopen libnnopbase.so failed: %s\n",
                 dlerror());
         return false;
     }
-    void *h_op = dlopen_first(opapi_candidates);
+    void *h_op = dlopen_lib("libopapi.so", opapi_subpaths);
     if (!h_op) {
         fprintf(stderr, "[cp_cann] dlopen libopapi.so failed: %s\n",
                 dlerror());
@@ -308,6 +330,61 @@ bool load_once() {
                      g_cann.aclnnSigmoidGetWorkspaceSize);
     resolve_optional(h_op, "aclnnSigmoid",
                      g_cann.aclnnSigmoid);
+
+    // Optional: Custom Ascend C binary load & launch (CANN 9.3+ libascendcl).
+    resolve_optional(h_rt, "aclrtBinaryLoadFromData",
+                     g_cann.aclrtBinaryLoadFromData);
+    resolve_optional(h_rt, "aclrtBinaryUnLoad",
+                     g_cann.aclrtBinaryUnLoad);
+    resolve_optional(h_rt, "aclrtBinaryGetFunction",
+                     g_cann.aclrtBinaryGetFunction);
+    resolve_optional(h_rt, "aclrtLaunchKernelWithHostArgs",
+                     g_cann.aclrtLaunchKernelWithHostArgs);
+    resolve_optional(h_rt, "aclrtCreateEventExWithFlag",
+                     g_cann.aclrtCreateEventExWithFlag);
+
+    // Optional: CANN 9.3+ NPU format cast & W8A8 quantized matmul (NZ & V5).
+    resolve_optional(h_op, "aclnnNpuFormatCastCalculateSizeAndFormat",
+                     g_cann.aclnnNpuFormatCastCalculateSizeAndFormat);
+    resolve_optional(h_op, "aclnnNpuFormatCastGetWorkspaceSize",
+                     g_cann.aclnnNpuFormatCastGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnNpuFormatCast",
+                     g_cann.aclnnNpuFormatCast);
+
+    resolve_optional(h_op, "aclnnQuantMatmulWeightNzGetWorkspaceSize",
+                     g_cann.aclnnQuantMatmulWeightNzGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnQuantMatmulWeightNz",
+                     g_cann.aclnnQuantMatmulWeightNz);
+    resolve_optional(h_op, "aclnnQuantMatmulV5GetWorkspaceSize",
+                     g_cann.aclnnQuantMatmulV5GetWorkspaceSize);
+    resolve_optional(h_op, "aclnnQuantMatmulV5",
+                     g_cann.aclnnQuantMatmulV5);
+    resolve_optional(h_op, "aclnnDynamicQuantGetWorkspaceSize",
+                     g_cann.aclnnDynamicQuantGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnDynamicQuant",
+                     g_cann.aclnnDynamicQuant);
+
+    // Optional: Native AudioEncoder & ASR decode ops.
+    resolve_optional(h_op, "aclnnConvolutionGetWorkspaceSize",
+                     g_cann.aclnnConvolutionGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnConvolution",
+                     g_cann.aclnnConvolution);
+    resolve_optional(h_op, "aclnnArgMaxGetWorkspaceSize",
+                     g_cann.aclnnArgMaxGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnArgMax",
+                     g_cann.aclnnArgMax);
+    resolve_optional(h_op, "aclnnEmbeddingGetWorkspaceSize",
+                     g_cann.aclnnEmbeddingGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnEmbedding",
+                     g_cann.aclnnEmbedding);
+    resolve_optional(h_op, "aclnnAddmmGetWorkspaceSize",
+                     g_cann.aclnnAddmmGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnAddmm",
+                     g_cann.aclnnAddmm);
+    resolve_optional(h_op, "aclnnAddmmWeightNzGetWorkspaceSize",
+                     g_cann.aclnnAddmmWeightNzGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnAddmmWeightNz",
+                     g_cann.aclnnAddmmWeightNz);
 
     if (!ok) {
         // Wipe partial state so is_ready() reports false.

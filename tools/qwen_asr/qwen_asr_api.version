@@ -1,0 +1,13 @@
+/* Linker version script: export ONLY the 7 public Qwen3-ASR C API symbols. */
+QWEN_ASR_API_1.0 {
+    global:
+        qwen_asr_load;
+        qwen_asr_free;
+        qwen_asr_transcribe_pcm;
+        qwen_asr_transcribe_file;
+        qwen_asr_transcribe_batch_pcm;
+        qwen_asr_last_timing;
+        qwen_asr_string_free;
+    local:
+        *;
+};

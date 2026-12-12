@@ -208,7 +208,8 @@ public:
     // when the sequence is longer than cann_max_frames().
     bool forward_chunk(const std::vector<std::vector<int>> &chunk_codes,
                        std::vector<float> &chunk_audio,
-                       bool prefer_cann = true);
+                       bool prefer_cann = true,
+                       bool *used_cann_out = nullptr);
 
     int upsample_rate() const { return config_.decode_upsample_rate; }
 

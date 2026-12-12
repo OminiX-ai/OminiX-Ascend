@@ -1,28 +1,22 @@
 #pragma once
 // ============================================================================
-// AsrTextDecoderCannEngine — native Qwen3-ASR text decoder on Ascend NPU.
+// AsrTextDecoderCannEngine — native Qwen3-ASR engine on Ascend NPU.
 //
-// Qwen3-ASR-1.7B's text decoder is a standalone Qwen3 decoder-only LLM
-// (28 layers, hidden=2048, 16 Q heads / 8 KV heads, head_dim=128, SwiGLU,
-// RoPE theta=1e6, vocab=151936, tied embeddings). Audio features from
-// audio_encoder.cpp (F32 [num_frames, 2048]) are injected as input
-// embeddings via the same batch.embd path the llama.cpp baseline uses —
-// the decoder attends to them via standard causal self-attention over
-// the concatenated `[pre_tokens, audio, post_tokens, generated]` stream.
-//
-// This engine composes `TalkerCannEngine` (from tools/qwen_tts) verbatim
-// for the 28-layer transformer body — the Talker backbone and the ASR
-// text decoder are architecturally identical (same ops, same dtype
-// conventions, same RoPE). What we add on top:
-//
-//   1. Host-side text-token embedding lookup (tied with lm_head).
-//   2. NPU lm_head via aclnnMm (pattern ported from CpCannEngine W1).
-//   3. End-to-end `transcribe()` that drives `AudioEncoder → prefill ×3 →
-//      decode loop with NPU lm_head → detokenize`.
-//
-// Persistent-engine pattern: `init_from_gguf()` runs once per process;
-// `transcribe(samples, text)` runs per clip. KV cache is cleared between
-// calls via `TalkerCannEngine::reset_kv_cache()`.
+// CANN 9.3+ Fast Path (`ASR_CANN93_FAST=1` / `TALKER_CANN93_FAST=1` /
+// `cfg.use_cann93_fast=true`):
+//   1. Sparse + NEON MelSpectrogram (~15-30x faster, bit-exact)
+//   2. Native CANN 9.3 AudioEncoderCann (3x aclnnConvolution + 24L W8A8 NZ +
+//      bidirectional FIAv2 + custom AIV GELU_erf, zero ggml graph rebuild,
+//      zero-copy F16 output on NPU)
+//   3. Cached constant 9-token pre_tokens KV prefix snapshot (<15 us restore)
+//      + single fused [audio, post] prefill directly from NPU F16 buffers
+//   4. 28L TalkerCannEngine V2 (W8A8 FRACTAL_NZ + fused QKV/GateUp + custom
+//      AIV + 6-bucket fixed-shape decode aclGraph)
+//   5. W8A8 FRACTAL_NZ lm_head (311 MB vs 622 MB F16) + custom AIV
+//      qwen_fused_argmax_embed_f16 (4-byte token D2H vs 607 KB, zero CPU
+//      argmax, zero H2D next-embed!)
+//   6. Init warmup (zero cold JIT cliff on clip 1) + batched multi-clip
+//      decode (`transcribe_batch`, B = 1..16) for OminiX-API serving.
 // ============================================================================
 
 #include <acl/acl.h>
@@ -36,21 +30,27 @@
 #include "../../qwen_tts/talker.h"               // TalkerConfig
 #include "../../qwen_tts/talker_cann_engine.h"   // TalkerCannEngine
 #include "../../qwen_tts/cp_cann_symbols.h"      // g_cann
+#include "../../qwen_common/qwen_cann_nz_ops.h"  // W8A8Weight
 #include "../audio_encoder.h"
 #include "../mel_spectrogram.h"
+#include "audio_encoder_cann.h"
 #include "bpe_tokenizer.h"
 
 // Config mirrors tools/qwen_asr/main.cpp flags.
 struct AsrConfig {
     std::string model_dir;          // weight root (for vocab/merges)
     std::string audio_encoder_path; // qwen_asr_audio_encoder.gguf
-    std::string decoder_path;       // qwen_asr_decoder.gguf (F16, not Q8)
+    std::string decoder_path;       // qwen_asr_decoder.gguf
     std::string vocab_path;         // vocab.json
     std::string merges_path;        // merges.txt
     std::string mel_filters_path;   // mel_filters_whisper.npy (optional)
     std::string device = "CANN0";   // audio encoder backend
-    int n_threads      = 4;         // audio encoder CPU threads
+    int device_id      = 0;         // Ascend NPU device ID
+    int n_threads      = 4;         // fallback CPU threads
     int max_new_tokens = 256;
+    int max_batch_size = 8;         // batched decode capacity (transcribe_batch)
+    bool use_cann93_fast = false;   // opt-in CANN 9.3 W8A8 NZ + custom AIV fast path
+    bool warmup_on_init  = true;    // warm up kernels/graphs in init()
 
     // Special token IDs (defaults match Qwen3-ASR tokenizer).
     int audio_start_id = 151669;
@@ -66,99 +66,121 @@ public:
     AsrTextDecoderCannEngine() = default;
     ~AsrTextDecoderCannEngine();
 
-    // One-time init: loads audio encoder, text decoder (via TalkerCannEngine),
-    // tokenizer, and uploads lm_head (tied with token_embd) to the NPU.
-    // Safe to call once per process; subsequent transcribe() calls reuse all
-    // resources. Returns false on any load failure.
     bool init(const AsrConfig &cfg);
 
-    // End-to-end: audio file path → transcript.
+    // End-to-end: audio file path -> transcript.
     bool transcribe_file(const std::string &audio_path, std::string &text_out);
 
-    // End-to-end: 16kHz F32 mono samples → transcript.
+    // End-to-end: 16kHz F32 mono samples -> transcript.
     bool transcribe(const std::vector<float> &audio_16k, std::string &text_out);
 
+    // Batched multi-clip transcription (B <= max_batch_size).
+    // Uses batched W8A8 FRACTAL_NZ decode + batched lm_head + batched AIV
+    // ArgMax+Embed to maximize NPU throughput (500-1000+ xRT).
+    bool transcribe_batch(const std::vector<std::vector<float>> &audios_16k,
+                          std::vector<std::string> &texts_out);
+
     // Low-level: feed pre-computed audio features ([num_frames, 2048] F32,
-    // row-major) directly, skipping mel + encoder. Used for parity tests.
+    // row-major) directly, skipping mel + encoder.
     bool transcribe_from_features(const std::vector<float> &audio_features,
                                    int num_audio_frames,
                                    std::string &text_out);
 
     bool is_ready() const { return ready_; }
+    bool cann93_fast_active() const { return cann93_fast_active_; }
+    bool native_encoder_active() const { return native_enc_active_; }
 
-    // Expose last-run timing breakdown (ms). Overwritten by every transcribe.
     struct Timing {
-        double mel_ms  = 0.0;
-        double enc_ms  = 0.0;
-        double dec_ms  = 0.0;  // prefill + gen (matches baseline's "decoder" field)
-        double pre_ms  = 0.0;
+        double mel_ms   = 0.0;
+        double enc_ms   = 0.0;
+        double dec_ms   = 0.0;
+        double pre_ms   = 0.0;
         double audio_ms = 0.0;
-        double post_ms = 0.0;
-        double gen_ms  = 0.0;
+        double post_ms  = 0.0;
+        double gen_ms   = 0.0;
         int    gen_tokens = 0;
         double total_ms = 0.0;
     };
     const Timing &last_timing() const { return timing_; }
 
 private:
-    // --- Persistent state ---
     bool ready_ = false;
+    bool cann93_fast_active_ = false;
+    bool native_enc_active_  = false;
+    bool prefix_cached_      = false;
     AsrConfig cfg_;
-    MelSpectrogram mel_;
-    AudioEncoder   audio_encoder_;
-    std::unique_ptr<BpeTokenizer> tokenizer_;
-    TalkerCannEngine talker_;             // the 28-layer transformer
-    TalkerConfig talker_cfg_;             // n_layers=28 etc.
-    int n_embd_      = 0;                 // 2048
-    int vocab_size_  = 0;                 // 151936
 
-    // Host-side embedding table for text tokens. F32 [vocab, n_embd].
-    // Also reused as the (tied) lm_head weight uploaded to NPU below.
+    MelSpectrogram   mel_;
+    AudioEncoder     audio_encoder_;       // legacy ggml-cann fallback
+    AudioEncoderCann audio_encoder_cann_;  // CANN 9.3 native fast encoder
+    std::unique_ptr<BpeTokenizer> tokenizer_;
+    TalkerCannEngine talker_;
+    TalkerConfig     talker_cfg_;
+    int n_embd_      = 0;
+    int vocab_size_  = 0;
+
+    // Host-side F32 embedding table [vocab, n_embd]
     std::vector<float> tok_embd_host_;
 
-    // NPU lm_head — same 3-stage pattern as CpCannEngine::forward_lm_head:
-    //   hidden_F32 → Cast→F16 → Mm(W[vocab,h]) → logits_F16 → Cast→F32 stage.
-    void *lm_head_w_dev_        = nullptr; // F16 [vocab, n_embd]
-    void *lm_head_h_f16_dev_    = nullptr; // F16 [n_embd] (hidden staging)
-    void *lm_head_h_f32_dev_    = nullptr; // F32 [n_embd] (hidden upload)
-    void *logits_f16_dev_       = nullptr; // F16 [vocab]
-    void *logits_f32_dev_       = nullptr; // F32 [vocab] (D2H staging)
-    aclrtStream lm_stream_      = nullptr; // shared with talker_'s primary stream
+    // Precomputed prompt segments & pre/post-token F16 embeddings on NPU
+    std::vector<int> pre_tokens_;
+    std::vector<int> post_tokens_;
+    void *pre_embeds_f16_dev_  = nullptr; // F16 [pre_len, n_embd]
+    void *post_embeds_f16_dev_ = nullptr; // F16 [post_len, n_embd]
+    void *fused_prefill_f16_dev_ = nullptr;
+    size_t fused_prefill_f16_cap_ = 0;
+
+    // Legacy F16 lm_head buffers
+    void *lm_head_w_dev_        = nullptr; // F16 [vocab, n_embd] (also reused as tok_embd_f16 on NPU!)
+    void *lm_head_h_f16_dev_    = nullptr; // F16 [n_embd]
+    void *lm_head_h_f32_dev_    = nullptr; // F32 [n_embd]
+    void *logits_f16_dev_       = nullptr; // F16 [max_batch * vocab]
+    void *logits_f32_dev_       = nullptr; // F32 [vocab]
+    aclrtStream lm_stream_      = nullptr;
     bool lm_head_ready_         = false;
-    void *lm_workspace_dev_     = nullptr; // aclnnMm workspace (grows on demand)
+    void *lm_workspace_dev_     = nullptr;
     size_t lm_workspace_size_   = 0;
 
-    // Token decoding (baseline-compatible: vocab.json + byte-level BPE unicode table).
+    // CANN 9.3 W8A8 FRACTAL_NZ lm_head + zero-sync AIV ArgMax+Embed buffers
+    qwen_cann::W8A8Weight lm_head_w8a8_; // [n_embd, vocab] I8 FRACTAL_NZ (311 MB)
+    void *lm_act_i8_dev_   = nullptr;    // I8  [max_batch, n_embd]
+    void *lm_act_sc_dev_   = nullptr;    // F32 [max_batch]
+    void *tok_id_i32_dev_  = nullptr;    // I32 [max_batch]
+    void *batch_emb_f16_dev_ = nullptr;  // F16 [max_batch, n_embd]
+    void *batch_hid_f16_dev_ = nullptr;  // F16 [max_batch, n_embd]
+
+    // Captured lm_head + ArgMax + Embed aclGraphs (eliminates per-step host dispatch)
+    aclmdlRI lm_head_graph_b1_ = nullptr;
+    void    *lm_head_b1_in_ptr_  = nullptr;
+    void    *lm_head_b1_out_ptr_ = nullptr;
+    static constexpr int MAX_LM_BATCH_GRAPHS = 17; // indexed by B = 1..16
+    aclmdlRI lm_head_graph_batch_[MAX_LM_BATCH_GRAPHS] = {};
+    void    *lm_head_batch_in_ptr_[MAX_LM_BATCH_GRAPHS]  = {};
+    void    *lm_head_batch_out_ptr_[MAX_LM_BATCH_GRAPHS] = {};
+
     std::unordered_map<int, std::string> id_to_bytes_;
     uint8_t unicode_to_byte_[512] = {0};
 
     Timing timing_;
 
-    // --- Internal helpers ---
-    // Load tok_embd_host_ from the GGUF at `path` and upload the tied lm_head
-    // weight (same [vocab, n_embd] F16 buffer) to the NPU. Called from init()
-    // after `talker_.init_from_gguf()` but before any forward call.
     bool load_embedding_and_lm_head_(const std::string &gguf_path);
-
-    // Build [pre_tokens] and [post_tokens] exactly as QwenASR::build_prompt_segments.
     void build_prompt_segments_(std::vector<int> &pre, std::vector<int> &post);
-
-    // Look up `tokens.size()` text-token embeddings into an F32 [N, n_embd]
-    // buffer. Returns host-side vector ready to feed into talker_.forward_prefill.
     std::vector<float> embed_tokens_(const std::vector<int> &tokens);
-
-    // One lm_head step: talker_.forward_decode returned `hidden_f32` on host;
-    // this function uploads it, runs the Cast+Mm+Cast chain on NPU, downloads
-    // logits to `logits_out` (size vocab_size_).
     void forward_lm_head_(const float *hidden_f32, std::vector<float> &logits_out);
 
-    // Detokenize ID sequence via vocab.json byte-level BPE (baseline parity).
-    std::string decode_tokens_(const std::vector<int> &ids);
+    // Zero-sync on-device W8A8 NZ lm_head + AIV ArgMax + next-embed copy
+    void run_lm_head_argmax_embed_ops_(int B, void *hidden_f16_dev, void *next_emb_f16_dev);
+    int  forward_lm_head_argmax_embed_dev_(void *hidden_f16_dev, void *next_emb_f16_dev);
+    void forward_lm_head_argmax_embed_batch_dev_(int B, void *hidden_f16_dev,
+                                                 void *next_emb_f16_dev,
+                                                 int32_t *tok_ids_host);
 
-    // Init reverse vocab from vocab.json — replica of QwenASR::init_reverse_vocab.
+    bool transcribe_from_dev_f16_(void *audio_f16_dev, int num_audio_frames,
+                                  std::string &text_out);
+
+    std::string decode_tokens_(const std::vector<int> &ids);
     void init_reverse_vocab_(const std::string &vocab_path);
     std::string bpe_unicode_to_bytes_(const std::string &s);
-
-    // Grow aclnnMm workspace on demand (caller passes required_bytes).
     void ensure_lm_workspace_(size_t bytes);
+    bool ensure_fused_prefill_buf_(size_t bytes);
 };

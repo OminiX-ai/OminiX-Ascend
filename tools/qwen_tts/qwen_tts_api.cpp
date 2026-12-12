@@ -83,41 +83,25 @@ qwen_tts_ctx_t* qwen_tts_load(
         return nullptr;
     }
 
-    // Load talker LLM. Default to the F16/F32 `qwen_tts_talker_llama.gguf`
-    // because the native TalkerCannEngine (CP-CANN path) rejects Q-quantized
-    // weights with "unsupported dtype". Q8_0 is only viable via the llama.cpp
-    // fallback (QWEN_TTS_LLAMA=ON), which is off by default in the API build.
-    // Honour an explicit caller override without second-guessing.
-    std::string talker_llama = talker_override
+    // Load talker LLM (100% native CANN engine — zero llama.cpp dependency).
+    std::string talker_backbone = talker_override
         ? std::string(talker_override)
         : mdir + "qwen_tts_talker_llama.gguf";
+    (void)cp_override;
 
-    std::string cp_path = cp_override
-        ? std::string(cp_override)
-        : mdir + "qwen_tts_cp_llama.gguf";
-    {
-        FILE* f = fopen(cp_path.c_str(), "rb");
-        if (!f) cp_path.clear();
-        else fclose(f);
-    }
-
-    // Decide whether to activate the native CP-CANN / Talker-CANN paths.
-    // Built-in when QWEN_TTS_HAS_CP_CANN is defined at compile time AND the
-    // caller asked for NPU layers. Without llama.cpp linked, the native path
-    // is the ONLY viable forward pass — load_model() returns false otherwise.
 #ifdef QWEN_TTS_HAS_CP_CANN
-    const bool use_cp_cann     = (n_gpu_layers > 0);
-    const bool use_talker_cann = (n_gpu_layers > 0);
+    const bool use_cp_cann     = true;
+    const bool use_talker_cann = true;
 #else
     const bool use_cp_cann     = false;
     const bool use_talker_cann = false;
 #endif
 
     if (!ctx->talker.load_model(
-        talker_llama,
+        talker_backbone,
         mdir + "qwen_tts_talker.gguf",
         mdir + "qwen_tts_code_predictor.gguf",
-        n_threads, n_gpu_layers, cp_path,
+        n_threads, n_gpu_layers, "",
         use_cp_cann, use_talker_cann)) {
         fprintf(stderr, "[qwen_tts_api] failed to load talker\n");
         delete ctx;
@@ -489,6 +473,69 @@ int qwen_tts_synthesize(
 void qwen_tts_pcm_free(float* pcm) {
     // Pair for the malloc() inside qwen_tts_synthesize(). Safe on NULL.
     std::free(pcm);
+}
+
+int qwen_tts_synthesize_stream(
+    qwen_tts_ctx_t*                ctx,
+    const qwen_tts_synth_params_t* in,
+    int                            first_chunk_frames,
+    int                            chunk_frames,
+    int                            overlap_frames,
+    qwen_tts_stream_cb_t           cb,
+    void*                          user_data,
+    double*                        ttfa_ms_out
+) {
+    if (ttfa_ms_out) *ttfa_ms_out = -1.0;
+    if (!ctx || !in || !in->text || !in->mode) return -1;
+
+    std::string mode = in->mode;
+    if (mode != "xvec") {
+        fprintf(stderr, "[qwen_tts_api] streaming currently supports mode=\"xvec\" (got \"%s\")\n",
+                mode.c_str());
+        return -2;
+    }
+
+    std::lock_guard<std::mutex> guard(ctx->synth_mu);
+
+    if (!ctx->synth) {
+        auto synth = std::make_unique<QwenTTS>();
+        QwenTTSParams load_params;
+        load_params.model_dir     = ctx->load_model_dir;
+        load_params.tokenizer_dir = ctx->load_tokenizer_dir;
+        load_params.talker_model  = ctx->load_talker_override;
+        load_params.cp_model      = ctx->load_cp_override;
+        load_params.n_threads     = ctx->load_n_threads;
+        load_params.n_gpu_layers  = ctx->load_n_gpu_layers;
+        load_params.cp_cann       = true;
+        load_params.native_talker = true;
+        if (!synth->load(load_params)) {
+            fprintf(stderr, "[qwen_tts_api] QwenTTS::load failed\n");
+            return -3;
+        }
+        ctx->synth = std::move(synth);
+    }
+
+    if (in->seed != 0) {
+        set_sampling_seed(static_cast<uint32_t>(in->seed));
+    }
+
+    QwenTTSParams gen_params;
+    translate_synth_params(ctx, in, gen_params);
+    gen_params.stream = true;
+    if (first_chunk_frames > 0) gen_params.stream_first_chunk_frames = first_chunk_frames;
+    if (chunk_frames > 0)       gen_params.stream_chunk_frames       = chunk_frames;
+    if (overlap_frames > 0)     gen_params.stream_overlap_frames     = overlap_frames;
+
+    auto cpp_cb = [&](const float *pcm, int n_samples,
+                      const QwenTTS::StreamChunkInfo &info) -> bool {
+        if (!cb) return true;
+        return cb(pcm, n_samples, info.chunk_idx, info.elapsed_ms, user_data) != 0;
+    };
+
+    double ttfa = -1.0;
+    bool ok = ctx->synth->generate_xvec_streaming(gen_params, cpp_cb, nullptr, &ttfa);
+    if (ttfa_ms_out) *ttfa_ms_out = ttfa;
+    return ok ? 0 : -3;
 }
 
 } // extern "C"

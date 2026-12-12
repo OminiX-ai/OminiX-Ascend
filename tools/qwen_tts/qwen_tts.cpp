@@ -193,40 +193,42 @@ bool QwenTTS::load(const QwenTTSParams& params) {
     double dt = std::chrono::duration<double>(t1 - t0).count();
     printf("\n=== All models loaded in %.1f seconds ===\n", dt);
 
-    // Load standalone transformer (correct MRoPE for xvec/customvoice modes)
-    std::string talker_llama = params.talker_model.empty()
-        ? model_dir + "qwen_tts_talker_llama.gguf" : params.talker_model;
-    standalone_tfm_ = tts_transformer_load(talker_llama.c_str(), params.n_threads);
-    if (standalone_tfm_) {
-        printf("[qwen_tts] standalone transformer loaded (correct MRoPE)\n");
-    } else {
-        printf("[qwen_tts] WARNING: standalone transformer failed to load, xvec/customvoice may produce distorted audio\n");
+    // Standalone CPU transformer is only needed when native CANN Talker is disabled.
+    if (!params.native_talker) {
+        std::string talker_llama = params.talker_model.empty()
+            ? model_dir + "qwen_tts_talker_llama.gguf" : params.talker_model;
+        standalone_tfm_ = tts_transformer_load(talker_llama.c_str(), params.n_threads);
+        if (standalone_tfm_) {
+            printf("[qwen_tts] standalone transformer loaded (correct MRoPE)\n");
+        } else {
+            printf("[qwen_tts] WARNING: standalone transformer failed to load, xvec/customvoice may produce distorted audio\n");
+        }
     }
 
     loaded_ = true;
 
     // Warm-up pass: dispatch a trivial xvec generation (5 throw-away frames)
-    // through TalkerCannEngine so the first real xvec call doesn't pay the
-    // aclnn kernel JIT + rope-cache cold-start cost (~1s on 910B4 CANN 8.5).
-    // ICL already amortizes this via an internal 5-frame warmup; xvec didn't,
-    // which made short-utt xvec appear 15-25% slower than ICL. The speaker
-    // encoder remains a per-request cost (can't precompute without a real
-    // ref audio).
+    // through TalkerCannEngine + CP + CANN0 vocoder so the very first real
+    // request does not pay aclnn kernel JIT cold-start (~1.2s on CANN0 vocoder).
     if (getenv("QWEN_TTS_SKIP_WARMUP") == nullptr) {
-        printf("[qwen_tts] warming up xvec path (one-time, ~1s)...\n");
+        printf("[qwen_tts] warming up xvec path (one-time)...\n");
         auto t_wu0 = std::chrono::high_resolution_clock::now();
         std::vector<float> fake_spk(talker_.get_config().hidden_size, 0.0f);
         std::vector<int> fake_text_tokens = { 0 };
         std::vector<std::vector<int>> throwaway_codes;
         TalkerSamplingParams wu_sampling = params.sampling;
-        // Greedy + tiny max = fastest possible dispatch that still hits every layer.
+        // Greedy Talker + caller's CP sampling config so V2 single-graph CP
+        // aclGraph pre-captures the exact (top_k, temp, greedy) kernel tuple.
         wu_sampling.do_sample = false;
-        wu_sampling.cp_do_sample = false;
         std::string wu_lang = params.target_lang;
         for (auto &c : wu_lang) c = tolower(c);
         (void)talker_.generate_xvec(fake_text_tokens, fake_spk,
                                      wu_lang, throwaway_codes,
                                      /*max_new_tokens=*/5, wu_sampling);
+        if (use_cann_decoder && !throwaway_codes.empty() && !throwaway_codes[0].empty()) {
+            std::vector<float> throwaway_audio;
+            (void)tokenizer_decoder_.forward_chunk(throwaway_codes, throwaway_audio, /*prefer_cann=*/true);
+        }
         auto t_wu1 = std::chrono::high_resolution_clock::now();
         double wu_ms = std::chrono::duration<double, std::milli>(t_wu1 - t_wu0).count();
         printf("[qwen_tts] warmup done in %.0f ms\n", wu_ms);
@@ -833,6 +835,49 @@ bool QwenTTS::generate(const QwenTTSParams& params, std::vector<float>& audio_ou
 }
 
 // ============================================================================
+// Speaker embedding cache helper (eliminates per-request CPU load+ECAPA cost)
+// ============================================================================
+
+bool QwenTTS::get_or_extract_speaker(const std::string &ref_audio_path,
+                                     std::vector<float> &spk_out,
+                                     double *load_ms_out,
+                                     double *extract_ms_out,
+                                     bool *cache_hit_out) {
+    if (load_ms_out) *load_ms_out = 0.0;
+    if (extract_ms_out) *extract_ms_out = 0.0;
+    if (cache_hit_out) *cache_hit_out = false;
+
+    auto it = spk_cache_.find(ref_audio_path);
+    if (it != spk_cache_.end()) {
+        spk_out = it->second;
+        if (cache_hit_out) *cache_hit_out = true;
+        return true;
+    }
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    std::vector<float> ref_audio;
+    if (!audio_io::load_audio(ref_audio_path, 24000, ref_audio)) {
+        printf("FAIL: cannot load ref audio: %s\n", ref_audio_path.c_str());
+        return false;
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    if (!speaker_encoder_.extract(ref_audio, 24000, spk_out)) {
+        printf("FAIL: speaker embedding extraction failed\n");
+        return false;
+    }
+    auto t2 = std::chrono::high_resolution_clock::now();
+
+    if (load_ms_out) {
+        *load_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    if (extract_ms_out) {
+        *extract_ms_out = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    }
+    spk_cache_[ref_audio_path] = spk_out;
+    return true;
+}
+
+// ============================================================================
 // X-vector voice clone (no ref audio codec, just speaker embedding)
 // ============================================================================
 
@@ -848,22 +893,15 @@ bool QwenTTS::generate_xvec(const QwenTTSParams& params, std::vector<float>& aud
     std::string lang = params.target_lang;
     for (auto &c : lang) c = tolower(c);
 
-    auto t_phase0 = std::chrono::high_resolution_clock::now();
-
-    // Extract speaker embedding from ref audio
-    std::vector<float> ref_audio;
-    if (!audio_io::load_audio(params.ref_audio, 24000, ref_audio)) {
-        printf("FAIL: cannot load ref audio\n");
-        return false;
-    }
-    auto t_phase1 = std::chrono::high_resolution_clock::now();
-
+    double load_ms = 0.0, spk_ms = 0.0;
+    bool spk_hit = false;
     std::vector<float> spk_embedding;
-    if (!speaker_encoder_.extract(ref_audio, 24000, spk_embedding)) {
-        printf("FAIL: speaker embedding extraction failed\n");
+    if (!get_or_extract_speaker(params.ref_audio, spk_embedding,
+                                &load_ms, &spk_ms, &spk_hit)) {
         return false;
     }
-    printf("  Speaker embedding: %zu dims\n", spk_embedding.size());
+    printf("  Speaker embedding: %zu dims (%s)\n",
+           spk_embedding.size(), spk_hit ? "cached" : "extracted");
     auto t_phase2 = std::chrono::high_resolution_clock::now();
 
     // Tokenize target text
@@ -872,9 +910,6 @@ bool QwenTTS::generate_xvec(const QwenTTSParams& params, std::vector<float>& aud
     auto t_phase3 = std::chrono::high_resolution_clock::now();
 
     // Generate codec tokens via x-vector mode.
-    // B6.2: TalkerLLM::generate_xvec now auto-dispatches to the native
-    // TalkerCannEngine when available (with sector-aware MRoPE layout);
-    // falls back to llama.cpp MRoPE 4×pos path otherwise.
     std::vector<std::vector<int>> codec_tokens;
     {
         if (!talker_.generate_xvec(target_text_tokens, spk_embedding,
@@ -889,8 +924,8 @@ bool QwenTTS::generate_xvec(const QwenTTSParams& params, std::vector<float>& aud
     auto ms = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    printf("[xvec-prof] load_audio=%.1f ms  spk_encoder=%.1f ms  tokenize=%.1f ms  talker_xvec=%.1f ms\n",
-           ms(t_phase0, t_phase1), ms(t_phase1, t_phase2),
+    printf("[xvec-prof] load_audio=%.1f ms  spk_encoder=%.1f ms%s  tokenize=%.1f ms  talker_xvec=%.1f ms\n",
+           load_ms, spk_ms, spk_hit ? " (cached)" : "",
            ms(t_phase2, t_phase3), ms(t_phase3, t_phase4));
 
     int n_gen_frames = codec_tokens.empty() ? 0 : (int)codec_tokens[0].size();
@@ -903,12 +938,6 @@ bool QwenTTS::generate_xvec(const QwenTTSParams& params, std::vector<float>& aud
         return false;
     }
 
-    // x-vector mode starts from a cold decoder state; the first ~150 ms
-    // carry the same settle ripple we trim on the ICL ref/gen boundary.
-    // (Attempted a 30 ms trim to avoid clipping the first syllable, but
-    // A/B with the llama.cpp fallback showed xvec has a pervasive
-    // speaker-pipeline rumble that the short trim exposes without any
-    // offsetting benefit — see tracked issue "xvec rumble".)
     const int cold_start_trim = 3600;  // 150 ms at 24 kHz
     if ((int)full_audio.size() > cold_start_trim) {
         audio_out.assign(full_audio.begin() + cold_start_trim, full_audio.end());
@@ -917,6 +946,238 @@ bool QwenTTS::generate_xvec(const QwenTTSParams& params, std::vector<float>& aud
     }
     printf("  Output: %zu samples (%.2f sec at 24kHz)\n",
            audio_out.size(), audio_out.size() / 24000.0f);
+    return true;
+}
+
+// ============================================================================
+// Streaming X-vector voice clone (low-TTFA chunked vocoding + cached speaker)
+// ============================================================================
+
+bool QwenTTS::generate_xvec_streaming(const QwenTTSParams& params,
+                                      AudioChunkCallback on_chunk,
+                                      std::vector<float> *full_audio_out,
+                                      double *ttfa_ms_out) {
+    if (!loaded_) return false;
+    if (full_audio_out) full_audio_out->clear();
+    if (ttfa_ms_out) *ttfa_ms_out = -1.0;
+
+    auto t_start = std::chrono::high_resolution_clock::now();
+
+    std::string lang = params.target_lang;
+    for (auto &c : lang) c = tolower(c);
+
+    // 1. Speaker embedding (cached by ref_audio path -> 0.0 ms on repeat calls)
+    double load_ms = 0.0, spk_ms = 0.0;
+    bool spk_hit = false;
+    std::vector<float> spk_embedding;
+    if (!get_or_extract_speaker(params.ref_audio, spk_embedding,
+                                &load_ms, &spk_ms, &spk_hit)) {
+        return false;
+    }
+
+    // 2. Tokenize target text
+    auto t_tok0 = std::chrono::high_resolution_clock::now();
+    std::vector<int> ref_text_tokens, target_text_tokens;
+    tokenize_tts_text("", params.text, ref_text_tokens, target_text_tokens);
+    auto t_tok1 = std::chrono::high_resolution_clock::now();
+    double tok_ms = std::chrono::duration<double, std::milli>(t_tok1 - t_tok0).count();
+
+    const int n_groups = talker_.get_config().num_code_groups;
+    const int max_win = SpeechTokenizerDecoder::chunk_size(); // 96 (safe <= CANN_MAX_FRAMES=99)
+    const int first_chunk = std::max(2, std::min(params.stream_first_chunk_frames, max_win));
+    const int chunk_frames = std::max(1, std::min(params.stream_chunk_frames, max_win));
+    int overlap = std::max(0, params.stream_overlap_frames);
+    if (overlap + chunk_frames > max_win) {
+        overlap = std::max(0, max_win - chunk_frames);
+    }
+    const int upsample = tokenizer_decoder_.upsample_rate();
+    const int cold_start_trim = 3600;  // 150 ms at 24 kHz (matches generate_xvec)
+    const bool prefer_cann = (params.n_gpu_layers > 0);
+
+    printf("\n=== Streaming X-Vector TTS ===\n");
+    printf("  Ref audio: %s (spk %s: load=%.1f ms, ecpa=%.1f ms)\n",
+           params.ref_audio.c_str(), spk_hit ? "HIT" : "MISS", load_ms, spk_ms);
+    printf("  Target text: %s (tokenize=%.1f ms, %zu tokens)\n",
+           params.text.c_str(), tok_ms, target_text_tokens.size());
+    printf("  Stream config: first_chunk=%d f (%.0f ms), chunk=%d f, overlap=%d f, vocoder=%s\n",
+           first_chunk, first_chunk * upsample * 1000.0 / 24000.0,
+           chunk_frames, overlap, prefer_cann ? "CANN0+CPU-fallback" : "CPU");
+
+    std::vector<std::vector<int>> all_codes(n_groups);
+    int emitted = 0;
+    int chunk_idx = 0;
+    bool cancelled = false;
+    bool decode_ok = true;
+    double total_vocode_ms = 0.0;
+    double ttfa_ms = -1.0;
+
+    auto emit_chunk = [&](int target_end) -> bool {
+        if (target_end <= emitted) return true;
+        int ctx_start = (emitted == 0) ? 0 : std::max(0, emitted - overlap);
+        if (target_end - ctx_start > max_win) {
+            ctx_start = target_end - max_win;
+        }
+
+        std::vector<std::vector<int>> sub_codes(n_groups);
+        for (int q = 0; q < n_groups; ++q) {
+            sub_codes[q].assign(all_codes[q].begin() + ctx_start,
+                                all_codes[q].begin() + target_end);
+        }
+
+        std::vector<float> chunk_audio;
+        bool used_cann = false;
+        auto tv0 = std::chrono::high_resolution_clock::now();
+        if (!tokenizer_decoder_.forward_chunk(sub_codes, chunk_audio, prefer_cann, &used_cann)) {
+            printf("FAIL: streaming forward_chunk failed on frames [%d,%d)\n",
+                   ctx_start, target_end);
+            decode_ok = false;
+            return false;
+        }
+        auto tv1 = std::chrono::high_resolution_clock::now();
+        double voc_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+        total_vocode_ms += voc_ms;
+
+        int skip_samples = 0;
+        if (emitted == 0) {
+            skip_samples = std::min(cold_start_trim,
+                                    std::max(0, (int)chunk_audio.size() - 2400));
+        } else {
+            skip_samples = (emitted - ctx_start) * upsample;
+        }
+
+        if (skip_samples < (int)chunk_audio.size()) {
+            const float *pcm_ptr = chunk_audio.data() + skip_samples;
+            const int n_out = (int)chunk_audio.size() - skip_samples;
+            double elapsed = std::chrono::duration<double, std::milli>(tv1 - t_start).count();
+            if (chunk_idx == 0) {
+                ttfa_ms = elapsed;
+            }
+            if (full_audio_out) {
+                full_audio_out->insert(full_audio_out->end(), pcm_ptr, pcm_ptr + n_out);
+            }
+            StreamChunkInfo info;
+            info.chunk_idx   = chunk_idx;
+            info.start_frame = emitted;
+            info.end_frame   = target_end;
+            info.elapsed_ms  = elapsed;
+            info.vocode_ms   = voc_ms;
+            info.used_cann   = used_cann;
+            printf("[stream] chunk %d: frames [%d,%d) (win=[%d,%d), %d f) -> %d samples (%.0f ms) | vocode=%.1f ms (%s) | elapsed=%.1f ms%s\n",
+                   chunk_idx, emitted, target_end, ctx_start, target_end, target_end - ctx_start,
+                   n_out, n_out * 1000.0 / 24000.0, voc_ms, used_cann ? "CANN" : "CPU",
+                   elapsed, chunk_idx == 0 ? "  <-- TTFA" : "");
+            chunk_idx++;
+            emitted = target_end;
+            if (on_chunk && !on_chunk(pcm_ptr, n_out, info)) {
+                cancelled = true;
+                return false;
+            }
+        } else {
+            emitted = target_end;
+        }
+        return true;
+    };
+
+    auto on_frame = [&](const std::vector<int> &frame16, int /*frame_idx*/) -> bool {
+        for (int q = 0; q < n_groups && q < (int)frame16.size(); ++q) {
+            all_codes[q].push_back(frame16[q]);
+        }
+        const int n_frames = (int)all_codes[0].size();
+        if (emitted == 0) {
+            if (n_frames >= first_chunk) {
+                return emit_chunk(n_frames);
+            }
+        } else {
+            if (n_frames - emitted >= chunk_frames) {
+                return emit_chunk(n_frames);
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::vector<int>> codec_tokens;
+    if (!talker_.generate_xvec(target_text_tokens, spk_embedding, lang,
+                               codec_tokens, params.max_new_tokens,
+                               params.sampling, on_frame)) {
+        printf("FAIL: streaming talker generation failed\n");
+        return false;
+    }
+    if (!decode_ok) return false;
+
+    // Flush remaining tail frames after EOS (unless caller cancelled early)
+    if (!cancelled) {
+        const int total_frames = (int)all_codes[0].size();
+        if (total_frames > emitted) {
+            if (!emit_chunk(total_frames)) {
+                if (!decode_ok) return false;
+            }
+        }
+    }
+
+    auto t_end = std::chrono::high_resolution_clock::now();
+    double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    if (ttfa_ms_out) *ttfa_ms_out = ttfa_ms;
+
+    const size_t out_samples = full_audio_out ? full_audio_out->size() : 0;
+    const double audio_s = (out_samples > 0)
+        ? (out_samples / 24000.0)
+        : (emitted * upsample / 24000.0);
+    printf("[stream] SUMMARY: TTFA=%.1f ms | total=%.1f ms (vocode_sum=%.1f ms) | %d chunks | %d frames (%.2f s audio) | RTF=%.3f%s\n",
+           ttfa_ms, total_ms, total_vocode_ms, chunk_idx, emitted, audio_s,
+           audio_s > 0.0 ? (total_ms / 1000.0 / audio_s) : 0.0,
+           cancelled ? " [cancelled]" : "");
+    return true;
+}
+
+bool QwenTTS::generate_xvec_batch(const QwenTTSParams& params,
+                                  std::vector<std::vector<float>>& audios_out) {
+    if (!loaded_) return false;
+    const int B = std::max(1, params.batch_size);
+    if (B == 1) {
+        audios_out.resize(1);
+        return generate_xvec(params, audios_out[0]);
+    }
+
+    std::string lang = params.target_lang;
+    for (auto &c : lang) c = tolower(c);
+
+    std::vector<float> spk_embedding;
+    if (!get_or_extract_speaker(params.ref_audio, spk_embedding)) {
+        return false;
+    }
+
+    std::vector<std::vector<int>> target_tokens_batch(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+        const std::string &txt = (b < (int)params.batch_texts.size())
+                                     ? params.batch_texts[static_cast<size_t>(b)]
+                                     : params.text;
+        std::vector<int> ref_t;
+        tokenize_tts_text("", txt, ref_t, target_tokens_batch[static_cast<size_t>(b)]);
+    }
+
+    std::vector<std::vector<std::vector<int>>> codec_tokens_batch;
+    if (!talker_.generate_xvec_batch(target_tokens_batch, spk_embedding, lang,
+                                     codec_tokens_batch,
+                                     params.max_new_tokens, params.sampling)) {
+        printf("FAIL: batched xvec generation failed\n");
+        return false;
+    }
+
+    audios_out.resize(static_cast<size_t>(B));
+    const int cold_start_trim = 3600;
+    for (int b = 0; b < B; ++b) {
+        std::vector<float> full_audio;
+        if (!tokenizer_decoder_.decode(codec_tokens_batch[static_cast<size_t>(b)], full_audio)) {
+            printf("FAIL: audio decoding failed for stream %d\n", b);
+            return false;
+        }
+        if ((int)full_audio.size() > cold_start_trim) {
+            audios_out[static_cast<size_t>(b)].assign(
+                full_audio.begin() + cold_start_trim, full_audio.end());
+        } else {
+            audios_out[static_cast<size_t>(b)] = std::move(full_audio);
+        }
+    }
     return true;
 }
 

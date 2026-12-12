@@ -28,6 +28,7 @@
 #include <cstdint>
 
 #include "cp_cann_symbols.h"
+#include "../qwen_common/qwen_cann_nz_ops.h"
 
 struct TalkerConfig;
 
@@ -194,6 +195,119 @@ public:
     // Accessor for the event last recorded by `forward_decode_launch`.
     aclrtEvent get_decode_done_event() const { return decode_done_event_; }
 
+    // ---- CANN 9.3+ W8A8 FRACTAL_NZ + Fused QKV/GateUp + Custom AIV --------
+    // Opt-in toggle (also enabled via TALKER_W8A8_NZ=1 or TALKER_CANN93_FAST=1).
+    // Replaces per-layer F16/A16W8 projections with fused [Q;K;V] and [Gate;Up]
+    // INT8 FRACTAL_NZ weights + custom Ascend C AIV kernels (Add+RMSNorm+Quant,
+    // QK-Norm+RoPE+KVWrite, SwiGLU+Quant) for BOTH prefill and decode, and
+    // drops F16 weight copies (~50% lower VRAM than F16, ~67% lower than S1).
+    void set_use_w8a8_nz(bool enable) { use_w8a8_nz_ = enable; }
+    bool use_w8a8_nz() const { return use_w8a8_nz_; }
+    bool w8a8_nz_applied() const { return w8a8_nz_applied_; }
+
+    // ---- CANN 9.3+ A16W4 Per-Group-128 Weight Quantization ----------------
+    // Opt-in toggle (env TALKER_W4_QUANT=1; mutually exclusive with W8A8 NZ).
+    // Packs fused QKV / O / GateUp / Down as ACL_INT4 group-128 (~720 MB total)
+    // and dispatches aclnnWeightQuantBatchMatmulV3.
+    void set_use_w4_quant(bool enable) { use_w4_quant_ = enable; }
+    bool use_w4_quant() const { return use_w4_quant_; }
+    bool w4_applied() const { return w4_applied_; }
+
+    // ---- Fixed-Shape Bucketed Decode aclGraph (6 buckets vs 4096 graphs) --
+    // Opt-in toggle (env TALKER_SINGLE_GRAPH=1 or auto with TALKER_W8A8_NZ=1).
+    // Captures at most 6 position-independent decode graphs (KV buckets
+    // {64, 256, 512, 1024, 2048, 4096}) using device-resident pos/slot buffers
+    // and custom AIV QK-Norm+RoPE+KVWrite, eliminating per-pos recapture!
+    void set_use_single_graph(bool enable) { use_single_graph_ = enable; }
+    bool single_graph_applied() const { return single_graph_applied_; }
+
+    // ---- Zero-Copy On-Device F16 I/O (Talker <-> ASR lm_head / TTS CP) ----
+    void *get_input_f16_dev() const { return cur_dev_; }
+    void *get_output_f16_dev() const { return normed_dev_; }
+    void *get_prefill_last_output_f16_dev() const { return prefill_last_f16_dev_; }
+    void *get_pos_i32_dev() const { return decode_pos_i32_dev_; }
+    void *get_slot_i32_dev() const { return decode_slot_i32_dev_; }
+    int   n_embd()   const { return n_embd_; }
+    int   n_layers() const { return n_layers_; }
+    int   kv_dim()   const { return kv_dim_; }
+    int   kv_cache_len() const { return kv_cache_len_; }
+
+    // Run single-token decode reading F16 input already resident in `cur_dev_`
+    // and leaving post-final-RMSNorm F16 in `normed_dev_` on NPU (zero H2D/D2H,
+    // zero host sync). When `also_cast_f32` is true, also casts to
+    // `output_stage_f32_dev_`.
+    void forward_decode_from_dev_f16(int pos, bool also_cast_f32 = false);
+
+    // Run batched prefill reading F16 embeddings already resident on NPU
+    // (e.g., direct handoff from AudioEncoderCann), leaving the last token's
+    // post-norm F16 hidden in `prefill_last_f16_dev_` (and optionally copying
+    // F32 to `last_hidden_out` if non-null).
+    void forward_prefill_from_dev_f16(const void *embeds_f16_dev,
+                                      int seq_len, int start_pos,
+                                      float *last_hidden_out = nullptr);
+
+    // ---- KV Prefix Snapshot / Restore (ASR constant pre_tokens cache) -----
+    // Snapshots K/V cache [0..prefix_len) across all 28 layers into a compact
+    // device buffer (~1.03 MB for prefix_len=9). Subsequent calls to
+    // restore_prefix_kv() copy it back via async D2D in <15 us, eliminating
+    // redundant prefix prefills on every clip.
+    bool snapshot_prefix_kv(int prefix_len);
+    bool restore_prefix_kv();
+    int  prefix_kv_len() const { return prefix_kv_len_; }
+
+    // ---- Batched Single-Step Decode & Batched Prefill (B = 1..16) ---------
+    bool init_batch_kv(int max_batch, int max_seq_per_slot = 512);
+    void copy_kv_to_batch_slot(int batch_idx, int seq_len);
+    void forward_prefill_batch_from_dev_f16(int batch_size, int seq_pad,
+                                            const int32_t *valid_lens,
+                                            const void *embeds_f16_dev,
+                                            void *out_last_hidden_f16_dev);
+    void forward_decode_batch_dev_f16(int batch_size,
+                                      const int32_t *positions,
+                                      void *in_embeds_f16_dev,
+                                      void *out_hidden_f16_dev);
+
+    // Warm up CANN op tiling & decode bucket graph(s) once at init so the
+    // first live inference sees zero cold JIT overhead.
+    void warmup(int sample_prefill_len = 64);
+
+    // ---- Zero-Host TTS Head + Embedding + Next-Frame Builder (Tier-2) -----
+    // Eliminates CPU codec_head matvec (~1.4 ms/f), CPU compute_next_embedding
+    // (~0.4 ms/f), and F32<->F16 H2D/D2H round-trips between Talker and CP!
+    bool init_tts_codec_head_and_emb(const float *codec_head_nk_f32,
+                                     const float *codec_emb_f32,
+                                     int codec_vocab);
+    bool has_tts_npu_head() const { return tts_npu_head_ready_; }
+    void upload_tts_trailing_text(const float *trailing_f32, int n_steps,
+                                  const float *tts_pad_f32);
+    // Run on-NPU W8A8 FRACTAL_NZ codec_head on `hidden_f16_dev` -> host F32 logits
+    void forward_tts_codec_head(void *hidden_f16_dev, float *logits_f32_out);
+    // Single-graph Talker 28L + W8A8 codec_head + F32 logits D2H (leaves
+    // post-norm F16 hidden resident in `normed_dev_` for zero-copy CP handoff!)
+    void forward_decode_tts_step(int pos, float *logits_f32_out);
+    // Copy codec_emb[g0] -> tts_g0_emb_f16_dev_ on NPU (for zero-copy CP input)
+    void *prep_tts_g0_emb_dev(int g0);
+    // Build cur_dev_ = F16(g0_emb [+ cp_accum] + trailing[gen_step]) on NPU!
+    void build_tts_next_input_dev(int g0, void *cp_accum_f16_dev, int gen_step);
+
+    // ---- Multi-Stream Batched TTS Decode Helpers (B = 1..16) --------------
+    bool init_tts_batch_buffers(int max_batch);
+    void upload_tts_batch_trailing(int batch_size,
+                                   const std::vector<const float *> &trailings,
+                                   const std::vector<int> &lens,
+                                   const float *tts_pad_f32);
+    void forward_tts_codec_head_batch(int batch_size, void *hidden_b_f16_dev,
+                                      float *logits_b_f32_out);
+    void forward_decode_batch_tts_step(int batch_size, const int32_t *positions,
+                                       float *logits_b_f32_out);
+    void *prep_tts_batch_g0_emb_dev(int batch_size, const int *g0_tokens);
+    void build_tts_batch_next_input_dev(int batch_size, const int *g0_tokens,
+                                        const uint8_t *use_cp_mask,
+                                        void *cp_batch_accum_dev,
+                                        const int *gen_steps);
+    void *get_tts_batch_hid_dev() const { return tts_batch_hid_dev_; }
+    void *get_tts_batch_in_dev()  const { return tts_batch_in_dev_; }
+
     bool is_ready() const { return ready_; }
 
 private:
@@ -284,6 +398,18 @@ private:
         void *gate_proj_scale = nullptr; // F16 [inter]
         void *up_proj_scale   = nullptr; // F16 [inter]
         void *down_proj_scale = nullptr; // F16 [n_embd]
+
+        // CANN 9.3+ W8A8 FRACTAL_NZ fused weights (4 matmuls/layer instead of 7).
+        qwen_cann::W8A8Weight qkv_w8a8;     // [n_embd, q_dim + 2*kv_dim] I8 NZ
+        qwen_cann::W8A8Weight o_w8a8;       // [q_dim,  n_embd]           I8 NZ
+        qwen_cann::W8A8Weight gate_up_w8a8; // [n_embd, 2*inter]          I8 NZ
+        qwen_cann::W8A8Weight down_w8a8;    // [inter,  n_embd]           I8 NZ
+
+        // CANN 9.3+ A16W4 per-group-128 fused weights (optional W4 mode).
+        qwen_cann::W4GroupWeight qkv_w4;
+        qwen_cann::W4GroupWeight o_w4;
+        qwen_cann::W4GroupWeight gate_up_w4;
+        qwen_cann::W4GroupWeight down_w4;
     };
     std::vector<LayerWeights> layer_w_;
     void *final_norm_w_dev_ = nullptr;  // F32 [n_embd] (output_norm.weight)
@@ -571,4 +697,108 @@ private:
     // Factored out so `_launch_cast` and `run_decode_ops_` share the same
     // op call site.
     void cast_input_f32_to_f16_();
+
+    // ---- CANN 9.3+ W8A8 NZ / W4 / Single-Graph / Batched Decode State -----
+    bool use_w8a8_nz_          = false;
+    bool w8a8_nz_applied_      = false;
+    bool use_w4_quant_         = false;
+    bool w4_applied_           = false;
+    bool use_single_graph_     = false;
+    bool single_graph_applied_ = false;
+
+    // Fused W8A8 / W4 activation scratch (sized for max(MAX_PREFILL, max_batch)).
+    void *qkv_fused_dev_     = nullptr; // F16 [MAX_PREFILL, q_dim + 2*kv_dim]
+    void *gate_up_fused_dev_ = nullptr; // F16 [MAX_PREFILL, 2*inter]
+    void *act_i8_dev_        = nullptr; // INT8 [MAX_PREFILL, max(n_embd, q_dim, inter)]
+    void *act_scale_f32_dev_ = nullptr; // F32  [MAX_PREFILL]
+    void *prefill_last_f16_dev_ = nullptr; // F16 [n_embd] last token output
+
+    // Device-resident position/slot arrays for custom AIV QK-Norm+RoPE+KVWrite.
+    void *decode_pos_i32_dev_  = nullptr; // I32 [MAX_PREFILL]
+    void *decode_slot_i32_dev_ = nullptr; // I32 [MAX_PREFILL]
+    void *decode_pse_mask_dev_ = nullptr; // F16 [MAX_SEQ] for bucketed decode graph
+
+    // Bucketed fixed-shape decode aclGraphs (6 buckets: 64..4096).
+    // When FlashDecode AIV (Kernel 9) is active, bucket 0 handles ALL positions!
+    static constexpr int NUM_DECODE_BUCKETS = 6;
+    static constexpr int DECODE_BUCKETS[NUM_DECODE_BUCKETS] = {64, 256, 512, 1024, 2048, 4096};
+    aclmdlRI single_decode_graphs_[NUM_DECODE_BUCKETS] = {};
+    aclmdlRI single_decode_graphs_f32_[NUM_DECODE_BUCKETS] = {};
+    aclmdlRI single_decode_graphs_tts_[NUM_DECODE_BUCKETS] = {};
+    bool     use_flash_decode_aiv_ = false;
+
+    // On-NPU TTS codec_head (W8A8 NZ) + codec_emb (F16) + trailing_text (F16)
+    bool                  tts_npu_head_ready_    = false;
+    int                   tts_codec_vocab_       = 0;
+    qwen_cann::W8A8Weight tts_codec_head_w8a8_;
+    void                 *tts_codec_emb_f16_dev_ = nullptr; // [vocab, n_embd] F16
+    void                 *tts_g0_emb_f16_dev_    = nullptr; // [n_embd] F16
+    void                 *tts_logits_f16_dev_    = nullptr; // [vocab] F16
+    void                 *tts_logits_f32_dev_    = nullptr; // [vocab] F32
+    void                 *tts_pad_f16_dev_       = nullptr; // [n_embd] F16
+    void                 *tts_trailing_f16_dev_  = nullptr; // [cap, n_embd] F16
+    int                   tts_trailing_cap_      = 0;
+    int                   tts_trailing_len_      = 0;
+
+    // Multi-stream batched TTS scratch buffers (allocated by init_tts_batch_buffers)
+    int                   tts_batch_max_b_       = 0;
+    void                 *tts_batch_in_dev_      = nullptr; // [max_b, n_embd] F16
+    void                 *tts_batch_hid_dev_     = nullptr; // [max_b, n_embd] F16
+    void                 *tts_batch_g0_dev_      = nullptr; // [max_b, n_embd] F16
+    void                 *tts_batch_logits_f16_  = nullptr; // [max_b, vocab] F16
+    void                 *tts_batch_logits_f32_  = nullptr; // [max_b, vocab] F32
+    std::vector<void *>   tts_batch_trail_dev_;             // per-stream [len_b, n_embd] F16
+    std::vector<int>      tts_batch_trail_cap_;
+    std::vector<int>      tts_batch_trail_len_;
+
+    // KV Prefix Snapshot buffers (device-resident, allocated on snapshot_prefix_kv).
+    std::vector<void *> prefix_k_dev_;
+    std::vector<void *> prefix_v_dev_;
+    int prefix_kv_len_ = 0;
+
+    // Batched decode KV cache (B slots × batch_max_seq_ per layer) + 2-bucket captured graphs.
+    int batch_max_b_   = 0;
+    int batch_max_seq_ = 0;
+    std::vector<void *> batch_k_cache_dev_;
+    std::vector<void *> batch_v_cache_dev_;
+    void *batch_pse_mask_dev_ = nullptr; // F16 [max_b, max_seq]
+    static constexpr int MAX_BATCH_GRAPHS = 17; // indexed by B = 1..16
+    static constexpr int NUM_BATCH_BUCKETS = 2; // KV view buckets: {256, batch_max_seq_}
+    aclmdlRI batch_decode_graphs_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
+    aclmdlRI batch_decode_graphs_tts_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
+    void    *batch_graph_in_ptr_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS]  = {};
+    void    *batch_graph_out_ptr_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
+
+    // Lazy growable scratch for Batched Prefill (B * seq_pad tokens simultaneously)
+    void  *bp_res_dev_         = nullptr; size_t bp_res_cap_    = 0;
+    void  *bp_qkv_dev_         = nullptr; size_t bp_qkv_cap_    = 0;
+    void  *bp_q_dev_           = nullptr; size_t bp_q_cap_      = 0;
+    void  *bp_attn_dev_        = nullptr; size_t bp_attn_cap_   = 0;
+    void  *bp_o_dev_           = nullptr; size_t bp_o_cap_      = 0;
+    void  *bp_gu_dev_          = nullptr; size_t bp_gu_cap_     = 0;
+    void  *bp_ffn_dev_         = nullptr; size_t bp_ffn_cap_    = 0;
+    void  *bp_act_i8_dev_      = nullptr; size_t bp_act_i8_cap_ = 0;
+    void  *bp_act_sc_dev_      = nullptr; size_t bp_act_sc_cap_ = 0;
+    void  *bp_pos_i32_dev_     = nullptr; size_t bp_pos_cap_    = 0;
+    void  *bp_slot_i32_dev_    = nullptr; size_t bp_slot_cap_   = 0;
+    void  *bp_causal_mask_dev_ = nullptr; size_t bp_mask_cap_   = 0;
+    bool   ensure_bp_buf_(void *&ptr, size_t &cap, size_t need);
+
+    // Internal helpers implemented in talker_cann_engine_v2.cpp.
+    bool init_v2_weights_from_gguf_(void *ggml_ctx_opaque);
+    void alloc_v2_buffers_();
+    void release_v2_resources_();
+    void invalidate_single_decode_graphs_();
+    void invalidate_batch_decode_graphs_();
+    void run_w8a8_nz_decode_body_(int kv_len_view, bool use_pse_mask,
+                                  bool also_cast_f32, bool also_tts_head = false);
+    void run_w8a8_nz_prefill_core_(int seq_len, int start_pos, bool also_cast_f32);
+    void run_w4_decode_body_(int kv_len_view, bool use_pse_mask,
+                             bool also_cast_f32, bool also_tts_head = false);
+    void run_w4_prefill_core_(int seq_len, int start_pos, bool also_cast_f32);
+    void run_w8a8_nz_batch_decode_body_(int batch_size, int kv_len_view,
+                                        void *in_embeds_f16_dev,
+                                        void *out_hidden_f16_dev,
+                                        bool also_tts_head = false);
+    int  select_decode_bucket_(int pos) const;
 };

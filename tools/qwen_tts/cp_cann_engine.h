@@ -11,8 +11,11 @@
 
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>   // aclScalar, aclTensor
+#include <cstdint>
 #include <string>
 #include <vector>
+
+#include "../qwen_common/qwen_cann_nz_ops.h"
 
 struct CodePredictorConfig;
 
@@ -192,6 +195,54 @@ public:
     }
 
     bool is_ready() const { return ready_; }
+
+    // ---- CANN 9.3+ Zero-Sync Single-Graph 15-Group CP Engine (V2) ---------
+    // Collapses all 17 CP steps (pos 0 + pos 1 + 15 autoregressive RVQ groups
+    // including W8A8 FRACTAL_NZ lm_head, on-device Top-K/greedy sampling,
+    // next-group codec embedding lookup, and F32-accumulated Talker next-frame
+    // embedding sum) into ONE single captured aclGraph with ONE host sync and
+    // ONE 60-byte D2H per frame (down from 30 host syncs + 30 D2H/H2D!).
+    //
+    // Gated by env TALKER_CP_ZERO_SYNC=1 or TALKER_CANN93_FAST=1.
+    bool v2_w8a8_ready() const { return v2_w8a8_ready_; }
+    bool has_zero_sync_graph() const { return v2_w8a8_ready_ && codec_embs_uploaded_; }
+
+    // Upload the 15 per-group CP codec embedding tables [vocab, talker_hidden]
+    // (F32 on host -> converted to F16 on NPU, ~120 MB total).
+    bool upload_codec_embeddings_f16(const std::vector<const float *> &tables_f32,
+                                     int vocab_size, int talker_dim);
+
+    // Execute ALL 15 RVQ groups in ONE single captured aclGraph replay!
+    //   talker_hidden_f32: [talker_hidden] F32 on HOST (Talker post-norm hidden)
+    //   g0_emb_f32:        [talker_hidden] F32 on HOST (Group-0 codec embed)
+    //   group_tokens_out:  [n_groups] int32 on HOST (filled with sampled groups 1..15)
+    bool predict_all_groups_on_device(const float *talker_hidden_f32,
+                                      const float *g0_emb_f32,
+                                      int *group_tokens_out,
+                                      int top_k, float temperature,
+                                      bool do_sample, uint64_t seed);
+
+    // Zero-copy on-device variant when Talker hidden & g0 embed are already F16 on NPU.
+    bool predict_all_groups_from_dev_f16(void *talker_hidden_f16_dev,
+                                         void *g0_emb_f16_dev,
+                                         int *group_tokens_out,
+                                         int top_k, float temperature,
+                                         bool do_sample, uint64_t seed);
+
+    // Returns device pointer to F16 [talker_hidden] sum of groups 1..15
+    // embeddings computed during the last predict_all_groups_* call.
+    void *get_talker_accum_f16_dev() const { return v2_talker_accum_f16_dev_; }
+
+    // Multi-stream batched zero-sync 15-group RVQ prediction (B = 1..16).
+    // Captures ONE single aclGraph per B for all B streams x 15 groups!
+    bool predict_all_groups_batch_from_dev_f16(
+        int batch_size,
+        void *talker_hidden_b_f16_dev,
+        void *g0_emb_b_f16_dev,
+        int *group_tokens_out_b15,
+        int top_k, float temperature, bool do_sample,
+        const uint64_t *seeds);
+    void *get_v2_batch_talker_accum_f16_dev() const { return v2b_talker_accum_dev_; }
 
 private:
     bool ready_ = false;
@@ -648,4 +699,89 @@ private:
     // G2: capture-at-init. No-op unless env gate set and canonical path. On
     // success, fills aclgraph_graphs_[0..MAX] and flips aclgraph_applied_=true.
     void capture_aclgraph_forwards_();
+
+    // ---- CANN 9.3+ V2 W8A8 FRACTAL_NZ + Zero-Sync Single-Frame Graph ------
+    struct V2LayerWeights {
+        qwen_cann::W8A8Weight qkv_w8a8;
+        qwen_cann::W8A8Weight o_w8a8;
+        qwen_cann::W8A8Weight gate_up_w8a8;
+        qwen_cann::W8A8Weight down_w8a8;
+    };
+    bool v2_w8a8_ready_       = false;
+    bool codec_embs_uploaded_ = false;
+    qwen_cann::W8A8Weight v2_proj_w8a8_;      // [talker_hidden, cp_hidden]
+    void *v2_proj_b_f16_dev_  = nullptr;      // F16 [cp_hidden]
+    std::vector<V2LayerWeights> v2_layers_;
+    std::vector<qwen_cann::W8A8Weight> v2_lm_heads_; // 15 × [cp_hidden, vocab]
+    std::vector<void *> v2_codec_embs_f16_dev_;      // 15 × F16 [vocab, talker_hidden]
+
+    // Fixed device buffers for single-graph 15-group execution.
+    // v2_in_pair_f16_dev_ holds [pos0_talker_hidden, pos1_g0_emb] contiguously
+    // so pos 0 + pos 1 execute in ONE single T=2 causal prefill pass!
+    void *v2_in_pair_f16_dev_      = nullptr; // F16 [2, talker_hidden]
+    void *v2_in_talker_f16_dev_    = nullptr; // alias -> v2_in_pair_f16_dev_[0]
+    void *v2_g0_emb_f16_dev_       = nullptr; // alias -> v2_in_pair_f16_dev_[1]
+    void *v2_cp_next_in_f16_dev_   = nullptr; // F16 [talker_hidden] (pos 2..15)
+    void *v2_talker_accum_f16_dev_ = nullptr; // F16 [talker_hidden] (sum g1..g15)
+    void *v2_act_i8_dev_           = nullptr; // INT8 [2, max(talker_hidden, q_dim, inter)]
+    void *v2_act_sc_f32_dev_       = nullptr; // F32  [2]
+    void *v2_qkv_f16_dev_          = nullptr; // F16  [2, q_dim + 2*kv_dim]
+    void *v2_gu_f16_dev_           = nullptr; // F16  [2, 2*inter]
+    void *v2_t2_res_dev_           = nullptr; // F16  [2, cp_hidden]
+    void *v2_t2_q_dev_             = nullptr; // F16  [2, q_dim]
+    void *v2_t2_attn_dev_          = nullptr; // F16  [2, q_dim]
+    void *v2_t2_o_dev_             = nullptr; // F16  [2, cp_hidden]
+    void *v2_t2_ffn_dev_           = nullptr; // F16  [2, cp_hidden]
+    void *v2_t2_causal_mask_dev_   = nullptr; // F16  [2, 2] = {0, -inf, 0, 0}
+    void *v2_pos_table_i32_dev_    = nullptr; // I32  [MAX_SEQ] = {0,1,...,16}
+    void *v2_group_tokens_i32_dev_ = nullptr; // I32  [16]
+    void *v2_step_seed_u64_dev_    = nullptr; // U64  [1]
+
+    aclmdlRI v2_frame_graph_       = nullptr;
+    int      v2_graph_top_k_       = -1;
+    uint32_t v2_graph_inv_t_bits_  = 0;
+    bool     v2_graph_greedy_      = false;
+
+    // Multi-stream batched CP V2 state (lazy-allocated on first B > 1 call)
+    static constexpr int V2_MAX_BATCH = 16;
+    int   v2b_max_b_             = 0;
+    void *v2b_in_pair_dev_       = nullptr; // F16 [2*max_b, talker_hidden]
+    void *v2b_cp_next_in_dev_    = nullptr; // F16 [max_b, talker_hidden]
+    void *v2b_talker_accum_dev_  = nullptr; // F16 [max_b, talker_hidden]
+    void *v2b_proj_b_tiled_dev_  = nullptr; // F16 [2*max_b, cp_hidden]
+    void *v2b_act_i8_dev_        = nullptr; // I8  [2*max_b, max_act]
+    void *v2b_act_sc_dev_        = nullptr; // F32 [2*max_b]
+    void *v2b_qkv_dev_           = nullptr; // F16 [2*max_b, q_dim + 2*kv_dim]
+    void *v2b_gu_dev_            = nullptr; // F16 [2*max_b, 2*inter]
+    void *v2b_res_dev_           = nullptr; // F16 [2*max_b, cp_hidden]
+    void *v2b_q_dev_             = nullptr; // F16 [2*max_b, q_dim]
+    void *v2b_attn_dev_          = nullptr; // F16 [2*max_b, q_dim]
+    void *v2b_o_dev_             = nullptr; // F16 [2*max_b, cp_hidden]
+    void *v2b_ffn_dev_           = nullptr; // F16 [2*max_b, cp_hidden]
+    void *v2b_t2_causal_mask_dev_= nullptr; // F16 [max_b, 2, 2]
+    void *v2b_pos_t2_dev_        = nullptr; // I32 [2*max_b]
+    void *v2b_slot_t2_dev_       = nullptr; // I32 [2*max_b]
+    void *v2b_pos_steps_dev_     = nullptr; // I32 [MAX_SEQ, max_b]
+    void *v2b_slot_steps_dev_    = nullptr; // I32 [MAX_SEQ, max_b]
+    void *v2b_logits_f16_dev_    = nullptr; // F16 [max_b, vocab]
+    void *v2b_group_tokens_dev_  = nullptr; // I32 [max_b, 16]
+    void *v2b_step_seeds_dev_    = nullptr; // U64 [max_b]
+    std::vector<void *> v2b_k_cache_dev_;   // 5 x F16 [max_b, MAX_SEQ, kv_dim]
+    std::vector<void *> v2b_v_cache_dev_;   // 5 x F16 [max_b, MAX_SEQ, kv_dim]
+    aclmdlRI v2b_frame_graphs_[V2_MAX_BATCH + 1] = {};
+    int      v2b_graph_top_k_[V2_MAX_BATCH + 1]  = {};
+    uint32_t v2b_graph_inv_t_[V2_MAX_BATCH + 1]  = {};
+    bool     v2b_graph_greedy_[V2_MAX_BATCH + 1] = {};
+
+    bool init_v2_w8a8_nz_(const CpWeightsF32 &cp_f32);
+    void release_v2_resources_();
+    bool ensure_v2_batch_buffers_(int need_b);
+    void run_v2_cp_prefill2_dev_f16_();
+    void run_v2_cp_step_dev_f16_(void *in_talker_f16_dev, int pos);
+    void run_v2_all_groups_ops_(int top_k, float inv_temp, bool greedy);
+    bool ensure_v2_frame_graph_(int top_k, float inv_temp, bool greedy);
+    void run_v2_cp_batch_prefill2_(int B);
+    void run_v2_cp_batch_step_(int B, int pos);
+    void run_v2_batch_all_groups_ops_(int B, int top_k, float inv_temp, bool greedy);
+    bool ensure_v2_batch_frame_graph_(int B, int top_k, float inv_temp, bool greedy);
 };

@@ -22,14 +22,8 @@ static void print_usage(const char* prog) {
     printf("                             If file exists: load and skip encoder\n");
     printf("                             If not exists + ref_audio given: encode and save\n");
     printf("  --talker_model <path>      Override Talker GGUF file (for quantized models)\n");
-    printf("  --cp_model <path>          Override CP llama GGUF (for NPU acceleration)\n");
     printf("  --cp_cann                  [DEFAULT] Use native CANN CP engine (Ascend only).\n");
-    printf("                             Disable with --llama_fallback.\n");
     printf("  --native_talker            [DEFAULT] Use native CANN Talker engine (Ascend only).\n");
-    printf("                             Disable with --llama_fallback.\n");
-    printf("  --llama_fallback           Force pure llama.cpp path (disables --cp_cann and\n");
-    printf("                             --native_talker). Use as escape hatch if the native\n");
-    printf("                             path regresses.\n");
     printf("  -d, --device <device>      Compute device (CPU, default: CPU)\n");
     printf("  -n, --n_threads <num>      Thread count (default: 8)\n");
     printf("  --n_gpu_layers <num>       Layers to offload to GPU/NPU (default: 0)\n");
@@ -46,8 +40,13 @@ static void print_usage(const char* prog) {
     printf("                             Lower = faster but less detail (8 recommended)\n");
     printf("  --cp_layers <int>          Max CP transformer layers (1-5, default=all 5)\n");
     printf("                             Fewer layers = faster CP but less accurate codes\n");
-    printf("  --mode <mode>              Generation mode: icl (default), xvec, customvoice\n");
+  printf("  --mode <mode>              Generation mode: icl (default), xvec, customvoice\n");
     printf("  --speaker <name>           Speaker name for customvoice mode (e.g., serena)\n");
+    printf("  --stream                   Enable low-TTFA streaming xvec synthesis (incremental vocode)\n");
+    printf("  --first_chunk <int>        Frames before chunk 0 emission (default: 8 = 640 ms)\n");
+    printf("  --chunk_frames <int>       New frames per subsequent chunk (default: 16 = 1.28 s)\n");
+    printf("  --overlap_frames <int>     Left context overlap frames for vocoder (default: 16)\n");
+    printf("  --stream_repeat <int>      Repeat streaming synthesis N times (cold vs warm TTFA)\n");
     printf("  -p, --profiling            Enable profiling\n");
     printf("  -h, --help                 Show this help\n");
     printf("\nExample:\n");
@@ -57,6 +56,8 @@ static void print_usage(const char* prog) {
 
 int main(int argc, char** argv) {
     QwenTTSParams params;
+    int user_seed = 42;
+    bool user_seed_set = false;
 
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -88,8 +89,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--native_talker") {
             params.native_talker = true;
         } else if (arg == "--llama_fallback") {
-            params.cp_cann = false;
-            params.native_talker = false;
+            fprintf(stderr, "Error: --llama_fallback was removed; qwen_tts is 100%% native CANN (zero llama.cpp).\n");
+            return 1;
         } else if (arg == "--ref_cache" && i + 1 < argc) {
             params.ref_cache = argv[++i];
         } else if ((arg == "-d" || arg == "--device") && i + 1 < argc) {
@@ -118,11 +119,40 @@ int main(int argc, char** argv) {
         } else if (arg == "--cp_layers" && i + 1 < argc) {
             params.sampling.cp_max_layers = std::atoi(argv[++i]);
         } else if (arg == "--seed" && i + 1 < argc) {
-            set_sampling_seed(std::atoi(argv[++i]));
+            user_seed = std::atoi(argv[++i]);
+            user_seed_set = true;
+            set_sampling_seed(static_cast<uint32_t>(user_seed));
+        } else if (arg == "--stream") {
+            params.stream = true;
+        } else if (arg == "--first_chunk" && i + 1 < argc) {
+            params.stream_first_chunk_frames = std::atoi(argv[++i]);
+        } else if (arg == "--chunk_frames" && i + 1 < argc) {
+            params.stream_chunk_frames = std::atoi(argv[++i]);
+        } else if (arg == "--overlap_frames" && i + 1 < argc) {
+            params.stream_overlap_frames = std::atoi(argv[++i]);
+        } else if (arg == "--stream_repeat" && i + 1 < argc) {
+            params.stream_repeat = std::atoi(argv[++i]);
         } else if (arg == "--mode" && i + 1 < argc) {
             params.mode = argv[++i];
         } else if (arg == "--speaker" && i + 1 < argc) {
             params.speaker = argv[++i];
+        } else if (arg == "--batch_size" && i + 1 < argc) {
+            params.batch_size = std::atoi(argv[++i]);
+        } else if (arg == "--batch_texts" && i + 1 < argc) {
+            std::string all = argv[++i];
+            size_t pos = 0;
+            while (pos <= all.size()) {
+                size_t bar = all.find('|', pos);
+                if (bar == std::string::npos) {
+                    params.batch_texts.push_back(all.substr(pos));
+                    break;
+                }
+                params.batch_texts.push_back(all.substr(pos, bar - pos));
+                pos = bar + 1;
+            }
+            if ((int)params.batch_texts.size() > params.batch_size) {
+                params.batch_size = (int)params.batch_texts.size();
+            }
         } else if (arg == "-p" || arg == "--profiling") {
             params.profiling = true;
         } else {
@@ -174,9 +204,52 @@ int main(int argc, char** argv) {
         printf("=== Warmup complete ===\n\n");
     }
 
+    if (params.mode == "xvec" && params.batch_size > 1) {
+        std::vector<std::vector<float>> audios_out;
+        if (!tts.generate_xvec_batch(params, audios_out)) {
+            fprintf(stderr, "Failed to generate batched audio\n");
+            return 1;
+        }
+        std::string base = params.output;
+        std::string ext = ".wav";
+        if (base.size() >= 4 && base.substr(base.size() - 4) == ".wav") {
+            base = base.substr(0, base.size() - 4);
+        }
+        for (size_t b = 0; b < audios_out.size(); ++b) {
+            std::string out_p = base + "_" + std::to_string(b) + ext;
+            if (!audios_out[b].empty() && audio_io::save_wav(out_p, audios_out[b], 24000)) {
+                printf("Saved stream %zu to %s (%zu samples, %.2f sec)\n",
+                       b, out_p.c_str(), audios_out[b].size(), audios_out[b].size() / 24000.0f);
+            }
+        }
+        return 0;
+    }
+
     std::vector<float> audio_out;
     bool ok = false;
-    if (params.mode == "xvec") {
+    if (params.mode == "xvec" && params.stream) {
+        const int repeats = std::max(1, params.stream_repeat);
+        for (int rep = 0; rep < repeats; ++rep) {
+            if (user_seed_set) {
+                set_sampling_seed(static_cast<uint32_t>(user_seed));
+            }
+            double ttfa_ms = -1.0;
+            int chunks_seen = 0;
+            auto on_chunk = [&](const float * /*pcm*/, int /*n*/,
+                                const QwenTTS::StreamChunkInfo & /*info*/) -> bool {
+                chunks_seen++;
+                return true;
+            };
+            ok = tts.generate_xvec_streaming(params, on_chunk, &audio_out, &ttfa_ms);
+            if (!ok) {
+                fprintf(stderr, "Failed streaming generation on repeat %d\n", rep);
+                return 1;
+            }
+            printf("[stream-run] %d/%d (%s): TTFA=%.1f ms | chunks=%d | samples=%zu (%.2f s)\n",
+                   rep + 1, repeats, rep == 0 ? "cold" : "warm",
+                   ttfa_ms, chunks_seen, audio_out.size(), audio_out.size() / 24000.0);
+        }
+    } else if (params.mode == "xvec") {
         ok = tts.generate_xvec(params, audio_out);
     } else if (params.mode == "customvoice") {
         ok = tts.generate_customvoice(params, audio_out);

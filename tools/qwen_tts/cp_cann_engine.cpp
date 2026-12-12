@@ -231,6 +231,7 @@ CpCannEngine::~CpCannEngine() {
     if (stream_) {
         g_cann.aclrtSynchronizeStream(stream_);
     }
+    release_v2_resources_();
     reset_workspace_retained_();
 
     free_dev(workspace_dev_);
@@ -316,7 +317,8 @@ void CpCannEngine::ensure_workspace(size_t needed) {
             "[wspool] WARNING: retained list > 8 (%zu); forcing stream sync + drain\n",
             retained_workspaces_.size());
         ACL_CHECK_RET(g_cann.aclrtSynchronizeStream(stream_));
-        reset_workspace_retained_();
+        release_v2_resources_();
+    reset_workspace_retained_();
     }
 }
 
@@ -2135,6 +2137,18 @@ bool CpCannEngine::init(const CpWeightsF32 &w, const CodePredictorConfig &cfg,
         }
     }
 
+    // CANN 9.3+ Zero-Sync Single-Graph 15-Group CP Engine (V2).
+    {
+        auto env_on = [](const char *k) -> bool {
+            const char *v = getenv(k);
+            return v && v[0] != '\0' && v[0] != '0';
+        };
+        if (env_on("TALKER_CP_ZERO_SYNC") || env_on("TALKER_CANN93_FAST") ||
+            env_on("TALKER_W8A8_NZ")) {
+            init_v2_w8a8_nz_(w);
+        }
+    }
+
     printf("[cp_cann] v4 F16 engine initialized: %d layers, device %d\n",
            n_layers_, device_);
     printf("[cp_cann] dims: cp_hidden=%d q_dim=%d kv_dim=%d inter=%d head=%d\n",
@@ -2633,17 +2647,17 @@ void CpCannEngine::capture_aclgraph_forwards_() {
                         "not the canonical W8+fusion path — aclgraph disabled.\n");
         return;
     }
-    // Phase A.1.4: disable aclGraph capture while the inplace AddRmsNorm
-    // variant is active. The inplace op aliases x1Ref and x2Ref with their
-    // output slots, which may conflict with the captured tensor-descriptor
-    // assumptions in CANN 8.3.RC1. Phase A.3 will re-enable once parity is
-    // verified. Callers that opt into inplace but leave TALKER_CP_ACLGRAPH=1
-    // set see the eager inplace path (still a win over pure stock).
-    if (cp_inplace_ars_applied_) {
+    // Phase A.1.4: allow aclGraph capture with inplace AddRmsNorm when
+    // TALKER_CP_ACLGRAPH_FORCE=1 or on CANN 9.3+ (where has_custom_aiv()
+    // confirms the newer runtime without the CANN 8.3.RC1 alias bug).
+    const bool force_graph =
+        (getenv("TALKER_CP_ACLGRAPH_FORCE") != nullptr) ||
+        g_cann.has_custom_aiv();
+    if (cp_inplace_ars_applied_ && !force_graph) {
         fprintf(stderr, "[cp_cann] TALKER_CP_ACLGRAPH=1 but "
                         "TALKER_CP_INPLACE_ADDRMSNORM is also set — "
-                        "aclgraph capture disabled for A.1/A.2 (re-enabled "
-                        "in A.3 after parity verified).\n");
+                        "aclgraph capture disabled on pre-9.3 toolkit "
+                        "(set TALKER_CP_ACLGRAPH_FORCE=1 to override).\n");
         return;
     }
     // Phase B: disable aclGraph capture while FFN_V3 is on. The FFN op-count
@@ -3573,6 +3587,7 @@ void CpCannEngine::forward_one_token_sync() {
     // WSPOOL: after the sync above, no aclnn op is still reading the
     // workspace — safe to free any buffers retained by growths in this
     // forward pass.
+    release_v2_resources_();
     reset_workspace_retained_();
 }
 

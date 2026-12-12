@@ -326,6 +326,10 @@ TalkerCannEngine::~TalkerCannEngine() {
     for (auto &p : k_cache_dev_) free_dev(p);
     for (auto &p : v_cache_dev_) free_dev(p);
 
+    // Destroy CANN 9.3 v2 resources (W8A8 NZ / W4 weights, bucketed graphs,
+    // KV prefix snapshot, batched KV cache, v2 scratch buffers).
+    release_v2_resources_();
+
     // Destroy any captured aclGraphs. Safe to call with null entries.
     if (g_cann.aclmdlRIDestroy) {
         for (aclmdlRI &g : decode_graphs_) {
@@ -409,6 +413,8 @@ void TalkerCannEngine::ensure_workspace_(size_t needed) {
                    workspace_size_, needed, dropped);
         }
     }
+    invalidate_single_decode_graphs_();
+    invalidate_batch_decode_graphs_();
     if (workspace_dev_) g_cann.aclrtFree(workspace_dev_);
     ACL_CHECK_RET(g_cann.aclrtMalloc(&workspace_dev_, needed,
                                       ACL_MEM_MALLOC_HUGE_FIRST));
@@ -1064,9 +1070,51 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
                "aclnnWeightQuantBatchMatmulV3/V2 [A4b])\n");
     }
 
+    // ---- CANN 9.3+ W8A8 FRACTAL_NZ / A16W4 / Single-Graph gating -----------
+    {
+        auto env_on = [](const char *k) -> bool {
+            const char *v = getenv(k);
+            return v && v[0] != '\0' && v[0] != '0';
+        };
+        if (env_on("TALKER_CANN93_FAST")) {
+            use_w8a8_nz_ = true;
+            use_single_graph_ = true;
+        }
+        if (env_on("TALKER_W8A8_NZ")) {
+            use_w8a8_nz_ = true;
+        }
+        if (env_on("TALKER_W4_QUANT")) {
+            use_w4_quant_ = true;
+        }
+        if (env_on("TALKER_SINGLE_GRAPH")) {
+            use_single_graph_ = true;
+        }
+        if (use_w8a8_nz_ && use_w4_quant_) {
+            printf("[talker_cann] TALKER_W8A8_NZ and TALKER_W4_QUANT are "
+                   "mutually exclusive; preferring W8A8 NZ\n");
+            use_w4_quant_ = false;
+        }
+    }
+    const bool want_v2_quant = use_w8a8_nz_ || use_w4_quant_;
+    if (want_v2_quant && workspace_dev_ == nullptr) {
+        workspace_size_ = 64 * 1024 * 1024;
+        ACL_CHECK_RET(g_cann.aclrtMalloc(&workspace_dev_, workspace_size_,
+                                          ACL_MEM_MALLOC_HUGE_FIRST));
+    }
+
     // ---- Per-layer weights ----
     layer_w_.resize(n_layers_);
     char name[128];
+    if (want_v2_quant && init_v2_weights_from_gguf_(ggml_ctx)) {
+        // V2 path populated fused W8A8 NZ or W4 weights + all F32 norms and
+        // skipped allocating the duplicate F16 projection buffers.
+        use_nz_weights_ = false;
+        use_w8_weights_ = false;
+    } else {
+        if (want_v2_quant) {
+            printf("[talker_cann] V2 W8A8/W4 weight init unavailable on this "
+                   "toolkit; falling back to legacy weight path\n");
+        }
     // Helper lambda: always upload F16 (for prefill + fallback decode paths),
     // and ALSO calibrate to INT8 + F16 scale when W8 is enabled. The F16
     // buffer is kept alongside the INT8 copy; prefill reads F16, decode reads
@@ -1160,6 +1208,7 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
     }
     if (!upload_tensor_f32(ggml_ctx, "output_norm.weight",
                             n_embd_, final_norm_w_dev_)) goto fail;
+    } // end legacy weight load branch
 
     // GGUF no longer needed after we've pulled everything.
     gguf_free(gguf_ctx);
@@ -1249,8 +1298,9 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
         ACL_CHECK_RET(g_cann.aclrtMalloc(&workspace_dev_, workspace_size_,
                                           ACL_MEM_MALLOC_HUGE_FIRST));
     }
-    nz_applied_ = nz_enabled;
-    w8_applied_ = w8_enabled;
+    nz_applied_ = nz_enabled && !w8a8_nz_applied_ && !w4_applied_;
+    w8_applied_ = w8_enabled && !w8a8_nz_applied_ && !w4_applied_;
+    alloc_v2_buffers_();
     // Contract invariant: these two paths never turn on together (enforced
     // above by forcing NZ off whenever W8 wins the env-override tie).
     assert(!(w8_applied_ && nz_applied_));
@@ -1575,7 +1625,11 @@ void TalkerCannEngine::run_decode_ops_(int pos) {
             fprintf(stderr, "[talker_cann][layer -1] initial Cast sync=%d\n", s);
         }
     }
-    run_decode_body_(pos);
+    if (w8a8_nz_applied_ || w4_applied_) {
+        forward_decode_from_dev_f16(pos, /*also_cast_f32=*/true);
+    } else {
+        run_decode_body_(pos);
+    }
 }
 
 // ============================================================================
@@ -2091,6 +2145,16 @@ void TalkerCannEngine::forward_decode_launch(const float *input_embed, int pos,
         input_embed,          (size_t)n_embd_ * sizeof(float),
         ACL_MEMCPY_HOST_TO_DEVICE));
 
+    if (w8a8_nz_applied_ || w4_applied_) {
+        cast_input_f32_to_f16_();
+        forward_decode_from_dev_f16(pos, /*also_cast_f32=*/true);
+        if (decode_done_event_ && g_cann.aclrtRecordEvent) {
+            ACL_CHECK_RET(g_cann.aclrtRecordEvent(decode_done_event_, stream_));
+        }
+        if (pos + 1 > kv_cache_len_) kv_cache_len_ = pos + 1;
+        return;
+    }
+
     // 2. Compute path: either replay cached graph or run eagerly (capturing
     //    on first touch of this pos, if enabled).
     bool replayed = false;
@@ -2276,7 +2340,11 @@ void TalkerCannEngine::forward_decode_launch_layers(int pos) {
     // Graph capture is skipped on the split path. The recorded graph at `pos`
     // would assume the original (un-delta'd) cur_dev_ contents, which is no
     // longer a function of just pos when delta-add runs in between.
-    run_decode_body_(pos);
+    if (w8a8_nz_applied_ || w4_applied_) {
+        forward_decode_from_dev_f16(pos, /*also_cast_f32=*/true);
+    } else {
+        run_decode_body_(pos);
+    }
 
     if (decode_done_event_ && g_cann.aclrtRecordEvent) {
         ACL_CHECK_RET(g_cann.aclrtRecordEvent(decode_done_event_, stream_));
@@ -2347,6 +2415,26 @@ void TalkerCannEngine::forward_prefill(const float *input_embeds, int seq_len,
                              is_last_chunk ? last_hidden_out : nullptr);
             processed += chunk;
         }
+        return;
+    }
+
+    // CANN 9.3+ W8A8 NZ / W4 fused prefill path (single-shot or chunked).
+    if (w8a8_nz_applied_ || w4_applied_) {
+        ACL_CHECK_RET(g_cann.aclrtMemcpy(
+            input_stage_f32_dev_, (size_t)seq_len * n_embd_ * sizeof(float),
+            input_embeds,         (size_t)seq_len * n_embd_ * sizeof(float),
+            ACL_MEMCPY_HOST_TO_DEVICE));
+        {
+            aclTensor *t_in_f32 = tensor_2d(input_stage_f32_dev_,
+                                             seq_len, n_embd_, ACL_FLOAT);
+            aclTensor *t_in_f16 = tensor_2d(cur_batch_dev_,
+                                             seq_len, n_embd_, ACL_FLOAT16);
+            CANN_OP(Cast, t_in_f32, ACL_FLOAT16, t_in_f16);
+            g_cann.aclDestroyTensor(t_in_f32);
+            g_cann.aclDestroyTensor(t_in_f16);
+        }
+        forward_prefill_from_dev_f16(cur_batch_dev_, seq_len, start_pos,
+                                     last_hidden_out);
         return;
     }
 

@@ -807,7 +807,9 @@ bool SpeechTokenizerDecoder::decode(
 bool SpeechTokenizerDecoder::forward_chunk(
     const std::vector<std::vector<int>> &chunk_codes,
     std::vector<float> &chunk_audio,
-    bool prefer_cann) {
+    bool prefer_cann,
+    bool *used_cann_out) {
+    if (used_cann_out) *used_cann_out = false;
     if (chunk_codes.empty() || chunk_codes[0].empty()) {
         chunk_audio.clear();
         return true;  // empty chunk is not an error
@@ -822,6 +824,7 @@ bool SpeechTokenizerDecoder::forward_chunk(
     // Try CANN first (fast path) if preferred and session exists.
     if (prefer_cann && session_) {
         if (decode_single_chunk(chunk_codes, chunk_audio, /*use_cann=*/true)) {
+            if (used_cann_out) *used_cann_out = split_mode_;
             return true;
         }
         // CANN failed — fall through to CPU if available.
@@ -831,10 +834,12 @@ bool SpeechTokenizerDecoder::forward_chunk(
     }
     // CPU path (either requested directly, or CANN fallback).
     if (split_mode_ && cpu_session_) {
+        if (used_cann_out) *used_cann_out = false;
         return decode_single_chunk(chunk_codes, chunk_audio, /*use_cann=*/false);
     }
     // No CPU fallback available — single-session mode uses whatever session_ is.
     if (!prefer_cann && session_) {
+        if (used_cann_out) *used_cann_out = false;
         return decode_single_chunk(chunk_codes, chunk_audio, /*use_cann=*/true);
     }
     return false;
@@ -874,7 +879,7 @@ bool SpeechTokenizerDecoder::decode_single_chunk(
         int n_check = std::min((int)audio.size(), 4800);
         for (int i = 0; i < n_check; i++) sum_sq += audio[i] * audio[i];
         float rms = sqrtf(sum_sq / std::max(n_check, 1));
-        if (rms > 0.95f) {
+        if (!std::isfinite(rms) || rms > 0.95f) {
             printf("[decoder] CANN output corrupt (RMS=%.2f), chunk failed\n", rms);
             return false;
         }
