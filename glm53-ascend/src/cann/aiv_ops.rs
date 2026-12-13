@@ -1,0 +1,822 @@
+//! Launchers for the 12 standalone Ascend C (`dav-c220-vec`) fused AIV kernels for GLM-5.3.
+
+use super::ffi::*;
+use super::{check_acl, DType, DeviceCtx, Tensor};
+use anyhow::Result;
+use std::ffi::c_void;
+use std::ptr;
+
+#[inline]
+unsafe fn launch_aiv<A>(
+    func: AclrtFuncHandle,
+    blocks: u32,
+    stream: AclrtStream,
+    args: &mut A,
+    name: &str,
+) -> Result<()> {
+    check_acl(
+        aclrtLaunchKernelWithHostArgs(
+            func,
+            blocks,
+            stream,
+            ptr::null_mut(),
+            args as *mut A as *mut c_void,
+            std::mem::size_of::<A>(),
+            ptr::null_mut(),
+            0,
+        ),
+        name,
+    )
+}
+
+/// Kernel 1: Single-pass UB-resident RMSNorm (`D <= 6144`) -> `y_bf16` + optional dynamic INT8 `(y_i8, y_sc)`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_rms_norm_bf16_i8(
+    ctx: &DeviceCtx,
+    x_bf16: &Tensor,
+    gamma_bf16: &Tensor,
+    y_bf16_out: &mut Tensor,
+    y_i8_sc_opt: Option<(&mut Tensor, &mut Tensor)>,
+    eps: f32,
+) -> Result<()> {
+    let t = x_bf16.shape[0];
+    let d = *x_bf16.shape.last().unwrap_or(&0);
+    if t <= 0 {
+        return Ok(());
+    }
+    let (yi8_ptr, ysc_ptr, do_quant) = match y_i8_sc_opt {
+        Some((yi8, ysc)) => (yi8.buf.ptr, ysc.buf.ptr, 1i64),
+        None => (ptr::null_mut(), ptr::null_mut(), 0i64),
+    };
+    #[repr(C)]
+    struct Args {
+        x: *mut c_void,
+        gamma: *mut c_void,
+        y_bf16: *mut c_void,
+        y_i8: *mut c_void,
+        y_sc: *mut c_void,
+        t: i64,
+        d: i64,
+        do_quant: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        x: x_bf16.buf.ptr,
+        gamma: gamma_bf16.buf.ptr,
+        y_bf16: y_bf16_out.buf.ptr,
+        y_i8: yi8_ptr,
+        y_sc: ysc_ptr,
+        t,
+        d,
+        do_quant,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_rms_norm_bf16_i8,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_rms_norm_bf16_i8",
+        )
+    }
+}
+
+/// Kernel 2: Single-pass residual Add + RMSNorm + optional dynamic INT8 quant (`D <= 6144`).
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_add_rms_norm_bf16_i8(
+    ctx: &DeviceCtx,
+    res_in_bf16: &Tensor,
+    delta_bf16: &Tensor,
+    gamma_bf16: &Tensor,
+    res_out_bf16: &mut Tensor,
+    y_bf16_out: &mut Tensor,
+    y_i8_sc_opt: Option<(&mut Tensor, &mut Tensor)>,
+    eps: f32,
+) -> Result<()> {
+    let t = res_in_bf16.shape[0];
+    let d = *res_in_bf16.shape.last().unwrap_or(&0);
+    if t <= 0 {
+        return Ok(());
+    }
+    let (yi8_ptr, ysc_ptr, mut do_quant) = match y_i8_sc_opt {
+        Some((yi8, ysc)) => (yi8.buf.ptr, ysc.buf.ptr, 1i64),
+        None => (ptr::null_mut(), ptr::null_mut(), 0i64),
+    };
+    if delta_bf16.dtype == DType::F16 {
+        do_quant |= 2;
+    }
+    if y_bf16_out.dtype == DType::F16 {
+        do_quant |= 4;
+    }
+    #[repr(C)]
+    struct Args {
+        res_in: *mut c_void,
+        delta: *mut c_void,
+        gamma: *mut c_void,
+        res_out: *mut c_void,
+        y_bf16: *mut c_void,
+        y_i8: *mut c_void,
+        y_sc: *mut c_void,
+        t: i64,
+        d: i64,
+        do_quant: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        res_in: res_in_bf16.buf.ptr,
+        delta: delta_bf16.buf.ptr,
+        gamma: gamma_bf16.buf.ptr,
+        res_out: res_out_bf16.buf.ptr,
+        y_bf16: y_bf16_out.buf.ptr,
+        y_i8: yi8_ptr,
+        y_sc: ysc_ptr,
+        t,
+        d,
+        do_quant,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_add_rms_norm_bf16_i8,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_add_rms_norm_bf16_i8",
+        )
+    }
+}
+
+/// Kernel 2 (in-place residual update): `res_inout = bf16(res_inout + delta)`, `y_bf16 = RMSNorm(res_inout, gamma)`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_add_rms_norm_inplace_bf16_i8(
+    ctx: &DeviceCtx,
+    res_inout_bf16: &mut Tensor,
+    delta_bf16: &Tensor,
+    gamma_bf16: &Tensor,
+    y_bf16_out: &mut Tensor,
+    y_i8_sc_opt: Option<(&mut Tensor, &mut Tensor)>,
+    eps: f32,
+) -> Result<()> {
+    let t = res_inout_bf16.shape[0];
+    let d = *res_inout_bf16.shape.last().unwrap_or(&0);
+    if t <= 0 {
+        return Ok(());
+    }
+    let (yi8_ptr, ysc_ptr, mut do_quant) = match y_i8_sc_opt {
+        Some((yi8, ysc)) => (yi8.buf.ptr, ysc.buf.ptr, 1i64),
+        None => (ptr::null_mut(), ptr::null_mut(), 0i64),
+    };
+    if delta_bf16.dtype == DType::F16 {
+        do_quant |= 2;
+    }
+    if y_bf16_out.dtype == DType::F16 {
+        do_quant |= 4;
+    }
+    #[repr(C)]
+    struct Args {
+        res_in: *mut c_void,
+        delta: *mut c_void,
+        gamma: *mut c_void,
+        res_out: *mut c_void,
+        y_bf16: *mut c_void,
+        y_i8: *mut c_void,
+        y_sc: *mut c_void,
+        t: i64,
+        d: i64,
+        do_quant: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        res_in: res_inout_bf16.buf.ptr,
+        delta: delta_bf16.buf.ptr,
+        gamma: gamma_bf16.buf.ptr,
+        res_out: res_inout_bf16.buf.ptr,
+        y_bf16: y_bf16_out.buf.ptr,
+        y_i8: yi8_ptr,
+        y_sc: ysc_ptr,
+        t,
+        d,
+        do_quant,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_add_rms_norm_bf16_i8,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_add_rms_norm_inplace_bf16_i8",
+        )
+    }
+}
+
+/// Kernel 3: GLM-5.3 exact MLA KV prep: RMSNorm ONLY on `[0..512)` + interleaved RoPE on `[512..576)`
+/// + direct paged scatter into split contiguous `kv_nope_cache [blocks, 128, 1, 512]` and `kv_rope_cache [blocks, 128, 1, 64]`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_kv_norm_rope_scatter(
+    ctx: &DeviceCtx,
+    kv_raw_bf16: &Tensor,         // [T, 576] BF16
+    kv_gamma_bf16: &Tensor,       // [512] BF16
+    cos32_f32: &Tensor,           // [T, 32] F32
+    sin32_f32: &Tensor,           // [T, 32] F32
+    slots_i32: &Tensor,           // [T] I32
+    kv_nope_cache: &mut Tensor,   // [num_blocks, 128, 1, 512] BF16
+    kv_rope_cache: &mut Tensor,   // [num_blocks, 128, 1, 64] BF16
+    eps: f32,
+) -> Result<()> {
+    let t = kv_raw_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        kv_raw: *mut c_void,
+        kv_gamma: *mut c_void,
+        cos32: *mut c_void,
+        sin32: *mut c_void,
+        slots: *mut c_void,
+        kv_nope_cache: *mut c_void,
+        kv_rope_cache: *mut c_void,
+        t: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        kv_raw: kv_raw_bf16.buf.ptr,
+        kv_gamma: kv_gamma_bf16.buf.ptr,
+        cos32: cos32_f32.buf.ptr,
+        sin32: sin32_f32.buf.ptr,
+        slots: slots_i32.buf.ptr,
+        kv_nope_cache: kv_nope_cache.buf.ptr,
+        kv_rope_cache: kv_rope_cache.buf.ptr,
+        t,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_kv_norm_rope_scatter,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_kv_norm_rope_scatter",
+        )
+    }
+}
+
+/// Kernel 4 (split mode for `SparseFlashAttention`): single-pass Q split+transpose+RoPE:
+///   `q_raw [T, H_local, 256]` -> `q_nope_htd [H_local, T, 192]` + `q_rope_thd [T, H_local, 64]`!
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_q_split_rope(
+    ctx: &DeviceCtx,
+    q_raw_bf16: &Tensor,          // [T, H_local, 256] BF16
+    cos32_f32: &Tensor,           // [T, 32] F32
+    sin32_f32: &Tensor,           // [T, 32] F32
+    q_nope_htd_out: &mut Tensor,  // [H_local, T, 192] BF16
+    q_rope_thd_out: &mut Tensor,  // [T, H_local, 64] BF16
+    h_local: i64,
+) -> Result<()> {
+    let t = q_raw_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        q_nope: *mut c_void,
+        q_raw: *mut c_void,
+        cos32: *mut c_void,
+        sin32: *mut c_void,
+        q_out: *mut c_void,
+        t: i64,
+        h_local: i64,
+        concat_mode: i64,
+    }
+    let mut args = Args {
+        q_nope: q_nope_htd_out.buf.ptr,
+        q_raw: q_raw_bf16.buf.ptr,
+        cos32: cos32_f32.buf.ptr,
+        sin32: sin32_f32.buf.ptr,
+        q_out: q_rope_thd_out.buf.ptr,
+        t,
+        h_local,
+        concat_mode: 0,
+    };
+    let blocks = ((t * h_local) as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_q_rope_concat,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_q_split_rope",
+        )
+    }
+}
+
+/// Kernel 4 (concat mode): Interleaved RoPE on `q_raw[..., 192..256)` + optional concat with absorbed `q_abs_nope [T, H, 512]`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_q_rope_concat(
+    ctx: &DeviceCtx,
+    q_abs_nope_opt: Option<&Tensor>, // [T, H_local, 512] BF16 (Some -> concat 576; None -> rope-only 64)
+    q_raw_bf16: &Tensor,             // [T, H_local, 256] BF16
+    cos32_f32: &Tensor,              // [T, 32] F32
+    sin32_f32: &Tensor,              // [T, 32] F32
+    q_out_bf16: &mut Tensor,         // [T, H_local, 576] or [T, H_local, 64] BF16
+    h_local: i64,
+) -> Result<()> {
+    let t = q_raw_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    let (nope_ptr, concat_mode) = match q_abs_nope_opt {
+        Some(n) => (n.buf.ptr, 1i64),
+        None => (ptr::null_mut(), 0i64),
+    };
+    #[repr(C)]
+    struct Args {
+        q_nope: *mut c_void,
+        q_raw: *mut c_void,
+        cos32: *mut c_void,
+        sin32: *mut c_void,
+        q_out: *mut c_void,
+        t: i64,
+        h_local: i64,
+        concat_mode: i64,
+    }
+    let mut args = Args {
+        q_nope: nope_ptr,
+        q_raw: q_raw_bf16.buf.ptr,
+        cos32: cos32_f32.buf.ptr,
+        sin32: sin32_f32.buf.ptr,
+        q_out: q_out_bf16.buf.ptr,
+        t,
+        h_local,
+        concat_mode,
+    };
+    let blocks = ((t * h_local) as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_q_rope_concat,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_q_rope_concat",
+        )
+    }
+}
+
+/// Kernel 5: IndexShare DSA K prep: LayerNorm(128, w, b, eps=1e-6) + first-64 interleaved RoPE + INT8 quant + paged scatter.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_qli_k_norm_rope_scatter(
+    ctx: &DeviceCtx,
+    wk_bf16: &Tensor,           // [T, 128] BF16
+    ln_w_f32: &Tensor,          // [128] F32
+    ln_b_f32: &Tensor,          // [128] F32
+    cos32_f32: &Tensor,         // [T, 32] F32
+    sin32_f32: &Tensor,         // [T, 32] F32
+    slots_i32: &Tensor,         // [T] I32
+    k_cache_i8: &mut Tensor,    // [num_blocks, 128, 1, 128] I8
+    k_scale_f16: &mut Tensor,   // [num_blocks, 128, 1] F16
+    eps: f32,
+) -> Result<()> {
+    let t = wk_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        wk: *mut c_void,
+        ln_w: *mut c_void,
+        ln_b: *mut c_void,
+        cos32: *mut c_void,
+        sin32: *mut c_void,
+        slots: *mut c_void,
+        k_cache: *mut c_void,
+        k_scale: *mut c_void,
+        t: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        wk: wk_bf16.buf.ptr,
+        ln_w: ln_w_f32.buf.ptr,
+        ln_b: ln_b_f32.buf.ptr,
+        cos32: cos32_f32.buf.ptr,
+        sin32: sin32_f32.buf.ptr,
+        slots: slots_i32.buf.ptr,
+        k_cache: k_cache_i8.buf.ptr,
+        k_scale: k_scale_f16.buf.ptr,
+        t,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_qli_k_norm_rope_scatter,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_qli_k_norm_rope_scatter",
+        )
+    }
+}
+
+/// Kernel 6: IndexShare DSA Q prep: first-64 interleaved RoPE + per-head INT8 quant + `iw * (1/64)` + optional 64-head zero pad.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_qli_q_prep(
+    ctx: &DeviceCtx,
+    iq_bf16: &Tensor,           // [T, 32, 128] BF16
+    cos32_f32: &Tensor,         // [T, 32] F32
+    sin32_f32: &Tensor,         // [T, 32] F32
+    iw_bf16: &Tensor,           // [T, 32] BF16
+    iq_i8_out: &mut Tensor,     // [T, 32|64, 128] I8
+    iq_sc_f16_out: &mut Tensor, // [T, 32|64] F16
+    iw_f16_out: &mut Tensor,    // [T, 32|64] F16
+    pad_to_64: bool,
+    iw_scale: f32,
+) -> Result<()> {
+    let t = iq_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        iq: *mut c_void,
+        cos32: *mut c_void,
+        sin32: *mut c_void,
+        iw: *mut c_void,
+        o_iq: *mut c_void,
+        o_sc: *mut c_void,
+        o_iw: *mut c_void,
+        t: i64,
+        pad64: i64,
+        iw_scale_bits: u64,
+    }
+    let mut args = Args {
+        iq: iq_bf16.buf.ptr,
+        cos32: cos32_f32.buf.ptr,
+        sin32: sin32_f32.buf.ptr,
+        iw: iw_bf16.buf.ptr,
+        o_iq: iq_i8_out.buf.ptr,
+        o_sc: iq_sc_f16_out.buf.ptr,
+        o_iw: iw_f16_out.buf.ptr,
+        t,
+        pad64: if pad_to_64 { 1 } else { 0 },
+        iw_scale_bits: iw_scale.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_qli_q_prep,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_qli_q_prep",
+        )
+    }
+}
+
+/// Kernel 7: Unclipped SwiGLU (`N <= 4096`) outputting BF16 (W4A16 routed) OR dynamic INT8 (W8A8 dense/shared).
+pub fn glm53_fused_swiglu(
+    ctx: &DeviceCtx,
+    x_gu_bf16: &Tensor, // [T, 2*N] BF16
+    y_bf16_opt: Option<&mut Tensor>,
+    y_i8_sc_opt: Option<(&mut Tensor, &mut Tensor)>,
+) -> Result<()> {
+    let t = x_gu_bf16.shape[0];
+    let n = x_gu_bf16.shape[1] / 2;
+    if t <= 0 {
+        return Ok(());
+    }
+    let (y_bf16_ptr, y_i8_ptr, y_sc_ptr, do_quant) = match (y_bf16_opt, y_i8_sc_opt) {
+        (_, Some((yi8, ysc))) => (ptr::null_mut(), yi8.buf.ptr, ysc.buf.ptr, 1i64),
+        (Some(ybf), None) => {
+            let mode = if x_gu_bf16.dtype == DType::F16 && ybf.dtype == DType::F16 {
+                2i64
+            } else {
+                0i64
+            };
+            (ybf.buf.ptr, ptr::null_mut(), ptr::null_mut(), mode)
+        }
+        (None, None) => return Ok(()),
+    };
+    #[repr(C)]
+    struct Args {
+        x_gu: *mut c_void,
+        y_bf16: *mut c_void,
+        y_i8: *mut c_void,
+        y_sc: *mut c_void,
+        t: i64,
+        n: i64,
+        do_quant: i64,
+    }
+    let mut args = Args {
+        x_gu: x_gu_bf16.buf.ptr,
+        y_bf16: y_bf16_ptr,
+        y_i8: y_i8_ptr,
+        y_sc: y_sc_ptr,
+        t,
+        n,
+        do_quant,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_swiglu,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_swiglu",
+        )
+    }
+}
+
+/// Kernel 8: GLM-5.3 sigmoid + `e_score_correction_bias` + Top-K + optional local `[first_exp, last_exp)` BF16 mask.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_router_sigmoid(
+    ctx: &DeviceCtx,
+    logits_f32: &Tensor,                  // [T, E] F32
+    gate_bias_f32: &Tensor,               // [E] F32
+    topk_ids_i32: &mut Tensor,            // [T, K] I32
+    norm_w_f32_opt: Option<&mut Tensor>,  // Optional [T, K] F32
+    masked_w_bf16_opt: Option<(&mut Tensor, i32, i32)>, // Optional ([T, K] BF16, first_exp, last_exp)
+    scale: f32,
+) -> Result<()> {
+    let t = logits_f32.shape[0];
+    let e = logits_f32.shape[1];
+    let k = topk_ids_i32.shape[1];
+    if t <= 0 {
+        return Ok(());
+    }
+    let w_ptr = norm_w_f32_opt.map_or(ptr::null_mut(), |x| x.buf.ptr);
+    let (mw_ptr, first_exp, last_exp, mw_is_f16) = match masked_w_bf16_opt {
+        Some((mw, fe, le)) => (mw.buf.ptr, fe as i64, le as i64, mw.dtype == DType::F16),
+        None => (ptr::null_mut(), 0i64, 0i64, false),
+    };
+    let mut scale_bits = scale.to_bits() as u64;
+    if logits_f32.dtype == DType::F16 {
+        scale_bits |= 1u64 << 32;
+    }
+    if mw_is_f16 {
+        scale_bits |= 1u64 << 33;
+    }
+    #[repr(C)]
+    struct Args {
+        logits: *mut c_void,
+        bias: *mut c_void,
+        ids: *mut c_void,
+        w: *mut c_void,
+        mw: *mut c_void,
+        t: i64,
+        e: i64,
+        k: i64,
+        first_exp: i64,
+        last_exp: i64,
+        scale_bits: u64,
+    }
+    let mut args = Args {
+        logits: logits_f32.buf.ptr,
+        bias: gate_bias_f32.buf.ptr,
+        ids: topk_ids_i32.buf.ptr,
+        w: w_ptr,
+        mw: mw_ptr,
+        t,
+        e,
+        k,
+        first_exp,
+        last_exp,
+        scale_bits,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_router_sigmoid,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_router_sigmoid",
+        )
+    }
+}
+
+/// Kernel 9: ZeroSync EP8 fused router + 64B-aligned pack (`[T, 12352] I8` = `[x_bf16(12288) | ids(32) | w(32)]`).
+pub fn glm53_fused_router_pack_ep8_bf16(
+    ctx: &DeviceCtx,
+    logits_f32: &Tensor,    // [T, 256] F32
+    gate_bias_f32: &Tensor, // [256] F32
+    x_bf16: &Tensor,        // [T, 6144] BF16
+    pack_out: &mut Tensor,  // [T, 12352] I8 (or [T, 6176] BF16)
+    scale: f32,
+) -> Result<()> {
+    let t = logits_f32.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    let mut scale_bits = scale.to_bits() as u64;
+    if logits_f32.dtype == DType::F16 {
+        scale_bits |= 1u64 << 32;
+    }
+    #[repr(C)]
+    struct Args {
+        logits: *mut c_void,
+        bias: *mut c_void,
+        x: *mut c_void,
+        pack: *mut c_void,
+        t: i64,
+        scale_bits: u64,
+    }
+    let mut args = Args {
+        logits: logits_f32.buf.ptr,
+        bias: gate_bias_f32.buf.ptr,
+        x: x_bf16.buf.ptr,
+        pack: pack_out.buf.ptr,
+        t,
+        scale_bits,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_router_pack_ep8_bf16,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_router_pack_ep8_bf16",
+        )
+    }
+}
+
+/// Kernel 10: ZeroSync EP8 fused unpack + local `[first_exp, last_exp)` weight mask -> BF16.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_unpack_mask_ep8_bf16(
+    ctx: &DeviceCtx,
+    pack_ep: &Tensor,           // [T_ep, 12352] I8
+    x_bf16_ep: &mut Tensor,     // [T_ep, 6144] BF16
+    topk_ids_ep: &mut Tensor,   // [T_ep, 8] I32
+    masked_w_bf16: &mut Tensor, // [T_ep, 8] BF16
+    first_exp: i32,
+    last_exp: i32,
+) -> Result<()> {
+    let t_ep = pack_ep.shape[0];
+    if t_ep <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        pack: *mut c_void,
+        x: *mut c_void,
+        ids: *mut c_void,
+        mw: *mut c_void,
+        t_ep: i64,
+        first_exp: i64,
+        last_exp: i64,
+    }
+    let mut first_exp_packed = (first_exp as u32) as u64;
+    if masked_w_bf16.dtype == DType::F16 {
+        first_exp_packed |= 1u64 << 32;
+    }
+    let mut args = Args {
+        pack: pack_ep.buf.ptr,
+        x: x_bf16_ep.buf.ptr,
+        ids: topk_ids_ep.buf.ptr,
+        mw: masked_w_bf16.buf.ptr,
+        t_ep,
+        first_exp: first_exp_packed as i64,
+        last_exp: last_exp as i64,
+    };
+    let blocks = (t_ep as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_unpack_mask_ep8_bf16,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_unpack_mask_ep8_bf16",
+        )
+    }
+}
+
+/// Kernel 11: Single-pass LM-head `BF16 -> F32` cast + local Top-1 Argmax (`top1_idx_out` is `I32`).
+pub fn glm53_fused_cast_f32_argmax(
+    ctx: &DeviceCtx,
+    logits_bf16: &Tensor,        // [T, V] BF16
+    logits_f32_out: &mut Tensor, // [T, V] F32
+    top1_val_out: &mut Tensor,   // [T] F32
+    top1_idx_i32_out: &mut Tensor, // [T] I32
+) -> Result<()> {
+    let t = logits_bf16.shape[0];
+    let v = logits_bf16.shape[1];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        logits_bf16: *mut c_void,
+        logits_f32: *mut c_void,
+        val: *mut c_void,
+        idx: *mut c_void,
+        t: i64,
+        v: i64,
+    }
+    let mut args = Args {
+        logits_bf16: logits_bf16.buf.ptr,
+        logits_f32: logits_f32_out.buf.ptr,
+        val: top1_val_out.buf.ptr,
+        idx: top1_idx_i32_out.buf.ptr,
+        t,
+        v,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_cast_f32_argmax,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_cast_f32_argmax",
+        )
+    }
+}
+
+/// Kernel 12: Layer 78 MTP entry `cat(RMSNorm(embed, enorm, eps), RMSNorm(hidden, hnorm, eps))` -> `[T, 12288] BF16`.
+#[allow(clippy::too_many_arguments)]
+pub fn glm53_fused_mtp_eh_norm_cat(
+    ctx: &DeviceCtx,
+    embed_bf16: &Tensor,       // [T, 6144] BF16
+    enorm_bf16: &Tensor,       // [6144] BF16
+    hidden_bf16: &Tensor,      // [T, 6144] BF16
+    hnorm_bf16: &Tensor,       // [6144] BF16
+    out_cat_bf16: &mut Tensor, // [T, 12288] BF16
+    eps: f32,
+) -> Result<()> {
+    let t = embed_bf16.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        embed: *mut c_void,
+        enorm: *mut c_void,
+        hidden: *mut c_void,
+        hnorm: *mut c_void,
+        out_cat: *mut c_void,
+        t: i64,
+        eps_bits: u64,
+    }
+    let mut args = Args {
+        embed: embed_bf16.buf.ptr,
+        enorm: enorm_bf16.buf.ptr,
+        hidden: hidden_bf16.buf.ptr,
+        hnorm: hnorm_bf16.buf.ptr,
+        out_cat: out_cat_bf16.buf.ptr,
+        t,
+        eps_bits: eps.to_bits() as u64,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_mtp_eh_norm_cat,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fused_mtp_eh_norm_cat",
+        )
+    }
+}
+
+/// Kernel 13: On-NPU fill of dense causal `sparse_indices [T, topk]` (`out[r, j] = j <= pos[r] ? j : -1`).
+pub fn glm53_fill_dense_sparse_indices(
+    ctx: &DeviceCtx,
+    pos_i32: &Tensor,          // [T] I32
+    out_i32: &mut Tensor,      // [T, topk] or [T, 1, topk] I32
+    topk: i64,
+) -> Result<()> {
+    let t = pos_i32.shape[0];
+    if t <= 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        pos: *mut c_void,
+        out: *mut c_void,
+        t: i64,
+        topk: i64,
+    }
+    let mut args = Args {
+        pos: pos_i32.buf.ptr,
+        out: out_i32.buf.ptr,
+        t,
+        topk,
+    };
+    let blocks = (t as u32).clamp(1, 48);
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_fill_dense_sparse_indices,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_fill_dense_sparse_indices",
+        )
+    }
+}

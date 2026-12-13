@@ -1,9 +1,10 @@
 # OminiX-Ascend
 
-OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**三套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
+OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**四套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
 
 ## 项目定位
 
+- **纯 Rust + Ascend C 原生引擎（`glm53-ascend/`）**：面向 **GLM-5.3 满血 753B（`GlmMoeDsaForCausalLM`）** 的 8× Ascend 910B1 原生 CANN 9.3 引擎，**零 Python、零 `llama.cpp`、零 `ggml`**，内置 **13 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子**、全链路原生 **FP16 Group-128 W4A16 MoE + FP16 `FRACTAL_NZ` 路由**、Absorbed MLA + 21 层 IndexShare DSA、右对齐定长 `AclGraph` Layer 78 递归 MTP（单用户 **`48.63 tok/s`**、`128/128` 字节级无损，高并发 **`765.3 tok/s`**）及原生 OASP（5K 智能体上下文 **`10.97×` TTFT 加速**），详见 **[GLM-5.3 753B 架构与实测文档](docs/glm53_architecture.md)**。
 - **纯 Rust + Ascend C 原生引擎（`deepseek-v41-ascend/`，同步独立仓库 [OminiX-ds4f-ascend](https://github.com/OminiX-ai/OminiX-ds4f-ascend)）**：直接调用华为 CANN 9.3 C API（`libascendcl`/`libopapi`/`libhccl`）与 16 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子，**不依赖 `llama.cpp` 或 `ggml`**，面向 8× Ascend 910B1（Atlas 800T A2）提供 DeepSeek-V4.1-Flash W4A8 MoE + DSpark MTP + CPU Engram 100% 字节级确定性推理。
 - **C++ 原生 CANN 9.3 语音引擎（`tools/qwen_asr/`、`tools/qwen_tts/`、`tools/qwen_common/`）**：**零 `llama.cpp` 依赖**（`qwen_asr` / `libqwen_asr_api.so` / `qwen_tts` / `libqwen_tts_api.so` 均不链接 `libllama`），直调 CANN 9.3 W8A8 Fractal-NZ、10 个自研 `dav-c220-vec` Ascend C AIV 融合算子与零同步 `AclGraph`，面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
 - **C++ `ggml-cann` + `llama.cpp` 多模态引擎（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：基于 `ggml` 张量计算引擎与 `llama.cpp` 工具链（`llama-cli`、`llama-server`、`ominix-diffusion-cli`、`qwen_image_edit`），面向单卡/多卡 Ascend NPU 提供通用 LLM 与图像生成推理。
@@ -20,7 +21,7 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模态 | 支持的模型 |
 |------|-----------|
-| **LLM（大语言模型）** | DeepSeek-V4.1-Flash（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎，零 Python，支持 W4A8 MoE + DSpark MTP + CPU Engram）；以及 llama.cpp 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
+| **LLM（大语言模型）** | **GLM-5.3 753B (`GlmMoeDsaForCausalLM`)**（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎，零 Python/零 `llama.cpp`，原生 FP16 W4A16 MoE + 21 层 IndexShare DSA + Layer 78 MTP + 原生 OASP）；DeepSeek-V4.1-Flash（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎）；以及 llama.cpp 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
 | **图像生成** | Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
 | **视频生成 & 世界模型** | Wan2.2、Cosmos |
 | **VLM & VLA（视觉语言/动作模型）** | Moxin-VLA、OpenVLA、Qwen-VL、Vote、Pi-0.5、AntVLA |
@@ -32,6 +33,8 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模型 | Our framework | 对比方案 | 加速比 |
 |------|---------------|----------|--------|
+| **GLM-5.3 753B (8×910B1, `perf` MTP K=3, Byte-Exact)** | **48.63 t/s** (`acc=3.05`, `1.78x` vs K=0 `27.37 t/s`; 12K 稀疏 `22.9–48+ t/s`) | 同机 K=0 (`27.37 t/s`) / 未优化 MTP (`25.55 t/s`) | **1.78x** (`1.90x` vs 初版 MTP) ([报告](docs/glm53_architecture.md)) |
+| **GLM-5.3 753B (8×910B1, HTTP `C=64` / `C=128` + 原生 OASP)** | **`623.2 t/s`** (`perf C=64`) · **`765.3 t/s`** (`throughput C=128`, 共享 OASP `698.9 t/s`) · 5K OASP **`TTFT 253.7 ms`** | 5K 冷启动 `TTFT 2,783.7 ms` | **10.97x TTFT** · 4/4 长上下文大海捞针通过 ([报告](docs/glm53_architecture.md)) |
 | **DeepSeek-V4.1-Flash (8×910B1, C=64 throughput, Byte-Exact)** | **2,453.4 t/s** (`2,622.8` warmed) | vLLM-Ascend 744.0 t/s | **3.30x** (`3.53x`) |
 | **DeepSeek-V4.1-Flash (8×910B1, C=1 perf Shared, Byte-Exact)** | **138.2 t/s** (`126.2` Cold) | vLLM-Ascend 42.0 t/s | **3.29x** |
 | **DeepSeek-V4.1-Flash (原生 OASP 长上下文 KV 驱逐压测, `30.4K` tok)** | **TTFT `118.7 ms` · 缓存保持 `99.43%` · 回合 `672 ms`** | `ominix-api` OpenAI HTTP `5,101.6 ms` TTFT (`0.0%` 命中) | **42.98x TTFT / 8.62x 回合** (`158.8x` 低流量) |
@@ -156,6 +159,18 @@ OminiX 框架支持多种模态的模型推理：
 | 17 | `dsv41_fused_mhc_post_collapse_norm` | `mhc_post + collapse(next_pre) + RMSNorm (+ I8)`，支撑 80× `mhc_pre` 全隐藏 | 80×/步融合 | **`0/0/0` 差异** | **`3.30×–5.65×`** | 生产激活 |
 | *CPU* | `dequant_engram_row_256` | Kunpeng-920 192 核 ARM64 NEON INT8+E8M0 → BF16（[engram.rs](deepseek-v41-ascend/src/engram.rs)） | 16-lane NEON + `prfm` | **100% bit-exact** | `188.84 GiB` 零停顿 | 生产激活 |
 
+### GLM-5.3 (753B) 8× Ascend 910B1 纯 Rust + Ascend C 引擎实测 (`glm53-ascend/`)
+
+硬件平台：华为 Atlas 800T A2（`8× Ascend 910B1 64 GiB HBM` + `192-core Kunpeng-920`，CANN `9.3.0`），模型：**GLM-5.3 满血 753B**（`GlmMoeDsaForCausalLM`，`372.30 GiB`，78 目标层 + Layer 78 递归 MTP，256 专家/top-8，Absorbed MLA + 21 层 IndexShare DSA）。纯 Rust 引擎内置 **13 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子**、全链路原生 **FP16 Group-128 W4A16 MoE (`aclnnGroupedMatmulV5`) + FP16 `FRACTAL_NZ` 路由**（`-20%` GMM2、`2.0–3.7×` 路由提速、`-236 MiB/卡` HBM）、后归一化 Layer 78 MTP 对齐与**右对齐定长 `CapturedMtpGraph`**（全并发 `B=1..64` 零 Eager 回退）、多请求合批 Prefill 与双 DP 并行 OASP 预热锁存。完整技术架构与全量评测数据见 **[GLM-5.3 753B 架构与实测文档](docs/glm53_architecture.md)**。
+
+| 测试项（8× Ascend 910B1，`HCCL_DETERMINISTIC=true`） | `perf` (`DP1/TP8/EP8`, `92.9K` KV) | `throughput` (`DP2/TP4/EP8`, `111.1K` 集群 KV) | 备注 |
+| :--- | :---: | :---: | :--- |
+| **单用户 `K=0` / `MTP K=3` (`glm53-parity-check`, 128/128 Byte-Exact)** | `27.37` → **`48.63 tok/s`** (`1.78×`, `acc=3.05`) | `17.72` → **`45.92 tok/s`** (**`2.59×`**, `acc=3.49`) | `K=0` 重复确定性 & `K=3/K=4 == K=0` 全通过 |
+| **长上下文稀疏 `AclGraph` (`S=512 / 4K / 12K`, `q=1`)** | `38.06 / 40.66 / 43.72 ms` (`26.3 / 24.6 / 22.9 t/s`) | `56.32 / 60.34 / 63.61 ms` (`2` 路并发) | `820–12,584` tok 大海捞针 **4/4 PASS**（`1,845 t/s` prefill） |
+| **HTTP 冷前缀吞吐（`C=1 / 16 / 32 / 64 / 128`, `max_tokens=128`）** | `38.6 / 233.5 / 377.6 / 623.2 / —` tok/s | `33.7 / 224.8 / 363.2 / 602.7` / **`765.3` tok/s** | `perf C=1` 单用户 `40.1 t/s` (`TTFT 154.5 ms`) |
+| **HTTP 共享 OASP (`720t`, `88.9%` 命中, `C=1 / 32 / 64 / 128`)** | **`42.7`** (单用户) / `313.4 / 480.2 / —` tok/s | `34.1` / **`358.2` / `556.4` / `698.9` tok/s** | `DP2` 在 `C>=32` 领先 `+14%–16%`，双 DP 50/50 均衡 |
+| **HTTP 重型智能体 OASP (`4,596t`, `97.5%` 命中, `C=1 / 16 / 32`)** | **`43.7 t/s`** (`TTFT 248.2 ms`) / `187.1 / 279.3 t/s` | `29.1 t/s` / **`190.3` / `304.1 t/s`** | 5K 原生 OASP `/v1/oasp/chat` **`10.97×` TTFT 提速** (`2,783.7→253.7 ms`) |
+
 ### Qwen3-ASR & Qwen3-TTS 原生 CANN 9.3 引擎详细实测（Zero-`llama.cpp`）
 
 硬件平台：单卡 Ascend 910B1（`64 GiB HBM`，CANN `9.3.0`，支持 8 卡纯数据并行线性扩展）。全部 4 个生产产物（`qwen_asr`、`libqwen_asr_api.so`、`qwen_tts`、`libqwen_tts_api.so`）已彻底移除 `llama.cpp`（零 `libllama` / `llama.h`），集成 **10 个自研 `dav-c220-vec` Ascend C AIV 融合算子**（[qwen_aiv_kernels.cpp](tools/qwen_common/ascend_kernels/qwen_aiv_kernels.cpp)）、W8A8 Fractal-NZ `aclnnQuantMatmulWeightNz`（含原生 F16 bias 融合）、零同步 15-Group CP `AclGraph`、批处理 `AudioEncoderCann` 与多路并发 TTS 解码，并通过 `ggml-cann` `aclnnRmsNorm` 4D `rstd` 修复解锁 **`CANN0` 神经声码器（比 16 核 CPU 快 `12–15×`）**。完整技术细节与调优分析见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化报告](docs/qwen_asr_tts_cann93_opt.md)**。
@@ -198,8 +213,8 @@ CANN（Compute Architecture for Neural Networks）后端是 OminiX-Ascend 的核
 
 ### 环境要求
 
-- **DeepSeek-V4.1-Flash 纯 Rust 引擎（`deepseek-v41-ascend/`）**：
-  - 华为 Atlas 800T A2（8× Ascend 910B1 64 GiB HBM，`>= 512 GiB` 主机内存用于 CPU Engram）
+- **GLM-5.3 753B & DeepSeek-V4.1-Flash 纯 Rust 引擎（`glm53-ascend/`、`deepseek-v41-ascend/`）**：
+  - 华为 Atlas 800T A2（8× Ascend 910B1 64 GiB HBM；DeepSeek-V4.1-Flash 另需 `>= 512 GiB` 主机内存用于 CPU Engram）
   - Huawei CANN `9.3.0`（含 `ccec`、`ld.lld`、`libascendcl.so`、`libhccl.so`、`libopapi_transformer.so`）
   - Rust `1.85+`（`cargo`）与 `g++`（提供 `ccec` 所需 C++ 标准库头文件）
 - **Qwen3-ASR / Qwen3-TTS 原生 CANN 9.3 引擎（`tools/qwen_asr/`、`tools/qwen_tts/`，零 `llama.cpp`）**：
@@ -236,6 +251,28 @@ cmake --build build --config Release -j$(nproc)
 | `build/bin/qwen_tts` / `libqwen_tts_api.so` | Qwen3-TTS 原生语音合成 CLI & 流式 C11 ABI（零 `llama.cpp`） |
 
 ### 运行推理
+
+#### GLM-5.3 (753B) 8×910B1 纯 Rust 推理服务（零 Python，不依赖 `llama.cpp`/`ggml`）
+
+```bash
+cd glm53-ascend
+export ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
+export ASCEND_OPP_PATH="${ASCEND_HOME_PATH}/opp"
+export ASCEND_AICPU_PATH="${ASCEND_HOME_PATH}"
+export LD_LIBRARY_PATH="${ASCEND_HOME_PATH}/aarch64-linux/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common"
+export HCCL_DETERMINISTIC=true
+
+cargo test --lib && cargo build --release
+./target/release/glm53-op-test
+
+# 全量 8 卡正确性、MTP K=3==K=0 字节无损与 12K 长上下文大海捞针校验
+export GLM53_MODEL_DIR=/path/to/GLM-5.3-W4A8
+./target/release/glm53-parity-check --model "$GLM53_MODEL_DIR" --mode perf --spec-k 3 --long-ctx 8192
+
+# 启动 OpenAI + 原生 OASP HTTP 服务（perf 低延迟 或 throughput 高并发 DP2）
+./target/release/glm53-ascend-serve --model "$GLM53_MODEL_DIR" --mode perf --port 8000 --spec-k 3
+./target/release/glm53-bench --addr 127.0.0.1:8000 --shared --sys-repeat 120 --concurrencies 1,4,8,16,32
+```
 
 #### DeepSeek-V4.1-Flash 8×910B1 纯 Rust 推理服务（零 Python，不依赖 `llama.cpp`/`ggml`）
 
@@ -351,6 +388,7 @@ TALKER_CANN93_FAST=1 TALKER_CP_ZERO_SYNC=1 ./build/bin/qwen_tts \
 
 | 硬件 / CANN | 模块 | 模型 | 关键指标 |
 |------|------|------|----------|
+| 8× Ascend 910B1 · CANN 9.3 | LLM | GLM-5.3 753B (`glm53-ascend`, Zero-`llama.cpp`) | **`48.63 tok/s`** (`perf` MTP K=3, 128/128 无损) · **`765.3 tok/s`** (`throughput C=128`) · 5K OASP **`10.97×` TTFT** |
 | 1× Ascend 910B1 · CANN 9.3 | ASR | Qwen3-ASR-1.7B (W8A8 NZ, Zero-`llama.cpp`) | **`214.7× RT`** (`B=14`, 103.06s 音频 → `0.480 s`, CER `0.38%`)；`B=1` **`56.1× RT`** (`259 tok/s`, CER `0.26%`) |
 | 1× Ascend 910B1 · CANN 9.3 | TTS | Qwen3-TTS-12Hz-1.7B (W8A8 NZ, Zero-`llama.cpp`) | **`86.8 fps`** (`B=1`) · **`331.7 fps`** (`B=8`, 稳态 `497 fps`) · **`133.1 ms` 暖态 TTFA** (`CANN0` 流式, `RTF 0.246`) |
 | 1× Ascend 910B2 · CANN 8.5 | LLM | Qwen3-8B-Q8_0 | Prompt 245.4 t/s, Generation 42.5 t/s |
@@ -362,6 +400,15 @@ TALKER_CANN93_FAST=1 TALKER_CP_ZERO_SYNC=1 ./build/bin/qwen_tts \
 
 ```
 OminiX-Ascend/
+├── glm53-ascend/               # GLM-5.3 (753B) 8×910B1 纯 Rust + Ascend C 推理引擎（零 Python / 零 ggml）
+│   ├── assets/                 #   ├── 官方对齐 GLM-5.3 Jinja2 聊天模板
+│   ├── build.rs                #   ├── 编译期自动调用 ccec + ld.lld 构建 dav-c220-vec AIV ELF
+│   ├── kernels/                #   ├── 13 个自研 Ascend C 融合 AIV 算子（FP16/BF16 MoE/MLA/QLI/MTP/K13）
+│   ├── src/cann/               #   ├── CANN 9.3.0 C FFI / AclGraph / 双 Arena / Fractal-NZ / AIV ELF 加载
+│   ├── src/model.rs            #   ├── 78 层 Absorbed MLA + 21 层 IndexShare DSA + FP16 MoE + Layer 78 MTP AclGraph
+│   ├── src/scheduler.rs        #   ├── 多请求合批 Chunked Prefill + 128t APC + 双 DP 并行 OASP 调度器
+│   ├── src/server.rs           #   ├── OpenAI SSE/Tool-Call + 原生 OASP (/v1/oasp/*) Axum HTTP 服务
+│   └── scripts/                #   └── glm53-ctl.sh 服务启停脚本
 ├── deepseek-v41-ascend/        # DeepSeek-V4.1-Flash 8×910B1 纯 Rust + Ascend C 推理引擎（零 Python / 零 ggml）
 │   ├── assets/                 #   ├── 聊天模板与 golden_vllm_ref.json 字节级对齐金标
 │   ├── build.rs                #   ├── 编译期自动调用 ccec + ld.lld 构建 dav-c220-vec AIV ELF
@@ -391,6 +438,7 @@ OminiX-Ascend/
 │   └── diffusion/              #   └── Dream LLM diffusion 示例
 ├── gguf-py/                    # Python GGUF 文件操作库
 ├── docs/                       # 文档与评测基准
+│   ├── glm53_architecture.md   #   ├── GLM-5.3 (753B) 纯 Rust 8×910B1 架构设计、算子表与全量实测
 │   ├── adr/                    #   ├── ADR-0001 ~ ADR-0005（DS4F 架构与优化决策记录）
 │   ├── benchmarks/             #   ├── 127 任务三阶段编码智能体完整报告与原始 CSV
 │   ├── qwen_asr_tts_cann93_opt.md # ├── Qwen3-ASR & Qwen3-TTS CANN 9.3 优化与流式 TTFA 完整报告
@@ -401,6 +449,7 @@ OminiX-Ascend/
 
 ## 相关文档
 
+- **[GLM-5.3 (753B) 纯 Rust 8×910B1 架构设计与全量实测](docs/glm53_architecture.md)**（[`glm53-ascend/README.md`](glm53-ascend/README.md)）
 - **[OminiX-ds4f-ascend 独立仓库](https://github.com/OminiX-ai/OminiX-ds4f-ascend)**（面向 DeepSeek-V4.1-Flash 8×910B1 的精简独立仓库，与 Apple Silicon `OminiX-ds4f-cluster` 对齐）
 - **[DeepSeek-V4.1-Flash 纯 Rust 8×910B1 架构设计详解](docs/deepseek_v41_architecture.md)**
 - **[Qwen3-ASR & Qwen3-TTS 原生 CANN 9.3 优化与流式 TTFA 报告](docs/qwen_asr_tts_cann93_opt.md)**

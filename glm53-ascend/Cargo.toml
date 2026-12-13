@@ -1,0 +1,47 @@
+[workspace]
+
+[package]
+name = "glm53-ascend"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust GLM-5.3 (753B GlmMoeDsaForCausalLM) inference engine for Huawei Ascend 8x910B1 (direct CANN 9.3 ACLNN + HCCL + ACL Graph + custom dav-c220-vec Ascend C AIV kernels, zero Python, zero llama.cpp)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+libc = "0.2"
+half = { version = "2", features = ["bytemuck", "num-traits"] }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1.10"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["loop_controls", "json", "preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[[bin]]
+name = "glm53-op-test"
+path = "src/bin/op_unit_test.rs"
+
+[[bin]]
+name = "glm53-parity-check"
+path = "src/bin/parity_check.rs"
+
+[[bin]]
+name = "glm53-ascend-serve"
+path = "src/bin/glm53_ascend_serve.rs"
+
+[[bin]]
+name = "glm53-bench"
+path = "src/bin/bench_client.rs"
