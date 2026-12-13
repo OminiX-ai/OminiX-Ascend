@@ -6,8 +6,9 @@ use glm53_ascend::chat::{Template, Tokens};
 use glm53_ascend::config::ParallelMode;
 use glm53_ascend::model::Glm53Engine;
 use glm53_ascend::scheduler::SchedulerHandle;
-use glm53_ascend::server::{build_router, AppState};
+use glm53_ascend::server::{build_router, AppState, OaspEngineCtxStore};
 use std::sync::Arc;
+use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -26,7 +27,8 @@ async fn main() -> Result<()> {
     let mut spec_k: usize = 3;
     let mut load_mtp = true;
     let mut served_model_name = "glm-5.3".to_string();
-    let mut default_max_tokens: usize = 2048;
+    let mut default_max_tokens: usize = 16384;
+    let mut max_model_len_override: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -63,6 +65,10 @@ async fn main() -> Result<()> {
                 i += 1;
                 default_max_tokens = args[i].parse()?;
             }
+            "--max-model-len" => {
+                i += 1;
+                max_model_len_override = Some(args[i].parse()?);
+            }
             other => anyhow::bail!("Unknown arg: {other}"),
         }
         i += 1;
@@ -88,6 +94,14 @@ async fn main() -> Result<()> {
     let template = Template::new().map_err(|e| anyhow::anyhow!(e))?;
     let tokens = Tokens::load(&model_dir, &engine.cfg.eos_ids()).map_err(|e| anyhow::anyhow!(e))?;
     let scheduler = SchedulerHandle::spawn(Arc::clone(&engine), spec_k);
+    let phys_max_len = scheduler.max_model_len();
+    let max_model_len = max_model_len_override
+        .map(|v| v.min(phys_max_len))
+        .unwrap_or(phys_max_len);
+    tracing::info!(
+        "KV pool ready | num_kv_blocks={} | max_model_len={max_model_len} | default_max_tokens={default_max_tokens}",
+        engine.num_kv_blocks
+    );
 
     let state = Arc::new(AppState {
         model_name: served_model_name,
@@ -95,6 +109,8 @@ async fn main() -> Result<()> {
         template,
         tokens,
         default_max_tokens,
+        max_model_len,
+        oasp_ctxs: RwLock::new(OaspEngineCtxStore::default()),
     });
 
     let app = build_router(state);

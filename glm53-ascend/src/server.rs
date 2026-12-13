@@ -1,25 +1,76 @@
 //! Pure-Rust Axum HTTP server for GLM-5.3 on 8× Ascend 910B1:
 //! - OpenAI-compatible: `GET /health`, `GET /v1/models`, `GET /metrics`,
-//!   `POST /v1/chat/completions` (SSE streaming + non-streaming, reasoning_content, XML tool_calls),
+//!   `POST /v1/chat/completions` (SSE streaming + non-streaming, reasoning_content, schema-aware XML tool_calls),
 //!   `POST /v1/completions`
-//! - Native OASP (OminiX Agent Serving Protocol):
+//! - Native OASP (OminiX Agent Serving Protocol, 100% compatible with `OminiX-API` `ascend_cluster.rs`):
 //!   `POST /v1/oasp/warm`, `POST /v1/oasp/pin`, `POST /v1/oasp/unpin`,
-//!   `POST /v1/oasp/chat`, `GET /v1/oasp/kv/stats`
+//!   `POST /v1/oasp/chat` (zero-retransmission `parent_ctx_id` + `delta_messages`, sticky DP, atomic `tool_wait` HBM pin),
+//!   `GET /v1/oasp/kv/stats`
 
 use crate::chat::{thinking_of, ChatRequest, Detok, Template, Tokens};
 use crate::scheduler::{GenerateRequest, SamplingParams, SchedulerHandle, StreamEvent};
-use crate::tools::{parse_assistant_output, StreamThinkToolParser};
+use crate::tools::{
+    extract_tool_schema_types, parse_assistant_output_with_tools, StreamThinkToolParser,
+    StreamToolCallDelta,
+};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
+
+const MAX_STORED_OASP_CTXS: usize = 1024;
+
+#[derive(Clone)]
+pub struct StoredEngineCtx {
+    pub ctx_id: String,
+    pub dp_idx: usize,
+    pub messages: Vec<Value>,
+    pub tools: Option<Value>,
+    pub thinking: bool,
+    pub effort: Option<Value>,
+    pub clear_thinking: bool,
+    pub token_ids: Vec<i32>,
+    pub last_used_ms: u64,
+}
+
+#[derive(Default)]
+pub struct OaspEngineCtxStore {
+    pub entries: HashMap<String, StoredEngineCtx>,
+}
+
+impl OaspEngineCtxStore {
+    pub fn get(&mut self, ctx_id: &str) -> Option<StoredEngineCtx> {
+        let e = self.entries.get_mut(ctx_id)?;
+        e.last_used_ms = unix_ms();
+        Some(e.clone())
+    }
+
+    pub fn insert(&mut self, ctx: StoredEngineCtx) {
+        if self.entries.len() >= MAX_STORED_OASP_CTXS && !self.entries.contains_key(&ctx.ctx_id) {
+            if let Some(oldest_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_k);
+            }
+        }
+        self.entries.insert(ctx.ctx_id.clone(), ctx);
+    }
+
+    pub fn remove(&mut self, ctx_id: &str) -> bool {
+        self.entries.remove(ctx_id).is_some()
+    }
+}
 
 pub struct AppState {
     pub model_name: String,
@@ -27,12 +78,21 @@ pub struct AppState {
     pub template: Template,
     pub tokens: Tokens,
     pub default_max_tokens: usize,
+    pub max_model_len: usize,
+    pub oasp_ctxs: RwLock<OaspEngineCtxStore>,
 }
 
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -52,7 +112,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 async fn handle_health() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({"status": "ok", "engine": "glm53-ascend"})))
+    (
+        StatusCode::OK,
+        Json(json!({"status": "ok", "engine": "glm53-ascend"})),
+    )
 }
 
 async fn handle_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
@@ -62,7 +125,9 @@ async fn handle_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
             "id": st.model_name,
             "object": "model",
             "created": unix_now(),
-            "owned_by": "ominix-ascend"
+            "owned_by": "ominix-ascend",
+            "max_model_len": st.max_model_len,
+            "context_length": st.max_model_len
         }]
     }))
 }
@@ -70,19 +135,43 @@ async fn handle_models(State(st): State<Arc<AppState>>) -> impl IntoResponse {
 async fn handle_metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     match st.scheduler.stats().await {
         Ok(s) => {
+            let model = &st.model_name;
+            let total_blocks = (s.total_blocks_per_dp * s.dp_size).max(1) as f64;
+            let free_blocks: usize = s.free_blocks_per_dp.iter().sum();
+            let kv_usage = (1.0 - (free_blocks as f64 / total_blocks)).clamp(0.0, 1.0);
+            let pinned_blocks: usize = s.pinned_blocks_per_dp.iter().sum();
+            let pinned_ctxs: usize = s.pinned_contexts_per_dp.iter().sum();
             let body = format!(
                 "# TYPE glm53_active_requests gauge\nglm53_active_requests {}\n\
                  # TYPE glm53_waiting_requests gauge\nglm53_waiting_requests {}\n\
                  # TYPE glm53_prompt_tokens_total counter\nglm53_prompt_tokens_total {}\n\
                  # TYPE glm53_cached_tokens_total counter\nglm53_cached_tokens_total {}\n\
                  # TYPE glm53_decode_tokens_total counter\nglm53_decode_tokens_total {}\n\
-                 # TYPE glm53_mtp_mean_accept gauge\nglm53_mtp_mean_accept {:.4}\n",
+                 # TYPE glm53_mtp_mean_accept gauge\nglm53_mtp_mean_accept {:.4}\n\
+                 # TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{{engine=\"0\",model_name=\"{model}\"}} {}\n\
+                 # TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{{engine=\"0\",model_name=\"{model}\"}} {}\n\
+                 # TYPE vllm:kv_cache_usage_perc gauge\nvllm:kv_cache_usage_perc{{engine=\"0\",model_name=\"{model}\"}} {:.4}\n\
+                 # TYPE vllm:prefix_cache_queries_total counter\nvllm:prefix_cache_queries_total{{engine=\"0\",model_name=\"{model}\"}} {}\n\
+                 # TYPE vllm:prefix_cache_hits_total counter\nvllm:prefix_cache_hits_total{{engine=\"0\",model_name=\"{model}\"}} {}\n\
+                 # TYPE ominix:spec_avg_accept_tokens gauge\nominix:spec_avg_accept_tokens{{model_name=\"{model}\"}} {:.4}\n\
+                 # TYPE ominix:kv_preemptions_total counter\nominix:kv_preemptions_total{{model_name=\"{model}\"}} {}\n\
+                 # TYPE ominix:pinned_kv_blocks gauge\nominix:pinned_kv_blocks{{model_name=\"{model}\"}} {}\n\
+                 # TYPE ominix:pinned_contexts gauge\nominix:pinned_contexts{{model_name=\"{model}\"}} {}\n",
                 s.active_requests,
                 s.waiting_requests,
                 s.total_prompt_tokens,
                 s.total_cached_tokens,
                 s.total_decode_tokens,
-                s.mtp_mean_accept
+                s.mtp_mean_accept,
+                s.active_requests,
+                s.waiting_requests,
+                kv_usage,
+                s.prefix_cache_queries,
+                s.prefix_cache_hits,
+                s.mtp_mean_accept,
+                s.kv_preemptions,
+                pinned_blocks,
+                pinned_ctxs,
             );
             (StatusCode::OK, body).into_response()
         }
@@ -90,13 +179,38 @@ async fn handle_metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
-fn parse_sampling(body: &Value, default_max: usize, eos_ids: &[i32]) -> SamplingParams {
-    let max_tokens = body
+/// OpenAI-compatible 400 response when prompt tokens exceed `max_model_len`.
+/// Matches client context-compaction triggers (`code: "context_length_exceeded"` + standard message).
+fn context_length_exceeded_response(prompt_len: usize, max_model_len: usize) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": format!(
+                    "This model's maximum context length is {max_model_len} tokens. However, you requested {prompt_len} tokens ({prompt_len} in the messages, 0 in the completion). Please reduce the length of the messages."
+                ),
+                "type": "invalid_request_error",
+                "param": "messages",
+                "code": "context_length_exceeded"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn parse_sampling(
+    body: &Value,
+    default_max: usize,
+    max_allowed: usize,
+    eos_ids: &[i32],
+) -> SamplingParams {
+    let req_max = body
         .get("max_completion_tokens")
         .or_else(|| body.get("max_tokens"))
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .unwrap_or(default_max);
+    let max_tokens = req_max.min(max_allowed).max(1);
     let temperature = body
         .get("temperature")
         .and_then(|v| v.as_f64())
@@ -123,59 +237,253 @@ fn parse_sampling(body: &Value, default_max: usize, eos_ids: &[i32]) -> Sampling
     }
 }
 
-fn render_and_tokenize_chat(st: &AppState, body: &Value) -> Result<(Vec<i32>, bool), (StatusCode, String)> {
-    let messages = body
-        .get("messages")
-        .ok_or((StatusCode::BAD_REQUEST, "missing 'messages' field".to_string()))?;
-    let tools = body.get("tools").filter(|t| !t.is_null()).cloned();
-    let (thinking, effort, clear_thinking) = thinking_of(body);
+fn render_and_encode_prompt(
+    st: &AppState,
+    messages: &[Value],
+    tools: &Option<Value>,
+    thinking: bool,
+    effort: &Option<Value>,
+    clear_thinking: bool,
+) -> Result<(Vec<i32>, bool), Response> {
     let req = ChatRequest {
-        messages: messages.clone(),
+        messages: Value::Array(messages.to_vec()),
+        tools: tools.clone(),
+        thinking,
+        effort: effort.clone(),
+        clear_thinking,
+    };
+    let rendered = st.template.render(&req).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("template error: {e}")}})),
+        )
+            .into_response()
+    })?;
+    let ids = st.tokens.encode(&rendered.text).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("tokenize error: {e}")}})),
+        )
+            .into_response()
+    })?;
+    if ids.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "empty prompt after template rendering", "type": "invalid_request_error", "code": "invalid_request_error"}})),
+        )
+            .into_response());
+    }
+    if ids.len() >= st.max_model_len {
+        return Err(context_length_exceeded_response(ids.len(), st.max_model_len));
+    }
+    Ok((ids, rendered.started_in_think))
+}
+
+fn read_ctx_id(body: &Value) -> Option<String> {
+    body.get("ctx_id")
+        .or_else(|| body.get("context_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn read_pin_ttl_ms(body: &Value) -> Option<u64> {
+    if let Some(ms) = body.get("pin_ttl_ms").or_else(|| body.get("ttl_ms")).and_then(|v| v.as_u64()) {
+        return Some(ms.clamp(1_000, 600_000));
+    }
+    if let Some(secs) = body.get("ttl_seconds").and_then(|v| v.as_u64()) {
+        return Some((secs * 1_000).clamp(1_000, 600_000));
+    }
+    None
+}
+
+async fn resolve_oasp_messages(
+    st: &AppState,
+    body: &Value,
+) -> Result<
+    (
+        Vec<Value>,
+        Option<Value>,
+        Option<usize>,
+        Option<String>,
+        bool,
+        Option<Value>,
+        bool,
+    ),
+    (StatusCode, Value),
+> {
+    let parent_id = body
+        .get("parent_ctx_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let (
+        mut messages,
+        inherited_tools,
+        preferred_dp,
+        inherited_thinking,
+        inherited_effort,
+        inherited_clear,
+    ) = if let Some(ref pid) = parent_id {
+        match st.oasp_ctxs.write().await.get(pid) {
+            Some(p) => (
+                p.messages,
+                p.tools,
+                Some(p.dp_idx),
+                Some(p.thinking),
+                p.effort,
+                Some(p.clear_thinking),
+            ),
+            None => {
+                if let Some(arr) = body.get("messages").and_then(|v| v.as_array()) {
+                    (arr.clone(), None, None, None, None, None)
+                } else {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        json!({"error": {"code": "ctx_not_found", "message": format!("parent_ctx_id '{pid}' not found")}}),
+                    ));
+                }
+            }
+        }
+    } else if let Some(arr) = body.get("messages").and_then(|v| v.as_array()) {
+        (arr.clone(), None, None, None, None, None)
+    } else {
+        (Vec::new(), None, None, None, None, None)
+    };
+
+    if let Some(delta) = body.get("delta_messages").and_then(|v| v.as_array()) {
+        messages.extend(delta.iter().cloned());
+    }
+    if messages.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({"error": {"message": "Missing 'messages' or 'delta_messages'"}}),
+        ));
+    }
+
+    let tools = body
+        .get("tools")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .or(inherited_tools);
+
+    let has_explicit_thinking = body.get("thinking").is_some()
+        || body.get("thinking_mode").is_some()
+        || body.get("enable_thinking").is_some()
+        || body.get("reasoning_effort").is_some()
+        || body.get("chat_template_kwargs").is_some();
+
+    let (thinking, effort, clear_thinking) = if has_explicit_thinking {
+        thinking_of(body)
+    } else if let Some(t) = inherited_thinking {
+        (t, inherited_effort, inherited_clear.unwrap_or(false))
+    } else {
+        thinking_of(body)
+    };
+
+    Ok((
+        messages,
         tools,
+        preferred_dp,
+        parent_id,
         thinking,
         effort,
         clear_thinking,
-    };
-    let rendered = st
-        .template
-        .render(&req)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("template error: {e}")))?;
-    let ids = st
-        .tokens
-        .encode(&rendered.text)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenize error: {e}")))?;
-    Ok((ids, rendered.started_in_think))
+    ))
+}
+
+fn encode_tool_call_deltas(
+    deltas: Vec<StreamToolCallDelta>,
+    acc: Option<&mut Vec<(String, String, String)>>,
+    has_any_tc: &mut bool,
+) -> Vec<Value> {
+    let mut acc = acc;
+    deltas
+        .into_iter()
+        .map(|td| {
+            *has_any_tc = true;
+            if let Some(ref mut list) = acc {
+                while list.len() <= td.index {
+                    list.push((String::new(), String::new(), String::new()));
+                }
+                if let Some(ref id) = td.id {
+                    list[td.index].0 = id.clone();
+                }
+                if let Some(ref name) = td.name {
+                    list[td.index].1 = name.clone();
+                }
+                list[td.index].2.push_str(&td.arguments_delta);
+            }
+            let mut fn_obj = serde_json::Map::new();
+            if let Some(name) = td.name {
+                fn_obj.insert("name".into(), json!(name));
+            }
+            fn_obj.insert("arguments".into(), json!(td.arguments_delta));
+            let mut tc_obj = serde_json::Map::new();
+            tc_obj.insert("index".into(), json!(td.index));
+            if let Some(id) = td.id {
+                tc_obj.insert("id".into(), json!(id));
+                tc_obj.insert("type".into(), json!("function"));
+            }
+            tc_obj.insert("function".into(), Value::Object(fn_obj));
+            Value::Object(tc_obj)
+        })
+        .collect()
 }
 
 async fn handle_chat_completions(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    handle_chat_inner(st, body, None).await
-}
-
-async fn handle_chat_inner(
-    st: Arc<AppState>,
-    body: Value,
-    oasp_pin_ctx: Option<(String, Duration)>,
-) -> Response {
-    let (prompt_ids, started_in_think) = match render_and_tokenize_chat(&st, &body) {
-        Ok(v) => v,
-        Err((code, msg)) => return (code, Json(json!({"error": {"message": msg}}))).into_response(),
+    let Some(messages) = body.get("messages").and_then(|v| v.as_array()).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "missing 'messages' field"}})),
+        )
+            .into_response();
     };
+    let tools = body.get("tools").filter(|t| !t.is_null()).cloned();
+    let (thinking, effort, clear_thinking) = thinking_of(&body);
+    let (prompt_ids, started_in_think) = match render_and_encode_prompt(
+        &st,
+        &messages,
+        &tools,
+        thinking,
+        &effort,
+        clear_thinking,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let has_tools = tools
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let schemas = extract_tool_schema_types(tools.as_ref());
     let stream_flag = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let sampling = parse_sampling(&body, st.default_max_tokens, &st.tokens.eos_ids);
+    let max_allowed = st.max_model_len.saturating_sub(prompt_ids.len()).max(1);
+    let sampling = parse_sampling(&body, st.default_max_tokens, max_allowed, &st.tokens.eos_ids);
     let req_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let created = unix_now();
-    let model = st.model_name.clone();
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&st.model_name)
+        .to_string();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     if let Err(e) = st.scheduler.enqueue(GenerateRequest {
         prompt_tokens: prompt_ids,
         sampling,
         stream_tx: tx,
-        oasp_pin_ctx,
+        oasp_pin_ctx: None,
         warm_only: false,
+        preferred_dp: None,
+        unpin_ctx_id: None,
+        warm_all_dp: false,
     }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -189,11 +497,20 @@ async fn handle_chat_inner(
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
         tokio::spawn(async move {
             let mut detok = Detok::default();
-            let mut parser = StreamThinkToolParser::new(started_in_think);
+            let mut parser = StreamThinkToolParser::with_tools(started_in_think, has_tools, schemas);
             let mut sent_role = false;
-            let mut tc_counter = 0usize;
+            let mut has_any_tc = false;
+            let mut reasoning_tokens = 0usize;
 
-            while let Some(ev) = rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
                 match ev {
                     StreamEvent::Token { token_id, .. } => {
                         let piece = detok.push(&st_c.tokens, token_id);
@@ -201,10 +518,10 @@ async fn handle_chat_inner(
                             continue;
                         }
                         let delta = parser.push(&piece);
-                        if delta.reasoning_delta.is_some()
-                            || delta.content_delta.is_some()
-                            || !delta.finished_tool_calls.is_empty()
-                        {
+                        if delta.reasoning_delta.is_some() {
+                            reasoning_tokens += 1;
+                        }
+                        if !delta.is_empty() {
                             let mut d_obj = serde_json::Map::new();
                             if !sent_role {
                                 d_obj.insert("role".into(), json!("assistant"));
@@ -216,21 +533,12 @@ async fn handle_chat_inner(
                             if let Some(c) = delta.content_delta {
                                 d_obj.insert("content".into(), json!(c));
                             }
-                            if !delta.finished_tool_calls.is_empty() {
-                                let tcs: Vec<Value> = delta
-                                    .finished_tool_calls
-                                    .into_iter()
-                                    .map(|tc| {
-                                        let idx = tc_counter;
-                                        tc_counter += 1;
-                                        json!({
-                                            "index": idx,
-                                            "id": tc.id,
-                                            "type": "function",
-                                            "function": { "name": tc.name, "arguments": tc.arguments }
-                                        })
-                                    })
-                                    .collect();
+                            if !delta.tool_call_deltas.is_empty() {
+                                let tcs = encode_tool_call_deltas(
+                                    delta.tool_call_deltas,
+                                    None,
+                                    &mut has_any_tc,
+                                );
                                 d_obj.insert("tool_calls".into(), Value::Array(tcs));
                             }
                             let chunk = json!({
@@ -256,6 +564,7 @@ async fn handle_chat_inner(
                         completion_tokens,
                         ttft_ms,
                         total_ms,
+                        ..
                     } => {
                         let tail = detok.flush(&st_c.tokens);
                         let mut d = if !tail.is_empty() {
@@ -270,11 +579,8 @@ async fn handle_chat_inner(
                         if let Some(c) = d2.content_delta {
                             d.content_delta.get_or_insert_with(String::new).push_str(&c);
                         }
-                        d.finished_tool_calls.extend(d2.finished_tool_calls);
-                        if d.reasoning_delta.is_some()
-                            || d.content_delta.is_some()
-                            || !d.finished_tool_calls.is_empty()
-                        {
+                        d.tool_call_deltas.extend(d2.tool_call_deltas);
+                        if !d.is_empty() {
                             let mut d_obj = serde_json::Map::new();
                             if !sent_role {
                                 d_obj.insert("role".into(), json!("assistant"));
@@ -285,21 +591,12 @@ async fn handle_chat_inner(
                             if let Some(c) = d.content_delta {
                                 d_obj.insert("content".into(), json!(c));
                             }
-                            if !d.finished_tool_calls.is_empty() {
-                                let tcs: Vec<Value> = d
-                                    .finished_tool_calls
-                                    .into_iter()
-                                    .map(|tc| {
-                                        let idx = tc_counter;
-                                        tc_counter += 1;
-                                        json!({
-                                            "index": idx,
-                                            "id": tc.id,
-                                            "type": "function",
-                                            "function": { "name": tc.name, "arguments": tc.arguments }
-                                        })
-                                    })
-                                    .collect();
+                            if !d.tool_call_deltas.is_empty() {
+                                let tcs = encode_tool_call_deltas(
+                                    d.tool_call_deltas,
+                                    None,
+                                    &mut has_any_tc,
+                                );
                                 d_obj.insert("tool_calls".into(), Value::Array(tcs));
                             }
                             let chunk = json!({
@@ -312,7 +609,7 @@ async fn handle_chat_inner(
                             let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
                         }
 
-                        let final_reason = if tc_counter > 0 && finish_reason == "stop" {
+                        let final_reason = if has_any_tc && finish_reason == "stop" {
                             "tool_calls".to_string()
                         } else {
                             finish_reason
@@ -328,6 +625,7 @@ async fn handle_chat_inner(
                                 "completion_tokens": completion_tokens,
                                 "total_tokens": prompt_tokens + completion_tokens,
                                 "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                                 "ttft_ms": ttft_ms,
                                 "total_ms": total_ms
                             }
@@ -339,6 +637,7 @@ async fn handle_chat_inner(
                     StreamEvent::Error(msg) => {
                         let err_chunk = json!({"error": {"message": msg}});
                         let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                         break;
                     }
                 }
@@ -367,6 +666,7 @@ async fn handle_chat_inner(
                     completion_tokens: comp,
                     ttft_ms: tt,
                     total_ms: tm,
+                    ..
                 } => {
                     finish_reason = fr;
                     prompt_tokens = pt;
@@ -387,7 +687,12 @@ async fn handle_chat_inner(
         }
 
         let raw_text = st.tokens.decode(&gen_ids);
-        let parsed = parse_assistant_output(&raw_text, started_in_think);
+        let parsed = parse_assistant_output_with_tools(
+            &raw_text,
+            started_in_think,
+            has_tools,
+            if schemas.is_empty() { None } else { Some(&schemas) },
+        );
         let mut msg = serde_json::Map::new();
         msg.insert("role".into(), json!("assistant"));
         msg.insert("content".into(), json!(parsed.content));
@@ -441,13 +746,29 @@ async fn handle_completions(
 ) -> Response {
     let prompt_str = match body.get("prompt").and_then(|v| v.as_str()) {
         Some(s) => s,
-        None => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "missing 'prompt'"}}))).into_response(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "missing 'prompt'"}})),
+            )
+                .into_response()
+        }
     };
     let prompt_ids = match st.tokens.encode(prompt_str) {
         Ok(ids) => ids,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": e}})),
+            )
+                .into_response()
+        }
     };
-    let sampling = parse_sampling(&body, st.default_max_tokens, &st.tokens.eos_ids);
+    if prompt_ids.len() >= st.max_model_len {
+        return context_length_exceeded_response(prompt_ids.len(), st.max_model_len);
+    }
+    let max_allowed = st.max_model_len.saturating_sub(prompt_ids.len()).max(1);
+    let sampling = parse_sampling(&body, st.default_max_tokens, max_allowed, &st.tokens.eos_ids);
     let (tx, mut rx) = mpsc::unbounded_channel();
     if let Err(e) = st.scheduler.enqueue(GenerateRequest {
         prompt_tokens: prompt_ids,
@@ -455,8 +776,15 @@ async fn handle_completions(
         stream_tx: tx,
         oasp_pin_ctx: None,
         warm_only: false,
+        preferred_dp: None,
+        unpin_ctx_id: None,
+        warm_all_dp: false,
     }) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": e.to_string()}}))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response();
     }
 
     let mut gen_ids = Vec::new();
@@ -469,7 +797,15 @@ async fn handle_completions(
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::Token { token_id, .. } => gen_ids.push(token_id),
-            StreamEvent::Done { finish_reason: fr, prompt_tokens: pt, cached_tokens: ct, completion_tokens: cp, ttft_ms: tt, total_ms: tm } => {
+            StreamEvent::Done {
+                finish_reason: fr,
+                prompt_tokens: pt,
+                cached_tokens: ct,
+                completion_tokens: cp,
+                ttft_ms: tt,
+                total_ms: tm,
+                ..
+            } => {
                 finish_reason = fr;
                 prompt_tokens = pt;
                 cached_tokens = ct;
@@ -479,7 +815,11 @@ async fn handle_completions(
                 break;
             }
             StreamEvent::Error(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": e}}))).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": {"message": e}})),
+                )
+                    .into_response();
             }
         }
     }
@@ -503,97 +843,229 @@ async fn handle_completions(
 }
 
 // =============================================================================
-// Native OASP Endpoints (`/v1/oasp/{warm,pin,unpin,chat,kv/stats}`)
+// Native Engine-Level OASP Endpoints (`/v1/oasp/{warm,pin,unpin,chat,kv/stats}`)
 // =============================================================================
 
 async fn handle_oasp_warm(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let prompt_ids = if body.get("messages").is_some() {
-        match render_and_tokenize_chat(&st, &body) {
-            Ok((ids, _)) => ids,
-            Err((c, m)) => return (c, Json(json!({"error": m}))).into_response(),
-        }
-    } else if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
-        match st.tokens.encode(p) {
-            Ok(ids) => ids,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
-        }
-    } else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing 'messages' or 'prompt'"}))).into_response();
-    };
+    let ctx_id = read_ctx_id(&body).unwrap_or_else(|| format!("octx_{}", uuid::Uuid::new_v4().simple()));
+    let pin_ttl_ms = read_pin_ttl_ms(&body);
+    let is_async = body.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
+    let warm_all_dp = body
+        .get("all_dp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| body.get("context_id").is_some() && body.get("ctx_id").is_none());
 
-    let pin_ctx = body.get("context_id").and_then(|v| v.as_str()).map(|cid| {
-        let ttl_s = body.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(600);
-        (cid.to_string(), Duration::from_secs(ttl_s))
-    });
+    let (messages, tools, preferred_dp, thinking, effort, clear_thinking, prompt_ids) =
+        if body.get("messages").is_some()
+            || body.get("delta_messages").is_some()
+            || body.get("parent_ctx_id").is_some()
+        {
+            let (msgs, tools, pref_dp, _pid, thinking, effort, clear) =
+                match resolve_oasp_messages(&st, &body).await {
+                    Ok(v) => v,
+                    Err((status, err)) => return (status, Json(err)).into_response(),
+                };
+            let (ids, _) = match render_and_encode_prompt(&st, &msgs, &tools, thinking, &effort, clear) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            (msgs, tools, pref_dp, thinking, effort, clear, ids)
+        } else if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
+            let ids = match st.tokens.encode(p) {
+                Ok(ids) => ids,
+                Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
+            };
+            if ids.len() >= st.max_model_len {
+                return context_length_exceeded_response(ids.len(), st.max_model_len);
+            }
+            (Vec::new(), None, None, true, None, false, ids)
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": "missing 'messages', 'delta_messages', or 'prompt'"}})),
+            )
+                .into_response();
+        };
+
+    let stored_ids = prompt_ids.clone();
+    let pin_ctx = pin_ttl_ms.map(|ms| (ctx_id.clone(), Duration::from_millis(ms)));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sampling = SamplingParams::default();
     sampling.max_tokens = 0;
+
     if let Err(e) = st.scheduler.enqueue(GenerateRequest {
         prompt_tokens: prompt_ids,
         sampling,
         stream_tx: tx,
-        oasp_pin_ctx: pin_ctx.clone(),
+        oasp_pin_ctx: pin_ctx,
         warm_only: true,
+        preferred_dp,
+        unpin_ctx_id: None,
+        warm_all_dp,
     }) {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": e.to_string()}))).into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": {"message": e.to_string()}})),
+        )
+            .into_response();
     }
+
+    if is_async {
+        let prompt_len_out = stored_ids.len();
+        let st_c = Arc::clone(&st);
+        let cid_c = ctx_id.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let StreamEvent::Done { dp_idx, .. } = ev {
+                    if !messages.is_empty() {
+                        st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
+                            ctx_id: cid_c,
+                            dp_idx,
+                            messages,
+                            tools,
+                            thinking,
+                            effort,
+                            clear_thinking,
+                            token_ids: stored_ids,
+                            last_used_ms: unix_ms(),
+                        });
+                    }
+                    break;
+                }
+            }
+        });
+        return Json(json!({
+            "ok": true,
+            "status": "warmed",
+            "ctx_id": ctx_id,
+            "context_id": ctx_id,
+            "async": true,
+            "prompt_tokens": prompt_len_out
+        }))
+        .into_response();
+    }
+
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Done { prompt_tokens, cached_tokens, total_ms, .. } => {
+            StreamEvent::Done {
+                prompt_tokens,
+                cached_tokens,
+                total_ms,
+                dp_idx,
+                ..
+            } => {
+                if !messages.is_empty() {
+                    st.oasp_ctxs.write().await.insert(StoredEngineCtx {
+                        ctx_id: ctx_id.clone(),
+                        dp_idx,
+                        messages,
+                        tools,
+                        thinking,
+                        effort,
+                        clear_thinking,
+                        token_ids: stored_ids,
+                        last_used_ms: unix_ms(),
+                    });
+                }
                 return Json(json!({
+                    "ok": true,
                     "status": "warmed",
+                    "ctx_id": ctx_id,
+                    "context_id": ctx_id,
+                    "dp_idx": dp_idx,
                     "prompt_tokens": prompt_tokens,
                     "cached_tokens": cached_tokens,
-                    "pinned": pin_ctx.is_some(),
-                    "context_id": pin_ctx.map(|(c, _)| c),
+                    "pinned": pin_ttl_ms.is_some(),
                     "warm_ms": total_ms
                 }))
                 .into_response();
             }
             StreamEvent::Error(e) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": {"message": e}})),
+                )
+                    .into_response();
             }
             _ => {}
         }
     }
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "warm stream closed"}))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"ok": false, "error": {"message": "warm stream closed"}})),
+    )
+        .into_response()
 }
 
 async fn handle_oasp_pin(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(ctx_id) = body.get("context_id").and_then(|v| v.as_str()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing 'context_id'"}))).into_response();
+    let Some(ctx_id) = read_ctx_id(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "missing 'ctx_id'"}})),
+        )
+            .into_response();
     };
-    let ttl_s = body.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(600);
-    let prompt_ids = if body.get("messages").is_some() {
-        match render_and_tokenize_chat(&st, &body) {
-            Ok((ids, _)) => ids,
-            Err((c, m)) => return (c, Json(json!({"error": m}))).into_response(),
+    let ttl_ms = read_pin_ttl_ms(&body).unwrap_or(60_000);
+    let ttl = Duration::from_millis(ttl_ms);
+
+    let (token_ids, preferred_dp) = if body.get("messages").is_some() {
+        let Some(messages) = body.get("messages").and_then(|v| v.as_array()).cloned() else {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": "invalid 'messages'"}}))).into_response();
+        };
+        let tools = body.get("tools").filter(|t| !t.is_null()).cloned();
+        let (thinking, effort, clear) = thinking_of(&body);
+        match render_and_encode_prompt(&st, &messages, &tools, thinking, &effort, clear) {
+            Ok((ids, _)) => (ids, None),
+            Err(resp) => return resp,
         }
     } else if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
         match st.tokens.encode(p) {
-            Ok(ids) => ids,
-            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+            Ok(ids) => (ids, None),
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": e}}))).into_response(),
         }
     } else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing 'messages' or 'prompt'"}))).into_response();
+        let stored = st.oasp_ctxs.write().await.get(&ctx_id);
+        match stored {
+            Some(ctx) => (ctx.token_ids, Some(ctx.dp_idx)),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"ok": false, "error": {"code": "ctx_not_found", "message": format!("ctx_id '{ctx_id}' not found")}})),
+                )
+                    .into_response();
+            }
+        }
     };
-    match st.scheduler.pin_prefix(ctx_id.to_string(), prompt_ids, Duration::from_secs(ttl_s)).await {
-        Ok((dp_rank, pinned_tokens, pinned_blocks)) => Json(json!({
+
+    match st
+        .scheduler
+        .pin_prefix_on_dp(ctx_id.clone(), token_ids, preferred_dp, ttl)
+        .await
+    {
+        Ok((dp_idx, pinned_tokens, pinned_blocks)) => Json(json!({
+            "ok": pinned_blocks > 0,
             "status": "pinned",
+            "ctx_id": ctx_id,
             "context_id": ctx_id,
-            "dp_rank": dp_rank,
+            "dp_idx": dp_idx,
+            "dp_rank": dp_idx,
             "pinned_tokens": pinned_tokens,
             "pinned_blocks": pinned_blocks,
-            "ttl_seconds": ttl_s
+            "ttl_ms": ttl_ms,
+            "ttl_seconds": ttl_ms / 1000
         }))
         .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": {"message": e.to_string()}})),
+        )
+            .into_response(),
     }
 }
 
@@ -601,12 +1073,37 @@ async fn handle_oasp_unpin(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(ctx_id) = body.get("context_id").and_then(|v| v.as_str()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "missing 'context_id'"}))).into_response();
+    let Some(ctx_id) = read_ctx_id(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "missing 'ctx_id'"}})),
+        )
+            .into_response();
     };
-    match st.scheduler.unpin_prefix(ctx_id.to_string()).await {
-        Ok(released) => Json(json!({"status": "ok", "context_id": ctx_id, "released": released})).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    let drop_ctx = body.get("drop").and_then(|v| v.as_bool()).unwrap_or(false);
+    match st.scheduler.unpin_prefix(ctx_id.clone()).await {
+        Ok(unpinned) => {
+            let dropped = if drop_ctx {
+                st.oasp_ctxs.write().await.remove(&ctx_id)
+            } else {
+                false
+            };
+            Json(json!({
+                "ok": true,
+                "status": "ok",
+                "ctx_id": ctx_id,
+                "context_id": ctx_id,
+                "unpinned": unpinned,
+                "released": unpinned,
+                "dropped": dropped
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": {"message": e.to_string()}})),
+        )
+            .into_response(),
     }
 }
 
@@ -614,41 +1111,530 @@ async fn handle_oasp_chat(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Response {
-    let pin_ctx = body.get("context_id").and_then(|v| v.as_str()).map(|cid| {
-        let ttl_s = body.get("ttl_seconds").and_then(|v| v.as_u64()).unwrap_or(600);
-        (cid.to_string(), Duration::from_secs(ttl_s))
-    });
-    handle_chat_inner(st, body, pin_ctx).await
+    let (messages, tools, preferred_dp, parent_id, thinking, effort, clear_thinking) =
+        match resolve_oasp_messages(&st, &body).await {
+            Ok(v) => v,
+            Err((status, err)) => return (status, Json(err)).into_response(),
+        };
+
+    let (prompt_ids, started_in_think) = match render_and_encode_prompt(
+        &st,
+        &messages,
+        &tools,
+        thinking,
+        &effort,
+        clear_thinking,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let has_tools = tools
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let schemas = extract_tool_schema_types(tools.as_ref());
+    let max_allowed = st.max_model_len.saturating_sub(prompt_ids.len()).max(1);
+    let sampling = parse_sampling(&body, st.default_max_tokens, max_allowed, &st.tokens.eos_ids);
+    let stream_flag = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| body.get("ctx_id").is_some());
+    let include_usage = body
+        .get("stream_options")
+        .and_then(|v| v.get("include_usage"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let out_ctx_id =
+        read_ctx_id(&body).unwrap_or_else(|| format!("octx_{}", uuid::Uuid::new_v4().simple()));
+    let explicit_pin_ttl = read_pin_ttl_ms(&body);
+    let tool_wait_pin_ttl = body
+        .get("pin_on_tool_calls_ttl_ms")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1_000, 600_000));
+    let sched_pin_ttl = explicit_pin_ttl.or(tool_wait_pin_ttl);
+
+    let base_prompt_ids = prompt_ids.clone();
+    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    if let Err(e) = st.scheduler.enqueue(GenerateRequest {
+        prompt_tokens: prompt_ids,
+        sampling,
+        stream_tx: tx,
+        oasp_pin_ctx: sched_pin_ttl.map(|ms| (out_ctx_id.clone(), Duration::from_millis(ms))),
+        warm_only: false,
+        preferred_dp,
+        unpin_ctx_id: parent_id,
+        warm_all_dp: false,
+    }) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response();
+    }
+
+    let req_id = format!("oaspcmpl-{}", uuid::Uuid::new_v4().simple());
+    let created = unix_now();
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&st.model_name)
+        .to_string();
+
+    if stream_flag {
+        let st_c = Arc::clone(&st);
+        let ctx_id_hdr = out_ctx_id.clone();
+        let (sse_tx, sse_rx) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+        tokio::spawn(async move {
+            let mut detok = Detok::default();
+            let mut parser = StreamThinkToolParser::with_tools(started_in_think, has_tools, schemas);
+            let mut sent_role = false;
+            let mut has_any_tc = false;
+            let mut reasoning_tokens = 0usize;
+            let mut acc_reasoning = String::new();
+            let mut acc_visible = String::new();
+            let mut acc_tool_calls: Vec<(String, String, String)> = Vec::new();
+            let mut gen_ids: Vec<i32> = Vec::new();
+
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = sse_tx.closed() => break,
+                    maybe = rx.recv() => match maybe {
+                        Some(ev) => ev,
+                        None => break,
+                    }
+                };
+                match ev {
+                    StreamEvent::Token { token_id, .. } => {
+                        gen_ids.push(token_id);
+                        let piece = detok.push(&st_c.tokens, token_id);
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let delta = parser.push(&piece);
+                        if let Some(ref r) = delta.reasoning_delta {
+                            reasoning_tokens += 1;
+                            acc_reasoning.push_str(r);
+                        }
+                        if let Some(ref c) = delta.content_delta {
+                            acc_visible.push_str(c);
+                        }
+                        if !delta.is_empty() {
+                            let mut d_obj = serde_json::Map::new();
+                            if !sent_role {
+                                d_obj.insert("role".into(), json!("assistant"));
+                                sent_role = true;
+                            }
+                            if let Some(r) = delta.reasoning_delta {
+                                d_obj.insert("reasoning_content".into(), json!(r));
+                            }
+                            if let Some(c) = delta.content_delta {
+                                d_obj.insert("content".into(), json!(c));
+                            }
+                            if !delta.tool_call_deltas.is_empty() {
+                                let tcs = encode_tool_call_deltas(
+                                    delta.tool_call_deltas,
+                                    Some(&mut acc_tool_calls),
+                                    &mut has_any_tc,
+                                );
+                                d_obj.insert("tool_calls".into(), Value::Array(tcs));
+                            }
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": Value::Object(d_obj),
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            if sse_tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    StreamEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        cached_tokens,
+                        completion_tokens,
+                        ttft_ms,
+                        total_ms,
+                        dp_idx,
+                    } => {
+                        let tail = detok.flush(&st_c.tokens);
+                        let mut d = if !tail.is_empty() {
+                            parser.push(&tail)
+                        } else {
+                            Default::default()
+                        };
+                        let d2 = parser.flush();
+                        if let Some(r) = d2.reasoning_delta {
+                            d.reasoning_delta.get_or_insert_with(String::new).push_str(&r);
+                        }
+                        if let Some(c) = d2.content_delta {
+                            d.content_delta.get_or_insert_with(String::new).push_str(&c);
+                        }
+                        d.tool_call_deltas.extend(d2.tool_call_deltas);
+                        if let Some(ref r) = d.reasoning_delta {
+                            acc_reasoning.push_str(r);
+                        }
+                        if let Some(ref c) = d.content_delta {
+                            acc_visible.push_str(c);
+                        }
+                        if !d.is_empty() {
+                            let mut d_obj = serde_json::Map::new();
+                            if !sent_role {
+                                d_obj.insert("role".into(), json!("assistant"));
+                            }
+                            if let Some(r) = d.reasoning_delta {
+                                d_obj.insert("reasoning_content".into(), json!(r));
+                            }
+                            if let Some(c) = d.content_delta {
+                                d_obj.insert("content".into(), json!(c));
+                            }
+                            if !d.tool_call_deltas.is_empty() {
+                                let tcs = encode_tool_call_deltas(
+                                    d.tool_call_deltas,
+                                    Some(&mut acc_tool_calls),
+                                    &mut has_any_tc,
+                                );
+                                d_obj.insert("tool_calls".into(), Value::Array(tcs));
+                            }
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [{"index": 0, "delta": Value::Object(d_obj), "finish_reason": Value::Null}]
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(chunk.to_string())));
+                        }
+
+                        let final_tool_calls: Vec<Value> = acc_tool_calls
+                            .into_iter()
+                            .filter(|(_, name, _)| !name.is_empty())
+                            .map(|(id, name, args)| {
+                                json!({
+                                    "id": id,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": args }
+                                })
+                            })
+                            .collect();
+
+                        let final_reason = if has_any_tc && finish_reason == "stop" {
+                            "tool_calls".to_string()
+                        } else {
+                            finish_reason
+                        };
+
+                        // If speculatively pinned for `tool_calls` only, unpin immediately on final EndTurn!
+                        let kept_pinned = if explicit_pin_ttl.is_some() {
+                            true
+                        } else if tool_wait_pin_ttl.is_some() {
+                            if final_reason == "tool_calls" {
+                                true
+                            } else {
+                                let _ = st_c.scheduler.unpin_prefix(out_ctx_id.clone()).await;
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                        // Persist engine-side context for zero-retransmission delta continuation on next turn
+                        let mut saved_messages = messages;
+                        let mut assistant_msg = json!({
+                            "role": "assistant",
+                            "content": if acc_visible.is_empty() && !final_tool_calls.is_empty() {
+                                Value::Null
+                            } else {
+                                Value::String(acc_visible)
+                            }
+                        });
+                        if !acc_reasoning.is_empty() {
+                            assistant_msg["reasoning_content"] = Value::String(acc_reasoning);
+                        }
+                        if !final_tool_calls.is_empty() {
+                            assistant_msg["tool_calls"] = Value::Array(final_tool_calls);
+                        }
+                        saved_messages.push(assistant_msg);
+
+                        let mut all_ids = base_prompt_ids;
+                        all_ids.extend_from_slice(&gen_ids);
+                        st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
+                            ctx_id: out_ctx_id.clone(),
+                            dp_idx,
+                            messages: saved_messages,
+                            tools,
+                            thinking,
+                            effort,
+                            clear_thinking,
+                            token_ids: all_ids,
+                            last_used_ms: unix_ms(),
+                        });
+
+                        let final_chunk = json!({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_reason}]
+                        });
+                        let _ = sse_tx.send(Ok(Event::default().data(final_chunk.to_string())));
+
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                    "total_tokens": prompt_tokens + completion_tokens,
+                                    "prompt_tokens_details": {"cached_tokens": cached_tokens},
+                                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                                    "ttft_ms": ttft_ms,
+                                    "total_ms": total_ms
+                                },
+                                "ominix_ctx": {
+                                    "ctx_id": out_ctx_id,
+                                    "dp_idx": dp_idx,
+                                    "pinned": kept_pinned
+                                }
+                            });
+                            let _ = sse_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
+                        }
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                    StreamEvent::Error(msg) => {
+                        let err_chunk = json!({"error": {"message": msg}});
+                        let _ = sse_tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut resp = Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(sse_rx))
+            .keep_alive(KeepAlive::default())
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&ctx_id_hdr) {
+            resp.headers_mut().insert("x-ominix-ctx-id", hv);
+        }
+        resp
+    } else {
+        let mut gen_ids = Vec::new();
+        let mut finish_reason = "stop".to_string();
+        let mut prompt_tokens = 0usize;
+        let mut cached_tokens = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut ttft_ms = 0.0f64;
+        let mut total_ms = 0.0f64;
+        let mut dp_idx_out = 0usize;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Token { token_id, .. } => gen_ids.push(token_id),
+                StreamEvent::Done {
+                    finish_reason: fr,
+                    prompt_tokens: pt,
+                    cached_tokens: ct,
+                    completion_tokens: comp,
+                    ttft_ms: tt,
+                    total_ms: tm,
+                    dp_idx,
+                } => {
+                    finish_reason = fr;
+                    prompt_tokens = pt;
+                    cached_tokens = ct;
+                    completion_tokens = comp;
+                    ttft_ms = tt;
+                    total_ms = tm;
+                    dp_idx_out = dp_idx;
+                    break;
+                }
+                StreamEvent::Error(msg) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": {"message": msg}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+
+        let raw_text = st.tokens.decode(&gen_ids);
+        let parsed = parse_assistant_output_with_tools(
+            &raw_text,
+            started_in_think,
+            has_tools,
+            if schemas.is_empty() { None } else { Some(&schemas) },
+        );
+        let mut msg = serde_json::Map::new();
+        msg.insert("role".into(), json!("assistant"));
+        msg.insert("content".into(), json!(parsed.content));
+        if let Some(ref r) = parsed.reasoning_content {
+            msg.insert("reasoning_content".into(), json!(r));
+        }
+        let mut saved_tcs = Vec::new();
+        if !parsed.tool_calls.is_empty() {
+            if finish_reason == "stop" {
+                finish_reason = "tool_calls".to_string();
+            }
+            for tc in parsed.tool_calls {
+                saved_tcs.push(json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments }
+                }));
+            }
+            msg.insert("tool_calls".into(), Value::Array(saved_tcs.clone()));
+        }
+
+        let kept_pinned = if explicit_pin_ttl.is_some() {
+            true
+        } else if tool_wait_pin_ttl.is_some() {
+            if finish_reason == "tool_calls" {
+                true
+            } else {
+                let _ = st.scheduler.unpin_prefix(out_ctx_id.clone()).await;
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut saved_messages = messages;
+        saved_messages.push(Value::Object(msg.clone()));
+        let mut all_ids = base_prompt_ids;
+        all_ids.extend_from_slice(&gen_ids);
+        st.oasp_ctxs.write().await.insert(StoredEngineCtx {
+            ctx_id: out_ctx_id.clone(),
+            dp_idx: dp_idx_out,
+            messages: saved_messages,
+            tools,
+            thinking,
+            effort,
+            clear_thinking,
+            token_ids: all_ids,
+            last_used_ms: unix_ms(),
+        });
+
+        let mut resp = Json(json!({
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": Value::Object(msg),
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "prompt_tokens_details": { "cached_tokens": cached_tokens },
+                "ttft_ms": ttft_ms,
+                "total_ms": total_ms
+            },
+            "ominix_ctx": {
+                "ctx_id": out_ctx_id,
+                "dp_idx": dp_idx_out,
+                "pinned": kept_pinned
+            }
+        }))
+        .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&out_ctx_id) {
+            resp.headers_mut().insert("x-ominix-ctx-id", hv);
+        }
+        resp
+    }
 }
 
 async fn handle_oasp_kv_stats(State(st): State<Arc<AppState>>) -> Response {
+    let stored_contexts = st.oasp_ctxs.read().await.entries.len();
     match st.scheduler.stats().await {
-        Ok(s) => Json(json!({
-            "engine": "glm53-ascend",
-            "mode": s.mode,
-            "dp_size": s.dp_size,
-            "block_size": s.block_size,
-            "total_blocks_per_dp": s.total_blocks_per_dp,
-            "free_blocks_per_dp": s.free_blocks_per_dp,
-            "apc_blocks_per_dp": s.apc_blocks_per_dp,
-            "pinned_blocks_per_dp": s.pinned_blocks_per_dp,
-            "pinned_contexts_per_dp": s.pinned_contexts_per_dp,
-            "prefix_cache_queries": s.prefix_cache_queries,
-            "prefix_cache_hits": s.prefix_cache_hits,
-            "active_requests": s.active_requests,
-            "waiting_requests": s.waiting_requests,
-            "total_prompt_tokens": s.total_prompt_tokens,
-            "total_cached_tokens": s.total_cached_tokens,
-            "total_decode_tokens": s.total_decode_tokens,
-            "mtp": {
-                "enabled": s.mtp_enabled,
-                "spec_k": s.mtp_spec_k,
-                "steps": s.mtp_steps,
-                "accepted_tokens": s.mtp_accepted_tokens,
-                "mean_accept_per_step": s.mtp_mean_accept
-            }
-        }))
-        .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(s) => {
+            let replicas: Vec<Value> = (0..s.dp_size)
+                .map(|di| {
+                    json!({
+                        "dp_idx": di,
+                        "total_blocks": s.total_blocks_per_dp,
+                        "free_blocks": s.free_blocks_per_dp[di],
+                        "apc_blocks": s.apc_blocks_per_dp[di],
+                        "pinned_blocks": s.pinned_blocks_per_dp[di],
+                        "pinned_contexts": s.pinned_contexts_per_dp[di]
+                    })
+                })
+                .collect();
+            Json(json!({
+                "engine": "glm53-ascend",
+                "oasp_native": true,
+                "mode": s.mode,
+                "dp_size": s.dp_size,
+                "block_size": s.block_size,
+                "total_blocks_per_dp": s.total_blocks_per_dp,
+                "max_model_len": s.max_model_len,
+                "stored_contexts": stored_contexts,
+                "free_blocks_per_dp": s.free_blocks_per_dp,
+                "apc_blocks_per_dp": s.apc_blocks_per_dp,
+                "pinned_blocks_per_dp": s.pinned_blocks_per_dp,
+                "pinned_contexts_per_dp": s.pinned_contexts_per_dp,
+                "replicas": replicas,
+                "prefix_cache_queries": s.prefix_cache_queries,
+                "prefix_cache_hits": s.prefix_cache_hits,
+                "active_requests": s.active_requests,
+                "waiting_requests": s.waiting_requests,
+                "total_prompt_tokens": s.total_prompt_tokens,
+                "total_cached_tokens": s.total_cached_tokens,
+                "total_decode_tokens": s.total_decode_tokens,
+                "kv_preemptions": s.kv_preemptions,
+                "mtp": {
+                    "enabled": s.mtp_enabled,
+                    "spec_k": s.mtp_spec_k,
+                    "steps": s.mtp_steps,
+                    "accepted_tokens": s.mtp_accepted_tokens,
+                    "mean_accept_per_step": s.mtp_mean_accept
+                }
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn context_length_exceeded_has_openai_standard_code() {
+        let resp = context_length_exceeded_response(95_000, 93_568);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let msg = body["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("maximum context length is 93568 tokens"));
     }
 }

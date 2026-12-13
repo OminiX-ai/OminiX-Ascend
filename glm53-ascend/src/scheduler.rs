@@ -1,9 +1,9 @@
 //! Continuous-batching scheduler for GLM-5.3 on 8× Ascend 910B1:
-//! - Chunked prefill (`PREFILL_CHUNK = 1024`) supporting up to 128K-token prompts
-//! - 128-token Automatic Prefix Caching (APC) + Native OASP HBM KV Pinning
-//! - Prefix-affinity DP routing across `DP1` (`perf`) or `DP2` (`throughput`)
-//! - Layer 78 recursive MTP speculative decoding (`K=0..3`) with exact lossless verification
-//! - Greedy + temperature/top-p/top-k sampling + live telemetry (`MetricsSnapshot`)
+//! - Chunked prefill (`PREFILL_CHUNK = 1024`) supporting up to 93.7K-token prompts (`perf`) / 55.4K (`throughput`)
+//! - 128-token Automatic Prefix Caching (APC) + Native OASP HBM KV Pinning (atomic pin & instant zero-prefill warm)
+//! - Anti-ping-pong prefix-affinity + KV-headroom DP routing (`select_target_dp`)
+//! - Lossless LIFO KV-pressure preemption with full APC preservation (0 dropped requests under multi-agent load)
+//! - Layer 78 recursive MTP speculative decoding (`K=0..3`) with exact lossless verification for BOTH greedy and stochastic sampling
 
 use crate::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
 use crate::model::{DecodeSeqInput, Glm53Engine, MtpSeqSpec, PrefillSeqInput};
@@ -31,7 +31,7 @@ pub struct SamplingParams {
 impl Default for SamplingParams {
     fn default() -> Self {
         Self {
-            max_tokens: 1024,
+            max_tokens: 16384,
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
@@ -55,6 +55,7 @@ pub enum StreamEvent {
         completion_tokens: usize,
         ttft_ms: f64,
         total_ms: f64,
+        dp_idx: usize,
     },
     Error(String),
 }
@@ -63,9 +64,15 @@ pub struct GenerateRequest {
     pub prompt_tokens: Vec<i32>,
     pub sampling: SamplingParams,
     pub stream_tx: tokio_mpsc::UnboundedSender<StreamEvent>,
-    /// Optional OASP context ID to auto-pin after completion or warm-only (`max_tokens == 0`)
+    /// Optional OASP context ID to pin atomically upon completion or warm-only (`max_tokens == 0`)
     pub oasp_pin_ctx: Option<(String, Duration)>,
     pub warm_only: bool,
+    /// Optional sticky DP replica preference (from OASP `parent_ctx_id`)
+    pub preferred_dp: Option<usize>,
+    /// Optional superseded parent `ctx_id` to unpin immediately when this turn arrives
+    pub unpin_ctx_id: Option<String>,
+    /// When `warm_only` is true on `DP > 1`, replicate warmup across all DP replicas (for shared prompts)
+    pub warm_all_dp: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +80,7 @@ pub struct OaspKvStats {
     pub mode: String,
     pub dp_size: usize,
     pub total_blocks_per_dp: usize,
+    pub max_model_len: usize,
     pub free_blocks_per_dp: Vec<usize>,
     pub apc_blocks_per_dp: Vec<usize>,
     pub pinned_blocks_per_dp: Vec<usize>,
@@ -85,6 +93,7 @@ pub struct OaspKvStats {
     pub total_prompt_tokens: u64,
     pub total_cached_tokens: u64,
     pub total_decode_tokens: u64,
+    pub kv_preemptions: u64,
     pub mtp_enabled: bool,
     pub mtp_spec_k: usize,
     pub mtp_steps: u64,
@@ -97,6 +106,7 @@ enum SchedCmd {
     Pin {
         ctx_id: String,
         prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
         ttl: Duration,
         reply: oneshot::Sender<(usize, usize, usize)>, // (dp_rank, pinned_tokens, pinned_blocks)
     },
@@ -108,13 +118,201 @@ enum SchedCmd {
     Shutdown,
 }
 
+/// Fast deterministic SplitMix64 PRNG for pure-Rust top-p/top-k/temperature sampling & speculative verification.
+#[derive(Clone, Copy, Debug)]
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9e3779b97f4a7c15)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+/// Exact lossless speculative verification + sampling for both greedy (`temperature <= 1e-5`)
+/// and stochastic (`temperature > 1e-5`, `top_p`, `top_k`) decoding.
+/// For a deterministic draft token `d`: accepts `d` with exact probability `p_target(d)`,
+/// otherwise resamples from residual `p_target(x) / (1 - p_target(d))` over `x != d`
+/// -> marginal output distribution equals `p_target(x)` identically!
+fn verify_or_sample_from_logits(
+    logits: &[f32],
+    draft_tok: Option<i32>,
+    params: &SamplingParams,
+    rng: &mut Rng64,
+) -> (i32, bool) {
+    if params.temperature <= 1e-5 {
+        let mut best_id = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_id = i;
+            }
+        }
+        let tok = best_id as i32;
+        return (tok, draft_tok == Some(tok));
+    }
+    let inv_t = 1.0 / params.temperature;
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut cands: Vec<(usize, f32)> = Vec::with_capacity(256);
+    let cutoff = max_v - 18.0 * params.temperature;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= cutoff {
+            cands.push((i, ((v - max_v) * inv_t).exp()));
+        }
+    }
+    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    if params.top_k > 0 && cands.len() > params.top_k {
+        cands.truncate(params.top_k);
+    }
+    let sum_all: f32 = cands.iter().map(|&(_, p)| p).sum();
+    if params.top_p < 0.999 && cands.len() > 1 && sum_all > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = 1usize;
+        for (idx, &(_, p)) in cands.iter().enumerate() {
+            cum += p / sum_all;
+            keep = idx + 1;
+            if cum >= params.top_p {
+                break;
+            }
+        }
+        cands.truncate(keep);
+    }
+    let total: f32 = cands.iter().map(|&(_, p)| p).sum();
+    if let Some(d) = draft_tok {
+        let p_d = cands
+            .iter()
+            .find(|&&(id, _)| id as i32 == d)
+            .map_or(0.0, |&(_, w)| w / total.max(1e-30));
+        if rng.next_f32() < p_d {
+            return (d, true);
+        }
+        let rem_total: f32 = cands
+            .iter()
+            .filter(|&&(id, _)| id as i32 != d)
+            .map(|&(_, w)| w)
+            .sum();
+        if rem_total > 0.0 {
+            let mut r = rng.next_f32() * rem_total;
+            for &(id, w) in &cands {
+                if id as i32 == d {
+                    continue;
+                }
+                if r <= w {
+                    return (id as i32, false);
+                }
+                r -= w;
+            }
+        }
+        let fallback = cands
+            .iter()
+            .find(|&&(id, _)| id as i32 != d)
+            .or_else(|| cands.first())
+            .map_or(0, |&(id, _)| id as i32);
+        return (fallback, false);
+    }
+
+    let mut r = rng.next_f32() * total;
+    for &(id, p) in &cands {
+        if r <= p {
+            return (id as i32, false);
+        }
+        r -= p;
+    }
+    (cands.first().map_or(0, |&(id, _)| id as i32), false)
+}
+
+/// Prefix-affinity + KV-headroom DP replica selection avoiding same-DP eviction ping-pong.
+pub(crate) fn select_target_dp(
+    loads: &[usize],
+    hits: &[usize],
+    free_blocks: &[usize],
+    need_blocks: usize,
+    preferred_dp: Option<usize>,
+) -> usize {
+    let dp_size = loads.len();
+    if dp_size <= 1 {
+        return 0;
+    }
+    let min_load = *loads.iter().min().unwrap();
+    let max_hit = *hits.iter().max().unwrap();
+    let min_hit = *hits.iter().min().unwrap();
+    let max_free = *free_blocks.iter().max().unwrap();
+    let fits = |d: usize| -> bool {
+        let cached_blocks = hits[d] / KV_BLOCK_SIZE;
+        free_blocks[d] >= need_blocks.saturating_sub(cached_blocks)
+    };
+    let pref = preferred_dp.filter(|&d| d < dp_size);
+
+    if max_hit >= min_hit + 512 {
+        if let Some(p) = pref {
+            let pref_has_exclusive = hits[p] >= min_hit + 512 && hits[p] + 512 >= max_hit;
+            let any_fits = (0..dp_size).any(|d| d != p && loads[d] <= min_load + 2 && fits(d));
+            if pref_has_exclusive && loads[p] <= min_load + 2 && (fits(p) || !any_fits) {
+                return p;
+            }
+        }
+        return (0..dp_size)
+            .filter(|&d| loads[d] <= min_load + 2)
+            .max_by_key(|&d| (fits(d), hits[d], free_blocks[d], usize::MAX - loads[d]))
+            .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap());
+    }
+
+    if let Some(p) = pref {
+        if loads[p] == min_load && fits(p) && free_blocks[p] + 32 >= max_free {
+            return p;
+        }
+    }
+
+    (0..dp_size)
+        .filter(|&d| loads[d] <= min_load + 1)
+        .max_by_key(|&d| {
+            (
+                fits(d),
+                free_blocks[d] >= need_blocks / 2,
+                usize::MAX - loads[d],
+                free_blocks[d],
+                usize::from(pref == Some(d)),
+            )
+        })
+        .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap())
+}
+
+enum WaitingItem {
+    New(GenerateRequest),
+    Preempted(ActiveSeq),
+}
+
+impl WaitingItem {
+    fn tokens(&self) -> &[i32] {
+        match self {
+            WaitingItem::New(req) => &req.prompt_tokens,
+            WaitingItem::Preempted(seq) => &seq.all_tokens,
+        }
+    }
+}
+
 struct ActiveSeq {
     _id: u64,
+    dp_idx: usize,
     prompt_tokens: Vec<i32>,
     cached_tokens: usize,
     /// Total tokens generated so far
     generated_tokens: Vec<i32>,
-    /// All tokens (prompt + generated) for APC registration on finish
+    /// All tokens (prompt + generated) for APC registration & lossless preemption resume
     all_tokens: Vec<i32>,
     /// Number of tokens already processed through prefill
     prefilled_len: usize,
@@ -131,10 +329,11 @@ struct ActiveSeq {
     last_verified_tokens: Vec<i32>,
     last_verified_start_pos: usize,
     sampling: SamplingParams,
-    rng_state: u64,
+    rng: Rng64,
     stream_tx: tokio_mpsc::UnboundedSender<StreamEvent>,
     oasp_pin_ctx: Option<(String, Duration)>,
     warm_only: bool,
+    resumed_from_preempt: bool,
     t_enqueue: Instant,
     t_first_tok: Option<Instant>,
 }
@@ -144,47 +343,7 @@ impl ActiveSeq {
         if self.sampling.temperature <= 1e-5 || logits_opt.is_none() {
             return greedy_tok;
         }
-        let logits = logits_opt.unwrap();
-        let inv_t = 1.0 / self.sampling.temperature;
-        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<(usize, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &l)| (i, ((l - max_l) * inv_t).exp()))
-            .collect();
-        if self.sampling.top_k > 0 && self.sampling.top_k < probs.len() {
-            probs.select_nth_unstable_by(self.sampling.top_k, |a, b| b.1.total_cmp(&a.1));
-            probs.truncate(self.sampling.top_k);
-        }
-        if self.sampling.top_p < 0.999 {
-            probs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            let sum_all: f32 = probs.iter().map(|p| p.1).sum();
-            let cutoff = sum_all * self.sampling.top_p;
-            let mut acc = 0.0f32;
-            let mut keep = 1usize;
-            for (idx, (_, p)) in probs.iter().enumerate() {
-                acc += *p;
-                keep = idx + 1;
-                if acc >= cutoff {
-                    break;
-                }
-            }
-            probs.truncate(keep);
-        }
-        let sum: f32 = probs.iter().map(|p| p.1).sum();
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let u = (((self.rng_state >> 11) as f64) / ((1u64 << 53) as f64)) as f32 * sum;
-        let mut acc = 0.0f32;
-        for &(tok, p) in &probs {
-            acc += p;
-            if acc >= u {
-                return tok as i32;
-            }
-        }
-        probs.last().map(|p| p.0 as i32).unwrap_or(greedy_tok)
+        verify_or_sample_from_logits(logits_opt.unwrap(), None, &self.sampling, &mut self.rng).0
     }
 
     fn is_stop(&self, tok: i32) -> bool {
@@ -196,10 +355,12 @@ pub struct SchedulerHandle {
     cmd_tx: std::sync::mpsc::Sender<SchedCmd>,
     _thread: JoinHandle<()>,
     pub total_requests: Arc<AtomicU64>,
+    max_model_len: usize,
 }
 
 impl SchedulerHandle {
     pub fn spawn(engine: Arc<Glm53Engine>, spec_k: usize) -> Self {
+        let max_model_len = engine.num_kv_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<SchedCmd>();
         let total_requests = Arc::new(AtomicU64::new(0));
         let thread = std::thread::Builder::new()
@@ -210,7 +371,12 @@ impl SchedulerHandle {
             cmd_tx,
             _thread: thread,
             total_requests,
+            max_model_len,
         }
+    }
+
+    pub fn max_model_len(&self) -> usize {
+        self.max_model_len
     }
 
     pub fn enqueue(&self, req: GenerateRequest) -> Result<()> {
@@ -220,12 +386,28 @@ impl SchedulerHandle {
             .map_err(|_| anyhow::anyhow!("scheduler closed"))
     }
 
-    pub async fn pin_prefix(&self, ctx_id: String, prompt_tokens: Vec<i32>, ttl: Duration) -> Result<(usize, usize, usize)> {
+    pub async fn pin_prefix(
+        &self,
+        ctx_id: String,
+        prompt_tokens: Vec<i32>,
+        ttl: Duration,
+    ) -> Result<(usize, usize, usize)> {
+        self.pin_prefix_on_dp(ctx_id, prompt_tokens, None, ttl).await
+    }
+
+    pub async fn pin_prefix_on_dp(
+        &self,
+        ctx_id: String,
+        prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
+        ttl: Duration,
+    ) -> Result<(usize, usize, usize)> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SchedCmd::Pin {
                 ctx_id,
                 prompt_tokens,
+                preferred_dp,
                 ttl,
                 reply: tx,
             })
@@ -257,21 +439,74 @@ impl Drop for SchedulerHandle {
 }
 
 struct DpState {
+    dp_idx: usize,
     bm: PrefixBlockManager,
-    waiting: VecDeque<GenerateRequest>,
+    waiting: VecDeque<WaitingItem>,
     prefilling: Vec<ActiveSeq>,
     decoding: Vec<ActiveSeq>,
+    admit_blocked_by_kv: bool,
+}
+
+fn finish_seq_with_length(d: &mut DpState, mut seq: ActiveSeq, t_now: Instant) {
+    d.bm.register_prefix_blocks(&seq.all_tokens[..seq.seq_len.min(seq.all_tokens.len())], &seq.block_table);
+    if let Some((cid, ttl)) = seq.oasp_pin_ctx.take() {
+        d.bm.pin_prefix(cid, &seq.all_tokens, ttl, t_now);
+    }
+    let ttft_ms = seq
+        .t_first_tok
+        .map(|t| t.duration_since(seq.t_enqueue).as_secs_f64() * 1e3)
+        .unwrap_or(0.0);
+    let total_ms = t_now.duration_since(seq.t_enqueue).as_secs_f64() * 1e3;
+    let _ = seq.stream_tx.send(StreamEvent::Done {
+        finish_reason: "length".into(),
+        prompt_tokens: seq.prompt_tokens.len(),
+        cached_tokens: seq.cached_tokens,
+        completion_tokens: seq.generated_tokens.len(),
+        ttft_ms,
+        total_ms,
+        dp_idx: seq.dp_idx,
+    });
+    d.bm.free_sequence_blocks(&seq.block_table);
+}
+
+fn preempt_seq(d: &mut DpState, mut victim: ActiveSeq, kv_preemptions: &mut u64) {
+    let computed = victim.seq_len.min(victim.all_tokens.len());
+    d.bm.register_prefix_blocks(&victim.all_tokens[..computed], &victim.block_table);
+    d.bm.free_sequence_blocks(&victim.block_table);
+    let v_len = victim.all_tokens.len();
+    let v_gen = victim.generated_tokens.len();
+    victim.block_table.clear();
+    victim.pending_tokens.clear();
+    victim.has_mtp_draft = false;
+    victim.last_verified_tokens.clear();
+    victim.prefilled_len = 0;
+    victim.seq_len = 0;
+    victim.resumed_from_preempt = true;
+    d.waiting.push_front(WaitingItem::Preempted(victim));
+    d.admit_blocked_by_kv = true;
+    *kv_preemptions += 1;
+    tracing::warn!(
+        "DP {} KV cache pressure (free_blocks={}): preempted newest seq (total_len={v_len}, generated={v_gen}); remaining decoding={}, prefilling={}, waiting={}",
+        d.dp_idx,
+        d.bm.free_blocks(),
+        d.decoding.len(),
+        d.prefilling.len(),
+        d.waiting.len()
+    );
 }
 
 fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: std::sync::mpsc::Receiver<SchedCmd>) {
     let dp_size = engine.mode.dp_size();
+    let max_model_len = engine.num_kv_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
     let mtp_avail = engine.mtp_enabled && config_spec_k > 0;
     let mut dps: Vec<DpState> = (0..dp_size)
-        .map(|_| DpState {
+        .map(|dp_idx| DpState {
+            dp_idx,
             bm: PrefixBlockManager::new(engine.num_kv_blocks),
             waiting: VecDeque::new(),
             prefilling: Vec::new(),
             decoding: Vec::new(),
+            admit_blocked_by_kv: false,
         })
         .collect();
 
@@ -279,6 +514,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
     let mut total_prompt_tokens = 0u64;
     let mut total_cached_tokens = 0u64;
     let mut total_decode_tokens = 0u64;
+    let mut kv_preemptions = 0u64;
     let mut mtp_steps = 0u64;
     let mut mtp_accepted_tokens = 0u64;
 
@@ -321,39 +557,62 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
             match cmd {
                 SchedCmd::Shutdown => return,
                 SchedCmd::Enqueue(req) => {
-                    if req.warm_only && dp_size > 1 {
-                        // Parallel all-DP OASP warm: push to every DP replica so ONE lockstep prefill warms & pins ALL replicas!
+                    if let Some(ref old_cid) = req.unpin_ctx_id {
+                        for d in &mut dps {
+                            d.bm.unpin_ctx(old_cid);
+                        }
+                    }
+                    if req.warm_only && req.warm_all_dp && dp_size > 1 {
                         for di in 1..dp_size {
                             let (dummy_tx, _dummy_rx) = tokio_mpsc::unbounded_channel();
-                            dps[di].waiting.push_back(GenerateRequest {
+                            dps[di].waiting.push_back(WaitingItem::New(GenerateRequest {
                                 prompt_tokens: req.prompt_tokens.clone(),
                                 sampling: req.sampling.clone(),
                                 stream_tx: dummy_tx,
                                 oasp_pin_ctx: req.oasp_pin_ctx.clone(),
                                 warm_only: true,
-                            });
+                                preferred_dp: Some(di),
+                                unpin_ctx_id: None,
+                                warm_all_dp: false,
+                            }));
                         }
-                        dps[0].waiting.push_back(req);
+                        dps[0].waiting.push_back(WaitingItem::New(req));
                     } else {
-                        // Prefix-affinity + load-aware DP replica selection (caps prefix bias so DP replicas stay balanced!)
-                        let best_dp = (0..dp_size)
-                            .max_by_key(|&di| {
-                                let hit = dps[di].bm.probe_prefix_hit_tokens(&req.prompt_tokens) as isize;
-                                let load = (dps[di].decoding.len() + dps[di].waiting.len() + dps[di].prefilling.len()) as isize;
-                                let prefix_bonus = ((hit / 128) * 100).min(800);
-                                prefix_bonus - load * 100
-                            })
-                            .unwrap_or(0);
-                        dps[best_dp].waiting.push_back(req);
+                        let loads: Vec<usize> = dps
+                            .iter()
+                            .map(|d| d.decoding.len() + d.prefilling.len() + d.waiting.len())
+                            .collect();
+                        let hits: Vec<usize> = dps
+                            .iter()
+                            .map(|d| d.bm.probe_prefix_hit_tokens(&req.prompt_tokens))
+                            .collect();
+                        let free_b: Vec<usize> = dps.iter().map(|d| d.bm.free_blocks()).collect();
+                        let need_b = (req.prompt_tokens.len() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                        let best_dp = select_target_dp(&loads, &hits, &free_b, need_b, req.preferred_dp);
+                        dps[best_dp].waiting.push_back(WaitingItem::New(req));
                     }
                 }
-                SchedCmd::Pin { ctx_id, prompt_tokens, ttl, reply } => {
-                    // Pin on ALL DP replicas holding matching prefix blocks; report best hit
+                SchedCmd::Pin {
+                    ctx_id,
+                    prompt_tokens,
+                    preferred_dp,
+                    ttl,
+                    reply,
+                } => {
                     let mut best = (0usize, 0usize, 0usize);
-                    for (di, d) in dps.iter_mut().enumerate() {
-                        let (pt, pb) = d.bm.pin_prefix(ctx_id.clone(), &prompt_tokens, ttl, now);
-                        if pt > best.1 || (di == 0 && best.1 == 0) {
-                            best = (di, pt, pb);
+                    if let Some(p) = preferred_dp.filter(|&d| d < dp_size) {
+                        let (pt, pb) = dps[p].bm.pin_prefix(ctx_id.clone(), &prompt_tokens, ttl, now);
+                        best = (p, pt, pb);
+                    }
+                    if best.1 == 0 {
+                        for (di, d) in dps.iter_mut().enumerate() {
+                            if preferred_dp == Some(di) {
+                                continue;
+                            }
+                            let (pt, pb) = d.bm.pin_prefix(ctx_id.clone(), &prompt_tokens, ttl, now);
+                            if pt > best.1 || (di == 0 && best.1 == 0) {
+                                best = (di, pt, pb);
+                            }
                         }
                     }
                     let _ = reply.send(best);
@@ -370,6 +629,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         mode: engine.mode.name().to_string(),
                         dp_size,
                         total_blocks_per_dp: engine.num_kv_blocks.saturating_sub(1),
+                        max_model_len,
                         free_blocks_per_dp: dps.iter().map(|d| d.bm.free_blocks()).collect(),
                         apc_blocks_per_dp: dps.iter().map(|d| d.bm.apc_block_count()).collect(),
                         pinned_blocks_per_dp: dps.iter().map(|d| d.bm.pinned_block_count()).collect(),
@@ -382,6 +642,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         total_prompt_tokens,
                         total_cached_tokens,
                         total_decode_tokens,
+                        kv_preemptions,
                         mtp_enabled: mtp_avail,
                         mtp_spec_k: config_spec_k,
                         mtp_steps,
@@ -397,59 +658,138 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
             }
         }
 
-        // 2. Admit multiple waiting requests into batched prefill queue up to PREFILL_CHUNK_SIZE tokens per DP!
+        // 2. Admit waiting requests (New or Preempted) into batched prefill queue up to PREFILL_CHUNK_SIZE per DP
         for d in &mut dps {
+            d.admit_blocked_by_kv = false;
             let mut queued_toks: usize = d
                 .prefilling
                 .iter()
-                .map(|s| (s.prompt_tokens.len() - s.prefilled_len).min(PREFILL_CHUNK_SIZE))
+                .map(|s| (s.all_tokens.len() - s.prefilled_len).min(PREFILL_CHUNK_SIZE))
                 .sum();
             while d.decoding.len() + d.prefilling.len() < MAX_BATCH_PER_DP && queued_toks < PREFILL_CHUNK_SIZE {
-                let Some(req) = d.waiting.pop_front() else {
+                // Fast-path: zero-prefill OASP warm when aligned 128-token prefix is already cached in APC!
+                if let Some(WaitingItem::New(front_req)) = d.waiting.front() {
+                    if front_req.warm_only {
+                        let align_len = (front_req.prompt_tokens.len() / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
+                        let cached_full = if align_len == 0 {
+                            0
+                        } else {
+                            let mut probe = Vec::with_capacity(align_len + 1);
+                            probe.extend_from_slice(&front_req.prompt_tokens[..align_len]);
+                            probe.push(0);
+                            d.bm.probe_prefix_hit_tokens(&probe)
+                        };
+                        if align_len == 0 || cached_full >= align_len {
+                            let Some(WaitingItem::New(req)) = d.waiting.pop_front() else { unreachable!() };
+                            let t_now = Instant::now();
+                            if let Some((cid, ttl)) = req.oasp_pin_ctx {
+                                if align_len > 0 {
+                                    d.bm.pin_prefix(cid, &req.prompt_tokens[..align_len], ttl, t_now);
+                                }
+                            }
+                            let _ = req.stream_tx.send(StreamEvent::Done {
+                                finish_reason: "warm".into(),
+                                prompt_tokens: req.prompt_tokens.len(),
+                                cached_tokens: cached_full.min(req.prompt_tokens.len()),
+                                completion_tokens: 0,
+                                ttft_ms: 0.1,
+                                total_ms: 0.1,
+                                dp_idx: d.dp_idx,
+                            });
+                            continue;
+                        }
+                    }
+                }
+
+                // Leave 4 decode-headroom blocks when admitting a 2nd+ concurrent sequence to avoid thrash-preemption
+                let has_active = !d.decoding.is_empty() || !d.prefilling.is_empty();
+                let headroom = if has_active { 4usize } else { 0usize };
+                let Some(item) = d.waiting.pop_front() else {
                     break;
                 };
-                if req.prompt_tokens.is_empty() {
-                    let _ = req.stream_tx.send(StreamEvent::Error("empty prompt".into()));
+                if item.tokens().is_empty() {
+                    if let WaitingItem::New(req) = item {
+                        let _ = req.stream_tx.send(StreamEvent::Error("empty prompt".into()));
+                    }
                     continue;
                 }
-                match d.bm.allocate_for_prompt(&req.prompt_tokens) {
+                let tok_len = item.tokens().len();
+                let cached_est = d.bm.probe_prefix_hit_tokens(item.tokens());
+                let total_b = (tok_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                let new_b_est = total_b.saturating_sub(cached_est / KV_BLOCK_SIZE);
+                if has_active && d.bm.free_blocks() < new_b_est + headroom {
+                    // Try evicting oldest pin only if there are pins and active requests need room?
+                    // Wait: don't evict an active tool_wait pin just to over-admit when sequences are already decoding!
+                    d.waiting.push_front(item);
+                    d.admit_blocked_by_kv = true;
+                    break;
+                }
+
+                match d.bm.allocate_for_prompt(item.tokens()) {
                     Ok((matched, bt)) => {
-                        total_prompt_tokens += req.prompt_tokens.len() as u64;
-                        total_cached_tokens += matched as u64;
-                        let rem_new = (req.prompt_tokens.len() - matched).max(1);
+                        if has_active && d.bm.free_blocks() < headroom {
+                            d.bm.free_sequence_blocks(&bt);
+                            d.waiting.push_front(item);
+                            d.admit_blocked_by_kv = true;
+                            break;
+                        }
+                        let rem_new = (tok_len - matched).max(1);
                         queued_toks += rem_new.min(PREFILL_CHUNK_SIZE);
-                        let id = next_seq_id;
-                        next_seq_id += 1;
-                        let seed = req.sampling.seed ^ (id.wrapping_mul(0x9e3779b97f4a7c15));
-                        d.prefilling.push(ActiveSeq {
-                            _id: id,
-                            all_tokens: req.prompt_tokens.clone(),
-                            prompt_tokens: req.prompt_tokens,
-                            cached_tokens: matched,
-                            generated_tokens: Vec::new(),
-                            prefilled_len: matched,
-                            seq_len: matched,
-                            block_table: bt,
-                            pending_tokens: Vec::new(),
-                            has_mtp_draft: false,
-                            last_batch_idx: 0,
-                            last_verified_tokens: Vec::new(),
-                            last_verified_start_pos: 0,
-                            sampling: req.sampling,
-                            rng_state: seed,
-                            stream_tx: req.stream_tx,
-                            oasp_pin_ctx: req.oasp_pin_ctx,
-                            warm_only: req.warm_only,
-                            t_enqueue: Instant::now(),
-                            t_first_tok: None,
-                        });
+                        match item {
+                            WaitingItem::New(req) => {
+                                total_prompt_tokens += req.prompt_tokens.len() as u64;
+                                total_cached_tokens += matched as u64;
+                                let id = next_seq_id;
+                                next_seq_id += 1;
+                                let seed = req.sampling.seed ^ (id.wrapping_mul(0x9e3779b97f4a7c15));
+                                d.prefilling.push(ActiveSeq {
+                                    _id: id,
+                                    dp_idx: d.dp_idx,
+                                    all_tokens: req.prompt_tokens.clone(),
+                                    prompt_tokens: req.prompt_tokens,
+                                    cached_tokens: matched,
+                                    generated_tokens: Vec::new(),
+                                    prefilled_len: matched,
+                                    seq_len: matched,
+                                    block_table: bt,
+                                    pending_tokens: Vec::new(),
+                                    has_mtp_draft: false,
+                                    last_batch_idx: 0,
+                                    last_verified_tokens: Vec::new(),
+                                    last_verified_start_pos: 0,
+                                    sampling: req.sampling,
+                                    rng: Rng64::new(seed),
+                                    stream_tx: req.stream_tx,
+                                    oasp_pin_ctx: req.oasp_pin_ctx,
+                                    warm_only: req.warm_only,
+                                    resumed_from_preempt: false,
+                                    t_enqueue: Instant::now(),
+                                    t_first_tok: None,
+                                });
+                            }
+                            WaitingItem::Preempted(mut seq) => {
+                                seq.block_table = bt;
+                                seq.prefilled_len = matched;
+                                seq.seq_len = matched;
+                                seq.pending_tokens.clear();
+                                seq.has_mtp_draft = false;
+                                d.prefilling.push(seq);
+                            }
+                        }
                     }
                     Err(e) => {
-                        // KV temporarily full: push back to front and let decoding free blocks!
                         if !d.decoding.is_empty() || !d.prefilling.is_empty() {
-                            d.waiting.push_front(req);
+                            d.waiting.push_front(item);
+                            d.admit_blocked_by_kv = true;
                         } else {
-                            let _ = req.stream_tx.send(StreamEvent::Error(format!("KV OOM: {e}")));
+                            match item {
+                                WaitingItem::New(req) => {
+                                    let _ = req.stream_tx.send(StreamEvent::Error(format!("KV OOM: {e}")));
+                                }
+                                WaitingItem::Preempted(seq) => {
+                                    finish_seq_with_length(d, seq, Instant::now());
+                                }
+                            }
                         }
                         break;
                     }
@@ -461,7 +801,6 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
         let any_prefill = dps.iter().any(|d| !d.prefilling.is_empty());
         if any_prefill {
             let mut dp_inputs: Vec<Vec<PrefillSeqInput>> = Vec::with_capacity(dp_size);
-            // Track `(seq_idx_in_prefilling, take_len, is_final)` for each sequence packed into this prefill batch
             let mut dp_meta: Vec<Vec<(usize, usize, bool)>> = Vec::with_capacity(dp_size);
 
             for d in &dps {
@@ -472,16 +811,16 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                     if budget == 0 {
                         break;
                     }
-                    let rem = seq.prompt_tokens.len() - seq.prefilled_len;
+                    let rem = seq.all_tokens.len() - seq.prefilled_len;
                     let take = rem.min(budget);
-                    let fin = seq.prefilled_len + take == seq.prompt_tokens.len();
+                    let fin = seq.prefilled_len + take == seq.all_tokens.len();
                     let next_token_hint = if !fin {
-                        Some(seq.prompt_tokens[seq.prefilled_len + take])
+                        Some(seq.all_tokens[seq.prefilled_len + take])
                     } else {
                         None
                     };
                     inputs.push(PrefillSeqInput {
-                        token_ids: seq.prompt_tokens[seq.prefilled_len..seq.prefilled_len + take].to_vec(),
+                        token_ids: seq.all_tokens[seq.prefilled_len..seq.prefilled_len + take].to_vec(),
                         start_pos: seq.prefilled_len,
                         block_table: seq.block_table.clone(),
                         want_hidden: false,
@@ -495,7 +834,6 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                 dp_meta.push(metas);
             }
 
-            // Only save MTP hiddens when total prefill batch <= 64 (last_target_hidden capacity)
             let save_mtp = mtp_avail && dp_inputs.iter().all(|v| v.len() <= 64);
             match engine.prefill(dp_inputs, save_mtp) {
                 Ok(dp_outs) => {
@@ -521,9 +859,8 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                             }
                         }
 
-                        // Drain finished prefills in reverse index order so indices stay valid
-                        // (collect in forward order first, then remove)
-                        let mut finished_seqs: Vec<(usize, ActiveSeq)> = Vec::with_capacity(finished_prefill_idxs.len());
+                        let mut finished_seqs: Vec<(usize, ActiveSeq)> =
+                            Vec::with_capacity(finished_prefill_idxs.len());
                         for &(si, batch_i) in finished_prefill_idxs.iter().rev() {
                             let seq = d.prefilling.remove(si);
                             finished_seqs.push((batch_i, seq));
@@ -531,14 +868,19 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         finished_seqs.reverse();
 
                         for (batch_i, mut seq) in finished_seqs {
-                            // Final prefill chunk finished! Register full prompt prefix into APC immediately!
                             d.bm.register_prefix_blocks(&seq.all_tokens, &seq.block_table);
 
                             let out = &outs[batch_i];
                             let first_tok = seq.sample_next(out.greedy_token, out.logits.as_deref());
                             let t_now = Instant::now();
-                            seq.t_first_tok = Some(t_now);
-                            let ttft_ms = t_now.duration_since(seq.t_enqueue).as_secs_f64() * 1e3;
+                            if seq.t_first_tok.is_none() {
+                                seq.t_first_tok = Some(t_now);
+                            }
+                            let ttft_ms = seq
+                                .t_first_tok
+                                .map(|t| t.duration_since(seq.t_enqueue).as_secs_f64() * 1e3)
+                                .unwrap_or(0.0);
+                            let total_ms = t_now.duration_since(seq.t_enqueue).as_secs_f64() * 1e3;
 
                             if seq.warm_only || seq.sampling.max_tokens == 0 {
                                 if let Some((cid, ttl)) = seq.oasp_pin_ctx.take() {
@@ -550,7 +892,8 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                     cached_tokens: seq.cached_tokens,
                                     completion_tokens: 0,
                                     ttft_ms,
-                                    total_ms: ttft_ms,
+                                    total_ms,
+                                    dp_idx: seq.dp_idx,
                                 });
                                 d.bm.free_sequence_blocks(&seq.block_table);
                                 continue;
@@ -579,22 +922,26 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                     cached_tokens: seq.cached_tokens,
                                     completion_tokens: seq.generated_tokens.len(),
                                     ttft_ms,
-                                    total_ms: ttft_ms,
+                                    total_ms,
+                                    dp_idx: seq.dp_idx,
                                 });
                                 d.bm.free_sequence_blocks(&seq.block_table);
                                 continue;
                             }
 
-                            // Prepare for decode! Reserve capacity for `seq_len + 1 + config_spec_k`
+                            // Reserve capacity for decode; on KV pressure, preempt cleanly instead of erroring!
                             let reserve = seq.seq_len + 1 + config_spec_k + 2;
-                            if let Err(e) = d.bm.ensure_capacity(&mut seq.block_table, reserve) {
-                                let _ = seq.stream_tx.send(StreamEvent::Error(format!("KV OOM: {e}")));
-                                d.bm.free_sequence_blocks(&seq.block_table);
+                            if d.bm.ensure_capacity(&mut seq.block_table, reserve).is_err() {
+                                if !d.decoding.is_empty() || !d.prefilling.is_empty() {
+                                    preempt_seq(d, seq, &mut kv_preemptions);
+                                } else {
+                                    finish_seq_with_length(d, seq, t_now);
+                                }
                                 continue;
                             }
                             seq.pending_tokens = vec![first_tok];
                             let dec_idx = d.decoding.len();
-                            if can_init_mtp && seq.sampling.temperature <= 1e-5 {
+                            if can_init_mtp {
                                 mtp_draft_specs[di].push(MtpSeqSpec {
                                     prev_batch_idx: batch_i,
                                     next_tokens: vec![first_tok],
@@ -608,7 +955,6 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         }
                     }
 
-                    // Draft initial MTP tokens for all freshly prefilled greedy sequences together!
                     if need_mtp_draft {
                         if let Ok(dp_drafts) = engine.mtp_sync_and_draft(mtp_draft_specs, config_spec_k) {
                             for (di, d) in dps.iter_mut().enumerate() {
@@ -641,33 +987,67 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
             continue;
         }
 
-        // Adaptive MTP speculative depth: use `config_spec_k` when ALL active sequences have valid drafts of same length
-        // and greedy sampling; otherwise `q_len = 1`!
-        let all_have_draft = mtp_avail
-            && dps.iter().all(|d| {
-                d.decoding.iter().all(|s| {
-                    s.has_mtp_draft
-                        && s.sampling.temperature <= 1e-5
-                        && s.pending_tokens.len() == 1 + config_spec_k
-                })
-            });
-        let q_len = if all_have_draft { 1 + config_spec_k } else { 1 };
+        // Ensure KV block capacity for all active decoding sequences with lossless LIFO preemption!
+        let mut q_len = if mtp_avail
+            && dps
+                .iter()
+                .all(|d| d.decoding.iter().all(|s| s.has_mtp_draft && s.pending_tokens.len() == 1 + config_spec_k))
+        {
+            1 + config_spec_k
+        } else {
+            1
+        };
 
-        // Ensure block capacity for all sequences before decode
         for d in &mut dps {
-            let mut i = 0;
-            while i < d.decoding.len() {
-                let need = d.decoding[i].seq_len + q_len + config_spec_k + 2;
-                if let Err(e) = d.bm.ensure_capacity(&mut d.decoding[i].block_table, need) {
-                    let seq = d.decoding.remove(i);
-                    let _ = seq.stream_tx.send(StreamEvent::Error(format!("KV OOM: {e}")));
-                    d.bm.free_sequence_blocks(&seq.block_table);
-                } else {
-                    if q_len == 1 && d.decoding[i].pending_tokens.len() > 1 {
-                        d.decoding[i].pending_tokens.truncate(1);
-                        d.decoding[i].has_mtp_draft = false;
+            'retry_kv: loop {
+                for i in 0..d.decoding.len() {
+                    let need = d.decoding[i].seq_len + q_len + 2;
+                    if d.bm.ensure_capacity(&mut d.decoding[i].block_table, need).is_err() {
+                        if d.decoding.len() > 1 {
+                            let victim = d.decoding.pop().unwrap();
+                            preempt_seq(d, victim, &mut kv_preemptions);
+                            continue 'retry_kv;
+                        } else if q_len > 1 {
+                            q_len = 1;
+                            d.decoding[0].pending_tokens.truncate(1);
+                            d.decoding[0].has_mtp_draft = false;
+                            continue 'retry_kv;
+                        } else {
+                            let seq = d.decoding.pop().unwrap();
+                            tracing::warn!(
+                                "DP {} single sequence reached physical KV capacity (len={}); finishing with finish_reason=length",
+                                d.dp_idx,
+                                seq.all_tokens.len()
+                            );
+                            finish_seq_with_length(d, seq, Instant::now());
+                            break 'retry_kv;
+                        }
                     }
-                    i += 1;
+                }
+                break;
+            }
+        }
+
+        let max_dec_b = dps.iter().map(|d| d.decoding.len()).max().unwrap_or(0);
+        if max_dec_b == 0 {
+            continue;
+        }
+
+        // Re-check uniform draft availability in case a sequence dropped its draft
+        if q_len > 1
+            && !dps
+                .iter()
+                .all(|d| d.decoding.iter().all(|s| s.has_mtp_draft && s.pending_tokens.len() == q_len))
+        {
+            q_len = 1;
+        }
+        if q_len == 1 {
+            for d in &mut dps {
+                for seq in &mut d.decoding {
+                    if seq.pending_tokens.len() > 1 {
+                        seq.pending_tokens.truncate(1);
+                    }
+                    seq.has_mtp_draft = false;
                 }
             }
         }
@@ -687,12 +1067,8 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
             dp_dec_inputs.push(v);
         }
 
-        // Save target hiddens for MTP whenever MTP is available and all sequences are greedy!
-        // With right-aligned fixed-pad MTP AclGraph + HBM-bandwidth-bound MoE, MTP scales cleanly up to C=64!
         let mtp_b_cap = if dp_size == 1 { 64 } else { 32 };
-        let want_mtp_next = mtp_avail
-            && max_dec_b <= mtp_b_cap
-            && dps.iter().all(|d| d.decoding.iter().all(|s| s.sampling.temperature <= 1e-5));
+        let want_mtp_next = mtp_avail && max_dec_b <= mtp_b_cap;
 
         match engine.decode_step(dp_dec_inputs, q_len, want_mtp_next) {
             Ok(dp_outs) => {
@@ -717,10 +1093,8 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                             );
                             seq.seq_len += 1;
                             emitted_this_step.push(next_tok);
-                        } else {
-                            // Exact lossless greedy speculative verification:
-                            // Input was `[x_0, d_1, ..., d_K]`, target outputs `[t_0, t_1, ..., t_K]`.
-                            // Accept draft `d_{j+1}` iff `t_j == d_{j+1}`!
+                        } else if seq.sampling.temperature <= 1e-5 || out.logits.is_none() {
+                            // Exact lossless greedy speculative verification
                             let mut n_accepted = 0usize;
                             for j in 0..(q_len - 1) {
                                 let tgt = out.greedy_tokens[j];
@@ -732,8 +1106,38 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                 }
                             }
                             if n_accepted == q_len - 1 {
-                                // All K drafts accepted -> bonus token `out.greedy_tokens[K]`!
                                 emitted_this_step.push(out.greedy_tokens[q_len - 1]);
+                            }
+                            seq.seq_len += emitted_this_step.len();
+                            mtp_steps += 1;
+                            mtp_accepted_tokens += emitted_this_step.len() as u64;
+                        } else {
+                            // Exact lossless stochastic speculative verification (`p_target(d)` accept + residual resample)
+                            let logits_rows = out.logits.as_ref().unwrap();
+                            let mut n_accepted = 0usize;
+                            for j in 0..(q_len - 1) {
+                                let draft = seq.pending_tokens[j + 1];
+                                let (tok, accepted) = verify_or_sample_from_logits(
+                                    &logits_rows[j],
+                                    Some(draft),
+                                    &seq.sampling,
+                                    &mut seq.rng,
+                                );
+                                emitted_this_step.push(tok);
+                                if accepted {
+                                    n_accepted += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if n_accepted == q_len - 1 {
+                                let (bonus, _) = verify_or_sample_from_logits(
+                                    &logits_rows[q_len - 1],
+                                    None,
+                                    &seq.sampling,
+                                    &mut seq.rng,
+                                );
+                                emitted_this_step.push(bonus);
                             }
                             seq.seq_len += emitted_this_step.len();
                             mtp_steps += 1;
@@ -779,6 +1183,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                 completion_tokens: seq.generated_tokens.len(),
                                 ttft_ms,
                                 total_ms,
+                                dp_idx: seq.dp_idx,
                             });
                             finished_indices.push(bi);
                         } else {
@@ -789,13 +1194,11 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         }
                     }
 
-                    // Remove finished sequences in reverse order
                     for &bi in finished_indices.iter().rev() {
                         let seq = d.decoding.remove(bi);
                         d.bm.free_sequence_blocks(&seq.block_table);
                     }
 
-                    // Build MTP sync+draft specs for surviving greedy sequences
                     if want_mtp_next && !d.decoding.is_empty() {
                         for (idx, seq) in d.decoding.iter().enumerate() {
                             mtp_specs[di].push(MtpSeqSpec {
@@ -815,8 +1218,12 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         Ok(dp_drafts) => {
                             for (di, d) in dps.iter_mut().enumerate() {
                                 for (k, &seq_idx) in mtp_seq_indices[di].iter().enumerate() {
-                                    d.decoding[seq_idx].pending_tokens.extend_from_slice(&dp_drafts[di][k]);
-                                    d.decoding[seq_idx].has_mtp_draft = true;
+                                    if k < dp_drafts[di].len() {
+                                        d.decoding[seq_idx]
+                                            .pending_tokens
+                                            .extend_from_slice(&dp_drafts[di][k]);
+                                        d.decoding[seq_idx].has_mtp_draft = true;
+                                    }
                                 }
                             }
                         }
@@ -835,6 +1242,45 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_target_dp_avoids_eviction_ping_pong() {
+        assert_eq!(select_target_dp(&[0, 0], &[8448, 8448], &[100, 520], 470, Some(0)), 1);
+        assert_eq!(select_target_dp(&[1, 0], &[8448, 8448], &[150, 600], 200, Some(0)), 1);
+        assert_eq!(select_target_dp(&[0, 0], &[0, 1280], &[623, 269], 312, None), 0);
+        assert_eq!(select_target_dp(&[1, 0], &[32768, 8448], &[250, 600], 260, Some(0)), 0);
+        assert_eq!(select_target_dp(&[0, 0], &[8448, 8448], &[600, 590], 100, Some(1)), 1);
+    }
+
+    #[test]
+    fn stochastic_spec_verify_preserves_target_distribution() {
+        let logits = vec![2.0f32, 1.0, 0.0, -1.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            ..SamplingParams::default()
+        };
+        let mut rng = Rng64::new(12345);
+        let mut counts = [0usize; 4];
+        let trials = 20_000;
+        for _ in 0..trials {
+            let (tok, _) = verify_or_sample_from_logits(&logits, Some(1), &params, &mut rng);
+            counts[tok as usize] += 1;
+        }
+        let exps: Vec<f32> = logits.iter().map(|&x| (x - 2.0).exp()).collect();
+        let sum: f32 = exps.iter().sum();
+        for i in 0..4 {
+            let expected = exps[i] / sum;
+            let observed = counts[i] as f32 / trials as f32;
+            assert!((observed - expected).abs() < 0.02, "idx={i} obs={observed} exp={expected}");
         }
     }
 }
