@@ -73,6 +73,10 @@ pub struct GenerateRequest {
     pub unpin_ctx_id: Option<String>,
     /// When `warm_only` is true on `DP > 1`, replicate warmup across all DP replicas (for shared prompts)
     pub warm_all_dp: bool,
+    /// Optional OASP `task_id` for dynamic `task.reprioritize` / `group.straggler_boost`
+    pub task_id: Option<String>,
+    /// Scheduling priority (`0..=255`, default `128` = `agent`, `200` = `interactive`, `210` = `straggler_boost`)
+    pub priority: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +116,11 @@ enum SchedCmd {
     },
     Unpin {
         ctx_id: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Reprioritize {
+        task_id: String,
+        priority: u8,
         reply: oneshot::Sender<bool>,
     },
     Stats(oneshot::Sender<OaspKvStats>),
@@ -303,11 +312,58 @@ impl WaitingItem {
             WaitingItem::Preempted(seq) => &seq.all_tokens,
         }
     }
+
+    fn priority(&self) -> u8 {
+        match self {
+            WaitingItem::New(req) => req.priority,
+            WaitingItem::Preempted(seq) => seq.priority,
+        }
+    }
+
+    fn is_preempted(&self) -> bool {
+        matches!(self, WaitingItem::Preempted(_))
+    }
+
+    fn task_id(&self) -> Option<&str> {
+        match self {
+            WaitingItem::New(req) => req.task_id.as_deref(),
+            WaitingItem::Preempted(seq) => seq.task_id.as_deref(),
+        }
+    }
+
+    fn set_priority(&mut self, prio: u8) {
+        match self {
+            WaitingItem::New(req) => req.priority = prio,
+            WaitingItem::Preempted(seq) => seq.priority = prio,
+        }
+    }
+}
+
+/// Insert into `waiting` ordered by `(priority DESC, is_preempted DESC, FIFO)`.
+fn insert_waiting_by_priority(waiting: &mut VecDeque<WaitingItem>, item: WaitingItem) {
+    let key = (item.priority(), item.is_preempted());
+    let pos = waiting
+        .iter()
+        .position(|existing| (existing.priority(), existing.is_preempted()) < key)
+        .unwrap_or(waiting.len());
+    waiting.insert(pos, item);
+}
+
+/// Choose the decode preemption victim under KV pressure: lowest priority first,
+/// breaking ties by newest sequence (LIFO, highest index) to protect older/higher-priority work.
+fn select_preempt_victim_idx(priorities: &[u8]) -> Option<usize> {
+    if priorities.is_empty() {
+        return None;
+    }
+    let min_prio = *priorities.iter().min().unwrap();
+    priorities.iter().rposition(|&p| p == min_prio)
 }
 
 struct ActiveSeq {
     _id: u64,
     dp_idx: usize,
+    task_id: Option<String>,
+    priority: u8,
     prompt_tokens: Vec<i32>,
     cached_tokens: usize,
     /// Total tokens generated so far
@@ -423,6 +479,19 @@ impl SchedulerHandle {
         rx.await.map_err(|_| anyhow::anyhow!("scheduler dropped unpin reply"))
     }
 
+    pub async fn reprioritize(&self, task_id: String, priority: u8) -> Result<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SchedCmd::Reprioritize {
+                task_id,
+                priority,
+                reply: tx,
+            })
+            .map_err(|_| anyhow::anyhow!("scheduler closed"))?;
+        rx.await
+            .map_err(|_| anyhow::anyhow!("scheduler dropped reprioritize reply"))
+    }
+
     pub async fn stats(&self) -> Result<OaspKvStats> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -482,7 +551,7 @@ fn preempt_seq(d: &mut DpState, mut victim: ActiveSeq, kv_preemptions: &mut u64)
     victim.prefilled_len = 0;
     victim.seq_len = 0;
     victim.resumed_from_preempt = true;
-    d.waiting.push_front(WaitingItem::Preempted(victim));
+    insert_waiting_by_priority(&mut d.waiting, WaitingItem::Preempted(victim));
     d.admit_blocked_by_kv = true;
     *kv_preemptions += 1;
     tracing::warn!(
@@ -565,18 +634,23 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                     if req.warm_only && req.warm_all_dp && dp_size > 1 {
                         for di in 1..dp_size {
                             let (dummy_tx, _dummy_rx) = tokio_mpsc::unbounded_channel();
-                            dps[di].waiting.push_back(WaitingItem::New(GenerateRequest {
-                                prompt_tokens: req.prompt_tokens.clone(),
-                                sampling: req.sampling.clone(),
-                                stream_tx: dummy_tx,
-                                oasp_pin_ctx: req.oasp_pin_ctx.clone(),
-                                warm_only: true,
-                                preferred_dp: Some(di),
-                                unpin_ctx_id: None,
-                                warm_all_dp: false,
-                            }));
+                            insert_waiting_by_priority(
+                                &mut dps[di].waiting,
+                                WaitingItem::New(GenerateRequest {
+                                    prompt_tokens: req.prompt_tokens.clone(),
+                                    sampling: req.sampling.clone(),
+                                    stream_tx: dummy_tx,
+                                    oasp_pin_ctx: req.oasp_pin_ctx.clone(),
+                                    warm_only: true,
+                                    preferred_dp: Some(di),
+                                    unpin_ctx_id: None,
+                                    warm_all_dp: false,
+                                    task_id: req.task_id.clone(),
+                                    priority: req.priority,
+                                }),
+                            );
                         }
-                        dps[0].waiting.push_back(WaitingItem::New(req));
+                        insert_waiting_by_priority(&mut dps[0].waiting, WaitingItem::New(req));
                     } else {
                         let loads: Vec<usize> = dps
                             .iter()
@@ -589,7 +663,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         let free_b: Vec<usize> = dps.iter().map(|d| d.bm.free_blocks()).collect();
                         let need_b = (req.prompt_tokens.len() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
                         let best_dp = select_target_dp(&loads, &hits, &free_b, need_b, req.preferred_dp);
-                        dps[best_dp].waiting.push_back(WaitingItem::New(req));
+                        insert_waiting_by_priority(&mut dps[best_dp].waiting, WaitingItem::New(req));
                     }
                 }
                 SchedCmd::Pin {
@@ -623,6 +697,44 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                         any |= d.bm.unpin_ctx(&ctx_id);
                     }
                     let _ = reply.send(any);
+                }
+                SchedCmd::Reprioritize {
+                    task_id,
+                    priority,
+                    reply,
+                } => {
+                    let mut updated = false;
+                    for d in &mut dps {
+                        if let Some(pos) = d
+                            .waiting
+                            .iter()
+                            .position(|it| it.task_id() == Some(task_id.as_str()))
+                        {
+                            if let Some(mut it) = d.waiting.remove(pos) {
+                                it.set_priority(priority);
+                                insert_waiting_by_priority(&mut d.waiting, it);
+                                updated = true;
+                            }
+                        }
+                        let mut reordered_prefill = false;
+                        for seq in &mut d.prefilling {
+                            if seq.task_id.as_deref() == Some(task_id.as_str()) {
+                                seq.priority = priority;
+                                reordered_prefill = true;
+                                updated = true;
+                            }
+                        }
+                        if reordered_prefill {
+                            d.prefilling.sort_by(|a, b| b.priority.cmp(&a.priority));
+                        }
+                        for seq in &mut d.decoding {
+                            if seq.task_id.as_deref() == Some(task_id.as_str()) {
+                                seq.priority = priority;
+                                updated = true;
+                            }
+                        }
+                    }
+                    let _ = reply.send(updated);
                 }
                 SchedCmd::Stats(reply) => {
                     let st = OaspKvStats {
@@ -745,6 +857,8 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                 d.prefilling.push(ActiveSeq {
                                     _id: id,
                                     dp_idx: d.dp_idx,
+                                    task_id: req.task_id,
+                                    priority: req.priority,
                                     all_tokens: req.prompt_tokens.clone(),
                                     prompt_tokens: req.prompt_tokens,
                                     cached_tokens: matched,
@@ -776,6 +890,7 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                                 d.prefilling.push(seq);
                             }
                         }
+                        d.prefilling.sort_by(|a, b| b.priority.cmp(&a.priority));
                     }
                     Err(e) => {
                         if !d.decoding.is_empty() || !d.prefilling.is_empty() {
@@ -1004,7 +1119,10 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                     let need = d.decoding[i].seq_len + q_len + 2;
                     if d.bm.ensure_capacity(&mut d.decoding[i].block_table, need).is_err() {
                         if d.decoding.len() > 1 {
-                            let victim = d.decoding.pop().unwrap();
+                            let prios: Vec<u8> = d.decoding.iter().map(|s| s.priority).collect();
+                            let victim_idx = select_preempt_victim_idx(&prios)
+                                .unwrap_or(d.decoding.len() - 1);
+                            let victim = d.decoding.remove(victim_idx);
                             preempt_seq(d, victim, &mut kv_preemptions);
                             continue 'retry_kv;
                         } else if q_len > 1 {
@@ -1282,5 +1400,44 @@ mod tests {
             let observed = counts[i] as f32 / trials as f32;
             assert!((observed - expected).abs() < 0.02, "idx={i} obs={observed} exp={expected}");
         }
+    }
+
+    #[test]
+    fn priority_waiting_queue_and_preemption_protect_high_priority_racers() {
+        // Victim selection: lowest priority preempted first, LIFO tie-break
+        assert_eq!(select_preempt_victim_idx(&[210, 128, 200]), Some(1));
+        assert_eq!(select_preempt_victim_idx(&[128, 128, 128]), Some(2));
+        assert_eq!(select_preempt_victim_idx(&[80, 210, 80]), Some(2));
+
+        // Waiting queue orders by (priority DESC, FIFO)
+        let mut q = VecDeque::new();
+        for (tid, prio) in [("t_agent_1", 128u8), ("t_batch", 80), ("t_interactive", 200), ("t_agent_2", 128)] {
+            let (tx, _rx) = tokio_mpsc::unbounded_channel();
+            insert_waiting_by_priority(
+                &mut q,
+                WaitingItem::New(GenerateRequest {
+                    prompt_tokens: vec![1, 2, 3],
+                    sampling: SamplingParams::default(),
+                    stream_tx: tx,
+                    oasp_pin_ctx: None,
+                    warm_only: false,
+                    preferred_dp: None,
+                    unpin_ctx_id: None,
+                    warm_all_dp: false,
+                    task_id: Some(tid.to_string()),
+                    priority: prio,
+                }),
+            );
+        }
+        let ordered: Vec<&str> = q.iter().filter_map(|it| it.task_id()).collect();
+        assert_eq!(ordered, vec!["t_interactive", "t_agent_1", "t_agent_2", "t_batch"]);
+
+        // Reprioritizing straggler ("t_batch" -> 210) moves it to the front
+        let pos = q.iter().position(|it| it.task_id() == Some("t_batch")).unwrap();
+        let mut boosted = q.remove(pos).unwrap();
+        boosted.set_priority(210);
+        insert_waiting_by_priority(&mut q, boosted);
+        let after: Vec<&str> = q.iter().filter_map(|it| it.task_id()).collect();
+        assert_eq!(after, vec!["t_batch", "t_interactive", "t_agent_1", "t_agent_2"]);
     }
 }

@@ -106,6 +106,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/oasp/warm", post(handle_oasp_warm))
         .route("/v1/oasp/pin", post(handle_oasp_pin))
         .route("/v1/oasp/unpin", post(handle_oasp_unpin))
+        .route("/v1/oasp/reprioritize", post(handle_oasp_reprioritize))
         .route("/v1/oasp/chat", post(handle_oasp_chat))
         .route("/v1/oasp/kv/stats", get(handle_oasp_kv_stats))
         .with_state(state)
@@ -196,6 +197,41 @@ fn context_length_exceeded_response(prompt_len: usize, max_model_len: usize) -> 
         })),
     )
         .into_response()
+}
+
+fn class_default_priority(class: &str) -> u8 {
+    match class.to_ascii_lowercase().as_str() {
+        "control" => 240,
+        "interactive" => 200,
+        "agent" => 128,
+        "batch" => 80,
+        "background" => 40,
+        _ => 128,
+    }
+}
+
+fn parse_oasp_schedule(body: &Value) -> (Option<String>, u8) {
+    let sched = body.get("x_ominix_schedule");
+    let task_id = body
+        .get("task_id")
+        .or_else(|| sched.and_then(|s| s.get("task_id")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let priority = sched
+        .and_then(|s| s.get("priority"))
+        .or_else(|| body.get("priority"))
+        .and_then(|v| v.as_u64())
+        .map(|p| p.min(255) as u8)
+        .or_else(|| {
+            sched
+                .and_then(|s| s.get("class"))
+                .or_else(|| body.get("class"))
+                .and_then(|v| v.as_str())
+                .map(class_default_priority)
+        })
+        .unwrap_or(128);
+    (task_id, priority)
 }
 
 fn parse_sampling(
@@ -474,6 +510,7 @@ async fn handle_chat_completions(
         .unwrap_or(&st.model_name)
         .to_string();
 
+    let (task_id, priority) = parse_oasp_schedule(&body);
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     if let Err(e) = st.scheduler.enqueue(GenerateRequest {
         prompt_tokens: prompt_ids,
@@ -484,6 +521,8 @@ async fn handle_chat_completions(
         preferred_dp: None,
         unpin_ctx_id: None,
         warm_all_dp: false,
+        task_id,
+        priority,
     }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -779,6 +818,8 @@ async fn handle_completions(
         preferred_dp: None,
         unpin_ctx_id: None,
         warm_all_dp: false,
+        task_id: None,
+        priority: 128,
     }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -905,6 +946,8 @@ async fn handle_oasp_warm(
         preferred_dp,
         unpin_ctx_id: None,
         warm_all_dp,
+        task_id: None,
+        priority: 220,
     }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1107,6 +1150,50 @@ async fn handle_oasp_unpin(
     }
 }
 
+async fn handle_oasp_reprioritize(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(task_id) = body
+        .get("task_id")
+        .or_else(|| body.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": "missing 'task_id' or 'id'"}})),
+        )
+            .into_response();
+    };
+    let priority = body
+        .get("priority")
+        .and_then(|v| v.as_u64())
+        .map(|p| p.min(255) as u8)
+        .or_else(|| {
+            body.get("class")
+                .and_then(|v| v.as_str())
+                .map(class_default_priority)
+        })
+        .unwrap_or(210);
+
+    match st.scheduler.reprioritize(task_id.clone(), priority).await {
+        Ok(updated) => Json(json!({
+            "ok": true,
+            "task_id": task_id,
+            "priority": priority,
+            "updated": updated
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": {"message": e.to_string()}})),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_oasp_chat(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -1156,6 +1243,7 @@ async fn handle_oasp_chat(
         .map(|v| v.clamp(1_000, 600_000));
     let sched_pin_ttl = explicit_pin_ttl.or(tool_wait_pin_ttl);
 
+    let (task_id, priority) = parse_oasp_schedule(&body);
     let base_prompt_ids = prompt_ids.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
     if let Err(e) = st.scheduler.enqueue(GenerateRequest {
@@ -1167,6 +1255,8 @@ async fn handle_oasp_chat(
         preferred_dp,
         unpin_ctx_id: parent_id,
         warm_all_dp: false,
+        task_id,
+        priority,
     }) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1636,5 +1726,25 @@ mod tests {
         assert_eq!(body["error"]["type"], "invalid_request_error");
         let msg = body["error"]["message"].as_str().unwrap();
         assert!(msg.contains("maximum context length is 93568 tokens"));
+    }
+
+    #[test]
+    fn parses_oasp_schedule_task_id_and_priority() {
+        let (tid, prio) = parse_oasp_schedule(&json!({
+            "task_id": "tsk_racer_a",
+            "x_ominix_schedule": {"class": "interactive", "priority": 210}
+        }));
+        assert_eq!(tid.as_deref(), Some("tsk_racer_a"));
+        assert_eq!(prio, 210);
+
+        let (tid2, prio2) = parse_oasp_schedule(&json!({
+            "x_ominix_schedule": {"class": "batch", "task_id": "tsk_bg_1"}
+        }));
+        assert_eq!(tid2.as_deref(), Some("tsk_bg_1"));
+        assert_eq!(prio2, 80);
+
+        let (tid3, prio3) = parse_oasp_schedule(&json!({}));
+        assert!(tid3.is_none());
+        assert_eq!(prio3, 128);
     }
 }
