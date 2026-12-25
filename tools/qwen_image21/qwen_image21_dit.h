@@ -162,6 +162,7 @@ private:
     aclmdlRI step_graph_ = nullptr;
     void *graph_lat_ptr_ = nullptr;
     void *graph_out_ptr_ = nullptr;
+    void *graph_ws_ptr_ = nullptr;
     int   graph_S_img_ = 0;
     int   graph_L_txt_ = 0;
 

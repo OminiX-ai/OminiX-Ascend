@@ -60,6 +60,7 @@ void QwenImage21DiT::destroy_step_graph_() {
     step_graph_ = nullptr;
     graph_lat_ptr_ = nullptr;
     graph_out_ptr_ = nullptr;
+    graph_ws_ptr_ = nullptr;
 }
 
 void QwenImage21DiT::release() {
@@ -949,7 +950,7 @@ bool QwenImage21DiT::forward_step_optimized_(void *latents_f16_dev, int step_idx
         if (step_graph_ != nullptr &&
             graph_lat_ptr_ == latents_f16_dev &&
             graph_out_ptr_ == noise_pred_f16_dev &&
-            graph_S_img_ == S_img_ && graph_L_txt_ == L_txt_) {
+            graph_ws_ptr_ == *ws_ptr_ && graph_S_img_ == S_img_ && graph_L_txt_ == L_txt_) {
             if (g_cann.aclmdlRIExecuteAsync(step_graph_, stream_) == ACL_SUCCESS) return true;
             destroy_step_graph_();
         }
@@ -966,6 +967,7 @@ bool QwenImage21DiT::forward_step_optimized_(void *latents_f16_dev, int step_idx
                     graph_lat_ptr_ = latents_f16_dev;
                     graph_out_ptr_ = noise_pred_f16_dev;
                     graph_S_img_   = S_img_;
+                    graph_ws_ptr_  = *ws_ptr_;
                     graph_L_txt_   = L_txt_;
                 } else {
                     g_cann.aclmdlRIDestroy(g);
@@ -1217,7 +1219,7 @@ bool QwenImage21DiT::forward_step_sp_(void *latents_f16_dev, int step_idx, void 
         if (step_graph_ != nullptr &&
             graph_lat_ptr_ == latents_f16_dev &&
             graph_out_ptr_ == pred_loc_f16_dev &&
-            graph_S_img_ == S_img_ && graph_L_txt_ == L_txt_) {
+            graph_ws_ptr_ == *ws_ptr_ && graph_S_img_ == S_img_ && graph_L_txt_ == L_txt_) {
             if (g_cann.aclmdlRIExecuteAsync(step_graph_, stream_) == ACL_SUCCESS) return true;
             destroy_step_graph_();
         }
@@ -1233,6 +1235,7 @@ bool QwenImage21DiT::forward_step_sp_(void *latents_f16_dev, int step_idx, void 
                     graph_lat_ptr_ = latents_f16_dev;
                     graph_out_ptr_ = pred_loc_f16_dev;
                     graph_S_img_   = S_img_;
+                    graph_ws_ptr_  = *ws_ptr_;
                     graph_L_txt_   = L_txt_;
                     if (sp_rank_ == 0) {
                         fprintf(stderr, "[qimg21_dit] captured 32L Ulysses SP=%d AclGraph (SL_img=%d, HL=%d)\n",

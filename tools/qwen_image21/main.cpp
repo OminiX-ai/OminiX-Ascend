@@ -163,9 +163,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    void *ws = nullptr;
-    size_t ws_cap = 0; qwen_cann::ensure_workspace(ws, ws_cap, 1536ULL << 20);
-
     qimg21::Qwen3VLTextEncoder te;
     qimg21::QwenImage21VAE vae;
 
@@ -183,22 +180,19 @@ int main(int argc, char **argv) {
         size_t sp_loc_cap = 0;
     };
     std::vector<RankWorker> workers(n_ranks);
+    workers[0].dev = device_id;
+    workers[0].stream = stream;
+    qwen_cann::ensure_workspace(workers[0].ws, workers[0].ws_cap, 2048ULL << 20);
+    workers[0].dit = std::make_unique<qimg21::QwenImage21DiT>();
     const size_t lat_elems = static_cast<size_t>(S_img) * 64;
 
     auto t_load0 = std::chrono::high_resolution_clock::now();
-    if (!te.init(model_dir, stream, ws, ws_cap)) return 1;
-    if (!vae.init(model_dir, stream, ws, ws_cap, device_id, false)) return 1;
-
-    workers[0].dev = device_id;
-    workers[0].stream = stream;
-    workers[0].ws = ws;
-    workers[0].ws_cap = ws_cap;
-    workers[0].dit = std::make_unique<qimg21::QwenImage21DiT>();
+    if (!te.init(model_dir, stream, workers[0].ws, workers[0].ws_cap)) return 1;
+    if (!vae.init(model_dir, stream, workers[0].ws, workers[0].ws_cap, device_id, false)) return 1;
 
     bool init_ok = true;
     if (n_ranks == 1) {
         init_ok = workers[0].dit->init(model_dir, baseline, stream, workers[0].ws, workers[0].ws_cap, device_id, 0, 1, nullptr, 0, 1);
-        ws = workers[0].ws; ws_cap = workers[0].ws_cap;
         g_cann.aclrtMalloc(&workers[0].lat_dev,     lat_elems * sizeof(uint16_t), ACL_MEM_MALLOC_HUGE_FIRST);
         g_cann.aclrtMalloc(&workers[0].lat_f32_dev, lat_elems * sizeof(float),    ACL_MEM_MALLOC_HUGE_FIRST);
         g_cann.aclrtMalloc(&workers[0].pred_dev,    lat_elems * sizeof(uint16_t), ACL_MEM_MALLOC_HUGE_FIRST);
@@ -234,7 +228,6 @@ int main(int argc, char **argv) {
         }
         for (auto &th : ths) th.join();
         g_cann.aclrtSetDevice(device_id);
-        ws = workers[0].ws; ws_cap = workers[0].ws_cap;
         for (int ok : oks) if (!ok) init_ok = false;
     }
     if (!init_ok) return 1;

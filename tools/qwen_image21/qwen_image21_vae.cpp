@@ -359,7 +359,7 @@ bool QwenImage21VAE::decode_to_rgb(const std::vector<float> &latents_seq_f32, in
     };
 
     void *out_dev = nullptr;
-    if (vae_graph_ && vae_graph_H_ == lat_H && vae_graph_W_ == lat_W) {
+    if (vae_graph_ && vae_graph_ws_ == *ws_ptr_ && vae_graph_H_ == lat_H && vae_graph_W_ == lat_W) {
         g_cann.aclmdlRIExecuteAsync(vae_graph_, stream_);
         out_dev = vae_graph_out_;
     } else if (g_cann.has_aclgraph()) {
@@ -368,7 +368,7 @@ bool QwenImage21VAE::decode_to_rgb(const std::vector<float> &latents_seq_f32, in
         if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
             out_dev = run_vae_body();
             if (g_cann.aclmdlRICaptureEnd(stream_, &vae_graph_) == ACL_SUCCESS && vae_graph_) {
-                vae_graph_H_ = lat_H; vae_graph_W_ = lat_W; vae_graph_out_ = out_dev;
+                vae_graph_H_ = lat_H; vae_graph_W_ = lat_W; vae_graph_out_ = out_dev; vae_graph_ws_ = *ws_ptr_;
                 g_cann.aclmdlRIExecuteAsync(vae_graph_, stream_);
             } else {
                 vae_graph_ = nullptr;
@@ -458,7 +458,7 @@ bool QwenImage21VAE::encode_mid_async(const std::vector<float> &latents_seq_f32,
                                 ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
     };
 
-    if (mid_graph_ && mid_graph_H_ == lat_H && mid_graph_W_ == lat_W) {
+    if (mid_graph_ && mid_graph_ws_ == *ws_ptr_ && mid_graph_H_ == lat_H && mid_graph_W_ == lat_W) {
         if (g_cann.aclmdlRIExecuteAsync(mid_graph_, stream_) == ACL_SUCCESS) return true;
         g_cann.aclmdlRIDestroy(mid_graph_); mid_graph_ = nullptr;
     }
@@ -471,7 +471,7 @@ bool QwenImage21VAE::encode_mid_async(const std::vector<float> &latents_seq_f32,
             aclmdlRI g = nullptr;
             if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g) {
                 if (*ws_ptr_ == prev_ws) {
-                    mid_graph_ = g; mid_graph_H_ = lat_H; mid_graph_W_ = lat_W;
+                    mid_graph_ = g; mid_graph_H_ = lat_H; mid_graph_W_ = lat_W; mid_graph_ws_ = *ws_ptr_;
                 } else {
                     g_cann.aclmdlRIDestroy(g);
                 }
@@ -542,7 +542,7 @@ bool QwenImage21VAE::decode_up_strip_to_rgb(int lat_H, int lat_W, int y_core0, i
     };
 
     void *out_dev = nullptr;
-    if (up_graph_ && up_graph_H_ == strip_h && up_graph_W_ == lat_W) {
+    if (up_graph_ && up_graph_ws_ == *ws_ptr_ && up_graph_H_ == strip_h && up_graph_W_ == lat_W) {
         if (g_cann.aclmdlRIExecuteAsync(up_graph_, stream_) == ACL_SUCCESS) {
             out_dev = up_graph_out_;
         } else {
@@ -559,7 +559,7 @@ bool QwenImage21VAE::decode_up_strip_to_rgb(int lat_H, int lat_W, int y_core0, i
                 aclmdlRI g = nullptr;
                 if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g) {
                     if (*ws_ptr_ == prev_ws) {
-                        up_graph_ = g; up_graph_H_ = strip_h; up_graph_W_ = lat_W; up_graph_out_ = cap_out;
+                        up_graph_ = g; up_graph_H_ = strip_h; up_graph_W_ = lat_W; up_graph_out_ = cap_out; up_graph_ws_ = *ws_ptr_;
                     } else {
                         g_cann.aclmdlRIDestroy(g);
                     }

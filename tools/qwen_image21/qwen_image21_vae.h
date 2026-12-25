@@ -60,12 +60,15 @@ private:
     aclmdlRI vae_graph_ = nullptr;
     int vae_graph_H_ = 0, vae_graph_W_ = 0;
     void *vae_graph_out_ = nullptr;
+    void *vae_graph_ws_ = nullptr;
 
     aclmdlRI mid_graph_ = nullptr;
     int mid_graph_H_ = 0, mid_graph_W_ = 0;
+    void *mid_graph_ws_ = nullptr;
     aclmdlRI up_graph_ = nullptr;
     int up_graph_H_ = 0, up_graph_W_ = 0;
     void *up_graph_out_ = nullptr;
+    void *up_graph_ws_ = nullptr;
 
     std::vector<float> latents_mean_; // [64]
     std::vector<float> latents_std_;  // [64]
