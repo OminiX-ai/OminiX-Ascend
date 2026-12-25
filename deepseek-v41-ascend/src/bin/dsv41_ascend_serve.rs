@@ -1,10 +1,11 @@
 use anyhow::Result;
 use deepseek_v41_ascend::chat::{Template, Tokens};
-use deepseek_v41_ascend::config::ParallelMode;
+use deepseek_v41_ascend::config::{ClusterConfig, ParallelPlan};
 use deepseek_v41_ascend::kv_cache::KV_BLOCK_SIZE;
 use deepseek_v41_ascend::model::DeepSeekV41Engine;
 use deepseek_v41_ascend::scheduler::ContinuousScheduler;
 use deepseek_v41_ascend::server::{build_router, ServerState};
+use deepseek_v41_ascend::vision::VisionCache;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -21,14 +22,23 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let model_dir = env_or("DSV41_MODEL_DIR", "/data/models/DeepSeek-V4.1-Flash-1017-w4a8");
+    let model_dir = env_or("DSV41_MODEL_DIR", "/data/models/DeepSeek-V4.1-Flash-1214");
     let model_name = env_or("DSV41_MODEL_NAME", "dsv41");
-    let mode_str = env_or("DSV41_MODE", "throughput");
     let host = env_or("DSV41_HOST", "0.0.0.0");
     let port: u16 = env_or("DSV41_PORT", "8000").parse()?;
     let max_seqs_per_dp: usize = env_or("DSV41_MAX_SEQS_PER_DP", "32").parse()?;
     let max_batched_tokens: usize = env_or("DSV41_MAX_BATCHED_TOKENS", "2048").parse()?;
-    let max_model_len: usize = env_or("DSV41_MAX_MODEL_LEN", "131072").parse()?;
+    let max_model_len_override: Option<usize> = std::env::var("DSV41_MAX_MODEL_LEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse())
+        .transpose()?;
+    let max_kv_blocks_override: Option<usize> = std::env::var("DSV41_MAX_KV_BLOCKS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse())
+        .transpose()?;
+    let l2_ram_gb: usize = env_or("DSV41_L2_RAM_GB", "1024").parse()?;
     let load_mtp = env_or("DSV41_LOAD_MTP", "1") != "0";
     let max_spec_k: usize = if load_mtp {
         env_or("DSV41_SPEC_K", "5").parse()?
@@ -37,14 +47,23 @@ async fn main() -> Result<()> {
     };
     let pre_capture = env_or("DSV41_PRE_CAPTURE", "1") != "0";
 
-    let mode = ParallelMode::from_str_name(&mode_str)?;
+    let mode = ParallelPlan::from_env("throughput")?;
+    let cluster = ClusterConfig::from_env(mode)?;
     tracing::info!(
         "Starting OminiX-Ascend Pure-Rust DeepSeek-V4.1-Flash Server (ZERO PYTHON): \
-         mode={} (DP={} TP={} EP={}), dspark_mtp={} (max_k={}), model_dir={}, listen={}:{}",
+         mode={} (nnodes={} local_npus={} DP={} TP={} EP={} DSparkEP={}, node={}/{} master={:?} rank_table={:?}), \
+         dspark_mtp={} (max_k={}), model_dir={}, listen={}:{}",
         mode.name(),
+        mode.nnodes,
+        mode.local_npus,
         mode.dp_size(),
         mode.tp_size(),
         mode.ep_size(),
+        mode.dspark_ep_size(),
+        cluster.node_rank,
+        cluster.nnodes,
+        cluster.master_addr,
+        cluster.rank_table_file,
         load_mtp,
         max_spec_k,
         model_dir,
@@ -52,15 +71,22 @@ async fn main() -> Result<()> {
         port
     );
 
-    let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let tokens = Arc::new(Tokens::load(&model_dir).map_err(|e| anyhow::anyhow!("{e}"))?);
-    let engine = Arc::new(DeepSeekV41Engine::load(
+    let engine = Arc::new(DeepSeekV41Engine::load_with_cluster(
         &model_dir,
         mode,
         load_mtp,
-        None,
+        max_kv_blocks_override,
         max_seqs_per_dp + 4,
+        cluster.clone(),
     )?);
+
+    // Non-master cluster nodes run lockstep RoCE HCCL worker daemon (no HTTP listener)
+    if !cluster.is_master() {
+        return engine.serve_cluster_worker();
+    }
+
+    let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let tokens = Arc::new(Tokens::load(&model_dir).map_err(|e| anyhow::anyhow!("{e}"))?);
     if pre_capture {
         let dec_buckets: Vec<usize> = [1, 2, 4, 8, 12, 16, 24, 32]
             .into_iter()
@@ -85,10 +111,26 @@ async fn main() -> Result<()> {
         }
     }
     let physical_max_len = engine.num_kv_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
-    let max_model_len = max_model_len.min(physical_max_len).max(KV_BLOCK_SIZE);
+    let model_cfg_max_len = engine.cfg.effective_max_position_embeddings();
+    let rope_safe_max_len = 131_072usize;
+    let requested_max_len = max_model_len_override.unwrap_or(model_cfg_max_len);
+    let max_model_len = requested_max_len
+        .min(physical_max_len)
+        .min(rope_safe_max_len)
+        .max(KV_BLOCK_SIZE);
+    let num_kv_blocks = engine.num_kv_blocks;
+    let kdn_profile_id = engine.cfg.kdn_profile_id();
+    let node_id = std::env::var("DSV41_NODE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("ascend-910b-{}", mode.name()));
+    let vision_config = engine.vision_config.clone();
+    let vision_enabled = vision_config.is_some();
     let scheduler = ContinuousScheduler::start(
         engine,
         Arc::clone(&tokens),
+        model_name.clone(),
         max_seqs_per_dp,
         max_batched_tokens,
         max_spec_k,
@@ -96,18 +138,30 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(ServerState {
         model_name,
+        node_id: node_id.clone(),
         mode,
         max_model_len,
+        num_kv_blocks,
+        load_mtp,
+        kdn_profile_id: kdn_profile_id.clone(),
         template,
         tokens,
         scheduler,
         oasp_ctxs: tokio::sync::RwLock::new(Default::default()),
+        vision_config,
+        vision_cache: std::sync::Mutex::new(VisionCache::new(256)),
+        l2_ram_kv: Arc::new(lmkdn::store::MemoryKvStore::new(
+            l2_ram_gb.saturating_mul(1024 * 1024 * 1024),
+        )),
+        l2_ram_spills: std::sync::atomic::AtomicU64::new(0),
+        l2_ram_restores: std::sync::atomic::AtomicU64::new(0),
+        l2_ram_restored_chunks: std::sync::atomic::AtomicU64::new(0),
     });
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
-        "Listening on http://{addr} (max_model_len={max_model_len}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,kv/stats}}, /metrics)"
+        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, l2_ram_gb={l2_ram_gb}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,reprioritize,kv/stats,kv/directory,kv/export,kv/import,kv/l2_spill,kv/l2_restore}}, /metrics)"
     );
     axum::serve(listener, app).await?;
     Ok(())

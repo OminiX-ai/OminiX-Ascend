@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use glm53_ascend::chat::{ChatRequest, Template, Tokens};
-use glm53_ascend::config::ParallelMode;
+use glm53_ascend::config::{ClusterConfig, ParallelMode};
 use glm53_ascend::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
 use glm53_ascend::model::{DecodeSeqInput, Glm53Engine, MtpConfig, MtpSeqSpec, PrefillSeqInput};
 use glm53_ascend::scheduler::PREFILL_CHUNK_SIZE;
@@ -199,6 +199,21 @@ fn main() -> Result<()> {
     let mut long_ctx_len = 4096usize;
     let mut do_profile = true;
     let mut do_diag = false;
+    let mut nnodes_override: Option<usize> = std::env::var("GLM53_NNODES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let mut node_rank: usize = std::env::var("GLM53_NODE_RANK")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut master_addr: Option<String> = std::env::var("GLM53_MASTER_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut connect_timeout_secs: u64 = std::env::var("GLM53_CLUSTER_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
 
     let mut i = 1;
     while i < args.len() {
@@ -210,17 +225,31 @@ fn main() -> Result<()> {
             "--long-ctx" => { i += 1; long_ctx_len = args[i].parse()?; }
             "--no-profile" => { do_profile = false; }
             "--diag" => { do_diag = true; }
+            "--nnodes" => { i += 1; nnodes_override = Some(args[i].parse()?); }
+            "--node-rank" => { i += 1; node_rank = args[i].parse()?; }
+            "--master-addr" => { i += 1; master_addr = Some(args[i].clone()); }
+            "--connect-timeout-secs" => { i += 1; connect_timeout_secs = args[i].parse()?; }
             other => anyhow::bail!("Unknown arg: {other}"),
         }
         i += 1;
     }
 
     if model_dir.is_empty() {
-        anyhow::bail!("Usage: glm53-parity-check --model <MODEL_DIR> [--mode perf|throughput] [--spec-k 3] [--long-ctx 8192] (or set GLM53_MODEL_DIR)");
+        anyhow::bail!("Usage: glm53-parity-check --model <MODEL_DIR> [--mode perf|throughput|cluster-perf|cluster-throughput] [--spec-k 3] [--long-ctx 8192] [--nnodes 1|2] [--node-rank 0|1] [--master-addr HOST:PORT] (or set GLM53_MODEL_DIR)");
     }
 
     let mode = ParallelMode::from_str_name(&mode_str)?;
-    let engine = Glm53Engine::load(&model_dir, mode, spec_k > 0)?;
+    let cluster_cfg = ClusterConfig {
+        nnodes: nnodes_override.unwrap_or_else(|| mode.nnodes()),
+        node_rank,
+        master_addr,
+        connect_timeout_secs,
+    };
+    cluster_cfg.validate_for_mode(mode)?;
+    let engine = Glm53Engine::load_with_cluster(&model_dir, mode, spec_k > 0, cluster_cfg.clone())?;
+    if !cluster_cfg.is_master() {
+        return engine.serve_cluster_worker();
+    }
     let template = Template::new().map_err(|e| anyhow::anyhow!(e))?;
     let tokens = Tokens::load(&model_dir, &engine.cfg.eos_ids()).map_err(|e| anyhow::anyhow!(e))?;
     let mut bm = PrefixBlockManager::new(engine.num_kv_blocks);

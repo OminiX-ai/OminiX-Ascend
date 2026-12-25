@@ -1,0 +1,11 @@
+cases:
+- operator: MxFp4DequantBf16
+  case_id: 1
+  input_shape: [[7168, 768], [7168, 48]]
+  dtype: [uint8, uint8]
+  note: "Mistral 5 LatentMoE expert w1 [7168, 1536]"
+- operator: MxFp4DequantBf16
+  case_id: 2
+  input_shape: [[1536, 3584], [1536, 224]]
+  dtype: [uint8, uint8]
+  note: "Mistral 5 LatentMoE expert w2 [1536, 7168]"

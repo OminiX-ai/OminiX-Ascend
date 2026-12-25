@@ -1,0 +1,20 @@
+operator:
+  name: GatedDeltaProductStep
+  category: FusedComposite
+  difficulty: L5
+  description: Mistral 5 Flash Rank-3 Householder Gated Delta Product 状态递推核（UB 常驻状态 + 打包布局 + MTP 快照）
+  formula: "S = exp(max(-exp(A_log)*softplus(d+dt_bias), lb)) * S; for j in 0..3: S += (2*sigmoid(b_j)) * (v_j - S@k_hat_j) @ k_hat_j^T; y = q_scale * S @ q_hat"
+  shape_support: "conv_qkv: [T, 704*H], qkv_gate_db: [T, 772*H], a_log/dt_bias: [H], init_state: [H, 64, 128]"
+  inputs:
+  - {name: conv_qkv, shape: "[T, 704*H]", dtype: [bfloat16], description: "经因果 Conv1d+SiLU 后的打包 Q(128*H), K(384*H), V(192*H)"}
+  - {name: qkv_gate_db, shape: "[T, 772*H]", dtype: [bfloat16], description: "打包线性投影，尾部含 decay(H) 与 beta(3*H)"}
+  - {name: a_log, shape: "[H]", dtype: [float32], description: "对数衰减基参数"}
+  - {name: dt_bias, shape: "[H]", dtype: [float32], description: "步长偏置"}
+  - {name: init_state, shape: "[H, 64, 128]", dtype: [float32], description: "初始 SSM 状态"}
+  outputs:
+  - {name: out, shape: "[T, H, 64]", dtype: [bfloat16], description: "状态读取输出"}
+  - {name: out_state, shape: "[H, 64, 128] or [T, H, 64, 128]", dtype: [float32], description: "末态或全步 MTP 快照"}
+  attrs:
+  - {name: save_snaps, type: bool, default: false, description: "是否保存每步状态快照供 MTP 无损回滚"}
+  - {name: lower_bound, type: float, default: -20.0, description: "对数衰减下界"}
+  - {name: q_scale, type: float, default: 0.0883883476, description: "1 / sqrt(128)"}

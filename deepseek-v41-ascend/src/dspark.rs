@@ -1,11 +1,12 @@
 use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
-use crate::config::{ModelConfig, ParallelMode};
+use crate::config::{ModelConfig, ParallelPlan};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
 use crate::model::{apply_partial_rope_inplace, SharedSync, MAX_GRAPH_BT_COLS};
 use crate::rope::RopeTables;
-use crate::weights::{DsparkLayerWeights, DsparkWeights, RankWeights};
+use crate::weights::{DsparkLayerWeights, DsparkRoutedExperts, DsparkWeights, RankWeights};
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -15,7 +16,7 @@ pub const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
 
 /// Input for ONE DP replica to commit accepted target context KV (+ optional C2 carry)
 /// and propose `k_draft` speculative tokens per active request via DSpark 3-layer parallel MTP.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DsparkProposeBatch {
     /// If true, project and scatter context KV from the just-completed target step (`dspark_ctx_hidden`).
     /// False after eager prefill (which already commits context KV inline) or for dummy batches.
@@ -131,15 +132,16 @@ pub(crate) fn commit_accepted_c2_carries(
     Ok(())
 }
 
-/// Zero-Sync BF16 EP8 MoE for DSpark draft layers (`128` experts = `16`/card, `top_k = 3`,
-/// overlapped BF16 `shared_experts` on `aux_stream`, custom Ascend C fused router+pack & unpack+mask).
+/// Zero-Sync BF16 EP8/EP16 MoE for DSpark draft layers (`128` experts = `16`/card on EP8 or `8`/card on EP16,
+/// `top_k = 3`, overlapped BF16 `shared_experts` on `aux_stream`, custom Ascend C fused router+pack & unpack+mask).
 #[allow(clippy::too_many_arguments)]
-fn run_dspark_moe_ep8_zerosync<F>(
-    rank: usize,
+fn run_dspark_moe_ep_zerosync<F>(
     ctx: &mut DeviceCtx,
     x_norm_sp: &Tensor, // [t_local, 5120] BF16
     layer: &DsparkLayerWeights,
-    ep_comm: &HcclHandle,
+    dspark_ep_comm: &HcclHandle,
+    n_experts: i64,
+    top_k: i64,
     routed_scaling_factor: f32,
     swiglu_limit: f64,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
@@ -149,13 +151,13 @@ where
     F: FnMut(&mut DeviceCtx) -> Result<()>,
 {
     let t_local = x_norm_sp.shape[0];
-    let t_ep = t_local * 8;
-    let h = 5120i64;
-    let top_k = 3i64;
-    let n_experts = 128i64;
-    let n_local_experts = 16i64;
+    let ep_size = dspark_ep_comm.world_size as i64;
+    let ep_rank = dspark_ep_comm.rank as i64;
+    let t_ep = t_local * ep_size;
+    let h = x_norm_sp.shape[1];
+    let n_local_experts = n_experts / ep_size;
     let num_pairs = t_ep * top_k;
-    let first_exp = (rank as i64) * n_local_experts;
+    let first_exp = ep_rank * n_local_experts;
     let last_exp = first_exp + n_local_experts;
 
     // 1. Fork `aux_stream` for BF16 `shared_experts` concurrently with router+pack + EP8 AllGather!
@@ -186,9 +188,9 @@ where
         routed_scaling_factor,
     )?;
 
-    // 3. Single EP8 AllGather(BF16)
+    // 3. Single DSpark EP AllGather(BF16)
     let packed_ep = ctx.arena_alloc(&[t_ep, PACK_COLS_BF16], DType::BF16)?;
-    ep_comm.all_gather(
+    dspark_ep_comm.all_gather(
         packed_sp.buf.ptr,
         packed_ep.buf.ptr,
         (t_local * PACK_COLS_BF16) as u64,
@@ -231,29 +233,38 @@ where
         Some(&mut expanded_scale_dummy),
     )?;
 
-    // 6. Local 16-expert BF16 NZ GMM1 -> ClippedSwiglu(10.0) -> BF16 NZ GMM2
+    // 6. Local 16-expert GMM1 -> ClippedSwiglu(10.0) -> GMM2 (BF16 NZ on 1017, compact Group-32 W4A16 on 1214!)
     let mut gmm1_bf16 = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
-    ops::grouped_matmul_bf16_nz(
-        ctx,
-        &expanded_x,
-        &layer.experts_w13_nz,
-        &expert_tokens,
-        1,
-        &mut gmm1_bf16,
-    )?;
-
     let mut mid_bf16 = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-    ops::clipped_swiglu(ctx, &gmm1_bf16, swiglu_limit, &mut mid_bf16)?;
-
     let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-    ops::grouped_matmul_bf16_nz(
-        ctx,
-        &mid_bf16,
-        &layer.experts_w2_nz,
-        &expert_tokens,
-        1,
-        &mut gmm2_out,
-    )?;
+    match &layer.routed_experts {
+        DsparkRoutedExperts::Bf16Nz { w13_nz, w2_nz } => {
+            ops::grouped_matmul_bf16_nz(ctx, &expanded_x, w13_nz, &expert_tokens, 1, &mut gmm1_bf16)?;
+            ops::clipped_swiglu(ctx, &gmm1_bf16, swiglu_limit, &mut mid_bf16)?;
+            ops::grouped_matmul_bf16_nz(ctx, &mid_bf16, w2_nz, &expert_tokens, 1, &mut gmm2_out)?;
+        }
+        DsparkRoutedExperts::W4A16Group32(w4a16) => {
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &expanded_x,
+                &w4a16.w13_packed,
+                &w4a16.w13_scale,
+                &expert_tokens,
+                1,
+                &mut gmm1_bf16,
+            )?;
+            ops::clipped_swiglu(ctx, &gmm1_bf16, swiglu_limit, &mut mid_bf16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &mid_bf16,
+                &w4a16.w2_packed,
+                &w4a16.w2_scale,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+        }
+    }
 
     // 7. Local unpermute -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp
     let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
@@ -264,7 +275,7 @@ where
         Some(&masked_w_bf16),
         &mut routed_ep,
     )?;
-    ep_comm.reduce_scatter_sum(
+    dspark_ep_comm.reduce_scatter_sum(
         routed_ep.buf.ptr,
         ffn_out_sp.buf.ptr,
         (t_local * h) as u64,
@@ -513,14 +524,14 @@ impl DsparkGraphManager {
 /// ZERO host calls, ZERO D2H syncs between Markov steps!
 #[allow(clippy::too_many_arguments)]
 fn run_dspark_draft_graph_body(
-    rank: usize,
+    _rank: usize,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
     kv: &mut KvCachePool,
-    ep_comm: &HcclHandle,
+    dspark_ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     gbuf: &mut DsparkGraphBufs,
 ) -> Result<()> {
@@ -554,9 +565,10 @@ fn run_dspark_draft_graph_body(
     let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
     let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
 
-    // 1. Sequence-Parallel Embedding (`dspark.embed`) -> `[tl, 4, 5120]` + `pre_mix_sp`
+    // 1. Sequence-Parallel Embedding (`dspark.embed` or tied backbone `weights.embed`) -> `[tl, 4, 5120]` + `pre_mix_sp`
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    ops::embedding(ctx, &dspark.embed, &gbuf.input_ids_sp, &mut emb_sp)?;
+    let dspark_embed = dspark.embed.as_ref().unwrap_or(&weights.embed);
+    ops::embedding(ctx, dspark_embed, &gbuf.input_ids_sp, &mut emb_sp)?;
 
     let mut hidden_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
     let mut hidden_next_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
@@ -737,12 +749,13 @@ fn run_dspark_draft_graph_body(
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
-        run_dspark_moe_ep8_zerosync(
-            rank,
+        run_dspark_moe_ep_zerosync(
             ctx,
             &x_norm_sp,
             layer,
-            ep_comm,
+            dspark_ep_comm,
+            tc.dspark_n_routed_experts as i64,
+            tc.dspark_num_experts_per_tok as i64,
             tc.routed_scaling_factor as f32,
             tc.swiglu_limit,
             &mut ffn_out_sp,
@@ -809,7 +822,8 @@ fn run_dspark_draft_graph_body(
     // 4. Base Vocab-Parallel LM Head `[tt, vocab/TP]` + K-step Sequential Markov Chain (ZERO D2H syncs!)
     let v_len = weights.vocab_shard_len as i64;
     let mut base_logits_bf16 = ctx.arena_alloc(&[tt, v_len], DType::BF16)?;
-    ops::matmul(ctx, &y_norm, &dspark.head_nz, &mut base_logits_bf16)?;
+    let dspark_head = dspark.head_nz.as_ref().unwrap_or(&weights.head_nz);
+    ops::matmul(ctx, &y_norm, dspark_head, &mut base_logits_bf16)?;
 
     let prev_tok = ctx.arena_alloc(&[bc], DType::I32)?;
     ops::inplace_copy_acl(ctx, &prev_tok.to_acl()?, &gbuf.anchor_tokens.to_acl()?)?;
@@ -888,16 +902,18 @@ fn run_dspark_draft_graph_body(
 /// Execute ONE synchronized DSpark commit + propose step on one NPU worker.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_rank_dspark_propose(
-    rank: usize,
+    local_rank: usize,
+    global_rank: usize,
     b_cap: usize,
     k_draft: usize,
+    force_graph_capture: bool,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
     kv: &mut KvCachePool,
-    ep_comm: &HcclHandle,
+    dspark_ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     req: &DsparkProposeBatch,
     last_ctx_hidden: Option<&Tensor>,
@@ -915,7 +931,7 @@ pub(crate) fn run_rank_dspark_propose(
     let dspark = weights.dspark.as_ref().context("DSpark weights not loaded")?;
     let tc = &cfg.text_config;
     let tp_size = mode.tp_size();
-    let tp_rank = mode.tp_rank_of(rank);
+    let tp_rank = mode.tp_rank_of(global_rank);
     let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
     let head_dim = tc.head_dim as i64;
     let eps = tc.rms_norm_eps;
@@ -966,10 +982,10 @@ pub(crate) fn run_rank_dspark_propose(
     let my_need = !dspark_mgr.graphs.contains_key(&key);
     {
         let mut f = sync.graph_capture_flags.lock().unwrap();
-        f[rank] = my_need;
+        f[local_rank] = my_need;
     }
     sync.barrier_all.wait();
-    let any_need = sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
+    let any_need = force_graph_capture || sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
     sync.barrier_all.wait();
 
     let gbuf = dspark_mgr.bufs.get_mut(&key).unwrap();
@@ -1005,11 +1021,11 @@ pub(crate) fn run_rank_dspark_propose(
         // Phase A: eager warmup run (also produces real draft tokens for this step!)
         ctx.arena_reset_to(0);
         run_dspark_draft_graph_body(
-            rank, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+            global_rank, cfg, mode, ctx, weights, rope, kv, dspark_ep_comm, tp_comm, gbuf,
         )?;
         ctx.sync()?;
 
-        // Check workspace growth across all 8 ranks
+        // Check workspace growth across all local ranks
         let ws_grew = dspark_mgr.workspace_gen != ctx.workspace_gen;
         if ws_grew {
             dspark_mgr.graphs.clear();
@@ -1017,7 +1033,7 @@ pub(crate) fn run_rank_dspark_propose(
         }
         {
             let mut f = sync.graph_capture_flags.lock().unwrap();
-            f[rank] = ws_grew;
+            f[local_rank] = ws_grew;
         }
         sync.barrier_all.wait();
         let any_ws_grew = sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
@@ -1055,14 +1071,14 @@ pub(crate) fn run_rank_dspark_propose(
             ctx.arena_reset_to(0);
             let captured = AclGraph::capture(ctx, |c| {
                 run_dspark_draft_graph_body(
-                    rank, cfg, mode, c, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                    global_rank, cfg, mode, c, weights, rope, kv, dspark_ep_comm, tp_comm, gbuf,
                 )
             });
             ctx.set_use_graph_arena(false);
             match captured {
                 Ok(g) => {
                     dspark_mgr.graphs.insert(key, g);
-                    if rank == 0 {
+                    if global_rank == 0 {
                         tracing::info!(
                             "Captured DSpark 3-layer + Markov AclGraph {key:?} in {:.1}ms (cached={})",
                             t_cap.elapsed().as_secs_f64() * 1000.0,
@@ -1071,7 +1087,7 @@ pub(crate) fn run_rank_dspark_propose(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("rank {rank} DSpark AclGraph capture failed (continuing eager): {e:#}");
+                    tracing::warn!("rank {global_rank} DSpark AclGraph capture failed (continuing eager): {e:#}");
                 }
             }
         }
@@ -1088,7 +1104,7 @@ pub(crate) fn run_rank_dspark_propose(
             }
         }
         let mut g = sync.dspark_draft_results.lock().unwrap();
-        g[mode.dp_rank_of(rank)] = Some(out);
+        g[mode.dp_rank_of(global_rank)] = Some(out);
     }
 
     Ok(())

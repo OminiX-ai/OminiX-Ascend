@@ -7,6 +7,9 @@
 #include "qwen_aiv_kernels_elf.h"
 
 #include "../../qwen_tts/cp_cann_symbols.h"
+#ifdef OMINIX_HAS_SHARED_AIV
+#include "ominix_aiv.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -149,9 +152,16 @@ bool QwenAivRuntime::init() {
 
     bin_handle_ = bin;
     ready_ = true;
+#ifdef OMINIX_HAS_SHARED_AIV
+    shared_aiv_ = ominix_aiv_get_device_handle(-1, nullptr);
+    fprintf(stderr,
+            "[qwen_aiv] Loaded 16 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
+            QWEN_AIV_KERNELS_ELF_LEN, shared_aiv_ ? "ACTIVE: 4 ops routed" : "fallback");
+#else
     fprintf(stderr,
             "[qwen_aiv] Loaded 16 dav-c220-vec AIV kernels (%zu bytes ELF)\n",
             QWEN_AIV_KERNELS_ELF_LEN);
+#endif
     return true;
 }
 
@@ -161,6 +171,18 @@ bool QwenAivRuntime::launch_add_rmsnorm_quant_i8(
     void *y_f16_out, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t D, float eps, int64_t flags) const {
     if (!ready_ || T <= 0 || D <= 0) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_ && (D & 15) == 0) {
+        int64_t sf = OMINIX_NORM_F16_DO_NORM | OMINIX_NORM_F16_ROUND_BEFORE_QUANT;
+        if (flags & FLAG_ADD_RESIDUAL) sf |= OMINIX_NORM_F16_ADD_RESIDUAL;
+        if (flags & FLAG_EMIT_I8)      sf |= OMINIX_NORM_F16_EMIT_I8;
+        if (flags & FLAG_EMIT_F16)     sf |= OMINIX_NORM_F16_EMIT_F16;
+        return ominix_aiv_rmsnorm_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, residual_f16, gamma_f32, y_f16_out, y_i8_out, y_sc_f32_out,
+            T, D, eps, sf) == 0;
+    }
+#endif
     struct Args {
         void *x_f16;
         void *residual_f16;
@@ -226,6 +248,14 @@ bool QwenAivRuntime::launch_swiglu_quant_i8(
     void *gate_up_f16, void *y_f16_out, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t inter, int64_t flags) const {
     if (!ready_ || T <= 0 || inter <= 0) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_ && (inter & 31) == 0) {
+        return ominix_aiv_swiglu_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            gate_up_f16, y_f16_out, y_i8_out, y_sc_f32_out, T, inter,
+            flags | OMINIX_SWIGLU_ROUND_BEFORE_QUANT) == 0;
+    }
+#endif
     struct Args {
         void *gate_up_f16;
         void *y_f16_out;
@@ -249,6 +279,13 @@ bool QwenAivRuntime::launch_dynamic_quant_f16_i8(
     void *x_f16, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t D) const {
     if (!ready_ || T <= 0 || D <= 0) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_ && (D & 15) == 0) {
+        return ominix_aiv_dynamic_quant_f16_i8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, y_i8_out, y_sc_f32_out, T, D) == 0;
+    }
+#endif
     struct Args {
         void *x_f16;
         void *y_i8_out;
@@ -334,6 +371,13 @@ bool QwenAivRuntime::launch_bias_gelu(
     void *x_f16, void *bias_f16,
     int32_t rows, int32_t cols, int64_t flags) const {
     if (!ready_ || rows <= 0 || cols <= 0) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_bias_gelu_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, bias_f16, rows, cols, flags) == 0;
+    }
+#endif
     struct Args {
         void *x_f16;
         void *bias_f16;

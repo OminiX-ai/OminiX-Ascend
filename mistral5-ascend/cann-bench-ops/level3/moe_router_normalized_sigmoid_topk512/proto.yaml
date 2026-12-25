@@ -1,0 +1,16 @@
+operator:
+  name: MoeRouterNormalizedSigmoidTopK512
+  category: MoE
+  difficulty: L3
+  description: 512 专家 Normalized Sigmoid + 负载均衡偏置 + Top-10 融合路由核
+  formula: "scores = sigmoid(logits); keys = (logits + bias) if bias_on_logits else (scores + bias); ids = topk(keys, 10); w = routed_scale * scores[ids] / sum(scores[ids])"
+  shape_support: "logits: [T, 512] F32, biases: [512] F32 -> topk_ids: [T, 10] I32, topk_w: [T, 10] F32"
+  inputs:
+  - {name: logits_f32, shape: "[T, 512]", dtype: [float32]}
+  - {name: biases_f32, shape: "[512]", dtype: [float32]}
+  outputs:
+  - {name: topk_ids, shape: "[T, 10]", dtype: [int32]}
+  - {name: topk_w, shape: "[T, 10]", dtype: [float32]}
+  attrs:
+  - {name: bias_on_logits, type: bool, default: true}
+  - {name: routed_scale, type: float, default: 3.16}

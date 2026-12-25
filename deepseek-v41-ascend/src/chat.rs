@@ -6,6 +6,7 @@
 //! `trim_blocks` does the same. `tests/fixtures/dsv41_template_cases.json` (mlx-serve's cases, pinned byte-exact
 //! against the release's encoder) checks the rendering.
 
+use crate::vision::IMAGE_TOKEN_STR;
 use serde_json::Value;
 
 /// The template, with mlx-serve's attribution line first.
@@ -35,11 +36,39 @@ pub struct Rendered {
     pub stable: String,
 }
 
+/// Extracts an image URL / data URI string from a multipart content item (`image_url`, `input_image`, `image`).
+fn extract_image_url(part: &Value) -> Option<String> {
+    let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(ty, "image_url" | "input_image" | "image") {
+        return None;
+    }
+    if let Some(iu) = part.get("image_url") {
+        if let Some(s) = iu.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(s) = iu.get("url").and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(s) = part.get("url").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = part.get("image").and_then(Value::as_str) {
+        return Some(s.to_string());
+    }
+    None
+}
+
 /// Normalize OpenAI-format `messages` for DeepSeek-V4.1's chat template:
 /// - Parse stringified `tool_calls[*].function.arguments` JSON into `Value::Object` (required by `| items`)
-/// - Flatten OpenAI `[{"type":"text","text":...}]` content arrays into plain strings
+/// - Flatten OpenAI `[{"type":"text","text":...}, {"type":"image_url",...}]` content arrays into strings,
+///   optionally collecting image URLs in exact order and inserting `<｜deepseek_image｜>` at each image position
+/// - Map `developer` -> `system`
 /// - Mirror `reasoning` -> `reasoning_content` when `reasoning_content` is absent
-fn normalize_messages_for_template(messages: &Value) -> Value {
+fn normalize_messages_for_template_with_images(
+    messages: &Value,
+    mut images_out: Option<&mut Vec<String>>,
+) -> Value {
     let mut out = messages.clone();
     let Some(arr) = out.as_array_mut() else {
         return out;
@@ -48,10 +77,20 @@ fn normalize_messages_for_template(messages: &Value) -> Value {
         let Some(obj) = m.as_object_mut() else {
             continue;
         };
+        if obj.get("role").and_then(Value::as_str) == Some("developer") {
+            obj.insert("role".to_string(), Value::String("system".to_string()));
+        }
         if let Some(Value::Array(parts)) = obj.get("content") {
             let mut joined = String::new();
             for p in parts {
-                if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
+                if let Some(url) = extract_image_url(p) {
+                    if let Some(imgs) = images_out.as_deref_mut() {
+                        imgs.push(url);
+                        joined.push_str(IMAGE_TOKEN_STR);
+                    }
+                    continue;
+                }
+                if let Some(txt) = p.get("text").and_then(|v| v.as_str()).or_else(|| p.as_str()) {
                     joined.push_str(txt);
                 }
             }
@@ -85,6 +124,10 @@ fn normalize_messages_for_template(messages: &Value) -> Value {
         }
     }
     out
+}
+
+fn normalize_messages_for_template(messages: &Value) -> Value {
+    normalize_messages_for_template_with_images(messages, None)
 }
 
 impl Template {
@@ -121,6 +164,24 @@ impl Template {
     /// Render only the prompt with `add_generation_prompt=true` (avoids rendering twice on hot path).
     pub fn render_prompt(&self, req: &ChatRequest) -> Result<String, String> {
         self.render_with(&req.messages, req.tools.as_ref(), req.thinking, req.effort.as_ref(), true)
+    }
+
+    /// Render the prompt with `add_generation_prompt=true` while extracting ordered multimodal
+    /// `image_url` / `input_image` / `image` sources and inserting `<｜deepseek_image｜>` placeholders.
+    pub fn render_prompt_multimodal(&self, req: &ChatRequest) -> Result<(String, Vec<String>), String> {
+        let t = self.env.get_template("chat").map_err(|e| e.to_string())?;
+        let mut images = Vec::new();
+        let norm_msgs = normalize_messages_for_template_with_images(&req.messages, Some(&mut images));
+        let none = minijinja::Value::from(());
+        let ctx = minijinja::context! {
+            messages => minijinja::Value::from_serialize(&norm_msgs),
+            tools => req.tools.as_ref().filter(|t| !t.is_null()).map(minijinja::Value::from_serialize).unwrap_or_else(|| none.clone()),
+            thinking_mode => if req.thinking { "thinking" } else { "chat" },
+            reasoning_effort => req.effort.as_ref().filter(|e| !e.is_null()).map(minijinja::Value::from_serialize).unwrap_or(none),
+            add_generation_prompt => true,
+        };
+        let text = t.render(ctx).map_err(|e| format!("rendering the chat: {e}"))?;
+        Ok((text, images))
     }
 
     /// The whole prompt and its stable part (`Rendered`).
@@ -427,6 +488,39 @@ impl ThinkSplit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multimodal_messages_extract_images_and_placeholders() {
+        let tpl = Template::new().unwrap();
+        let msgs = serde_json::json!([
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare these two images: "},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "text", "text": " and "},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,BBBB"}
+                ]
+            }
+        ]);
+        let (rendered, imgs) = tpl
+            .render_prompt_multimodal(&ChatRequest {
+                messages: msgs,
+                tools: None,
+                thinking: false,
+                effort: None,
+            })
+            .unwrap();
+        assert_eq!(
+            imgs,
+            vec![
+                "data:image/png;base64,AAAA".to_string(),
+                "data:image/jpeg;base64,BBBB".to_string()
+            ]
+        );
+        assert_eq!(rendered.matches(IMAGE_TOKEN_STR).count(), 2);
+        assert!(rendered.contains(&format!("Compare these two images: {IMAGE_TOKEN_STR} and {IMAGE_TOKEN_STR}")));
+    }
 
     /// The segment cache against the whole encode on the model's own tokenizer (skipped where the model directory is
     /// absent): a long multi-turn conversation in the server's template, encoded cold and warm, and its stable part.

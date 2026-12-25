@@ -1,0 +1,15 @@
+operator:
+  name: DsaLightningIndexerScores
+  category: Attention
+  difficulty: L4
+  description: Mistral 5 DSA 8-head 128-dim Lightning Indexer 前向因果 ReLU 加权打分核
+  formula: "score[t, k] = -inf if k > p0 + t else sum_{h=0..7} (w[t,h]/32) * max(dot(q[t,h], keys[k]), 0)"
+  shape_support: "q: [T, 8, 128], keys: [N, 128], w: [T, 8] -> scores: [T, N] F32"
+  inputs:
+  - {name: q, shape: "[T, 8, 128]", dtype: [bfloat16]}
+  - {name: keys, shape: "[N, 128]", dtype: [bfloat16]}
+  - {name: w, shape: "[T, 8]", dtype: [bfloat16]}
+  outputs:
+  - {name: scores, shape: "[T, N]", dtype: [float32]}
+  attrs:
+  - {name: p0, type: int, default: 0, description: "当前 query 起始因果位置偏移"}

@@ -41,6 +41,10 @@ tools/qwen_common/ascend_kernels/*.elf
 /gcovr-report/
 /lcov-report/
 
+# Rust Workspace Build Artifacts
+/target/
+**/target/
+
 # Build Artifacts
 
 /tags

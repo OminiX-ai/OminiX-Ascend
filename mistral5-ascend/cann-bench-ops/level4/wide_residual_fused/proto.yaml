@@ -1,0 +1,21 @@
+operator:
+  name: WideResidualFused
+  category: FusedComposite
+  difficulty: L4
+  description: Mistral 5 3-Stream 折扣宽残差跨层融合写回 + 双路读出 + RMSNorm
+  formula: "S_out[i] = (1 - max_forget*sigmoid(ret[i]))*S_in[i] + softmax(w)[i]*(u + extra); out_k = RMSNorm(sum_i softmax(r_k)[i]*S[i], gamma_k)"
+  shape_support: "streams: [T, 3, D], u/extra/out1/out2: [T, D], logits: [3], weights: [D]"
+  inputs:
+  - {name: streams_in, shape: "[T, 3, D]", dtype: [bfloat16]}
+  - {name: update, shape: "[T, D]", dtype: [bfloat16], optional: true}
+  - {name: extra, shape: "[T, D]", dtype: [bfloat16], optional: true}
+  - {name: write_logit, shape: "[3]", dtype: [bfloat16], optional: true}
+  - {name: ret_logit, shape: "[3]", dtype: [bfloat16], optional: true}
+  - {name: read_logit1, shape: "[3]", dtype: [bfloat16]}
+  - {name: weight1, shape: "[D]", dtype: [bfloat16]}
+  - {name: read_logit2, shape: "[3]", dtype: [bfloat16], optional: true}
+  - {name: weight2, shape: "[D]", dtype: [bfloat16], optional: true}
+  outputs:
+  - {name: streams_out, shape: "[T, 3, D]", dtype: [bfloat16], optional: true}
+  - {name: out1, shape: "[T, D]", dtype: [bfloat16]}
+  - {name: out2, shape: "[T, D]", dtype: [bfloat16], optional: true}

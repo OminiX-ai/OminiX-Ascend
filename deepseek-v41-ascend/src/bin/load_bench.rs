@@ -1,6 +1,6 @@
 use anyhow::Result;
 use deepseek_v41_ascend::cann::{AclRuntime, DeviceCtx};
-use deepseek_v41_ascend::config::{ModelConfig, ParallelMode};
+use deepseek_v41_ascend::config::{ModelConfig, ParallelPlan};
 use deepseek_v41_ascend::engram::{EngramHasher, EngramTables, ENGRAM_OUT_DIM, ENGRAM_ROWS_PER_TOK};
 use deepseek_v41_ascend::safetensors::SafeTensorsStore;
 use deepseek_v41_ascend::weights::load_rank_weights;
@@ -17,16 +17,17 @@ fn main() -> Result<()> {
     let mode_str = args.get(2).map(|s| s.as_str()).unwrap_or("throughput");
     let load_mtp = args.get(3).map(|s| s != "nomtp").unwrap_or(true);
     let only_rank0 = args.get(4).map(|s| s == "rank0").unwrap_or(false);
-    let mode = ParallelMode::from_str_name(mode_str)?;
+    let mode = ParallelPlan::from_str_name(mode_str)?;
 
-    println!("=== Pure-Rust DeepSeek-V4.1-Flash 8x910B1 Weight Loader Bench ===");
+    println!("=== Pure-Rust DeepSeek-V4.1-Flash {}x910B1 Weight Loader Bench ===", mode.local_world_size());
     println!("model_dir = {model_dir}");
     println!(
-        "mode      = {} (DP={} / TP={} / EP={}), load_mtp={load_mtp}",
+        "mode      = {} (DP={} / TP={} / EP={} / DSparkEP={}), load_mtp={load_mtp}",
         mode.name(),
         mode.dp_size(),
         mode.tp_size(),
-        mode.ep_size()
+        mode.ep_size(),
+        mode.dspark_ep_size()
     );
 
     // 1. Config + Engram Hasher + Shared-RAM Engram Tables
@@ -81,12 +82,13 @@ fn main() -> Result<()> {
     // 2. Init ACL runtime & parallel 8-card weight load!
     let _rt = AclRuntime::init()?;
     let n_dev = AclRuntime::device_count()? as usize;
-    anyhow::ensure!(n_dev >= 8, "Need 8 Ascend NPUs, found {n_dev}");
+    let local_n = mode.local_world_size();
+    anyhow::ensure!(n_dev >= local_n, "Need {local_n} Ascend NPUs, found {n_dev}");
 
     let store = Arc::new(SafeTensorsStore::open(&model_dir)?);
     let t_load = Instant::now();
 
-    let n_ranks = if only_rank0 { 1usize } else { 8usize };
+    let n_ranks = if only_rank0 { 1usize } else { local_n };
     let mut handles = Vec::with_capacity(n_ranks);
     for rank in 0..n_ranks {
         let store_c = Arc::clone(&store);

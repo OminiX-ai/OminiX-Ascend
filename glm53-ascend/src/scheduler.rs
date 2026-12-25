@@ -83,6 +83,10 @@ pub struct GenerateRequest {
 pub struct OaspKvStats {
     pub mode: String,
     pub dp_size: usize,
+    pub tp_size: usize,
+    pub ep_size: usize,
+    pub world_size: usize,
+    pub nnodes: usize,
     pub total_blocks_per_dp: usize,
     pub max_model_len: usize,
     pub free_blocks_per_dp: Vec<usize>,
@@ -740,6 +744,10 @@ fn run_scheduler_loop(engine: Arc<Glm53Engine>, config_spec_k: usize, cmd_rx: st
                     let st = OaspKvStats {
                         mode: engine.mode.name().to_string(),
                         dp_size,
+                        tp_size: engine.mode.tp_size(),
+                        ep_size: engine.mode.ep_size(),
+                        world_size: engine.mode.world_size(),
+                        nnodes: engine.mode.nnodes(),
                         total_blocks_per_dp: engine.num_kv_blocks.saturating_sub(1),
                         max_model_len,
                         free_blocks_per_dp: dps.iter().map(|d| d.bm.free_blocks()).collect(),

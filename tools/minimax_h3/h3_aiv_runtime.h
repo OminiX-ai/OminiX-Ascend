@@ -150,6 +150,7 @@ private:
     H3AivRuntime() = default;
     bool ready_ = false;
     bool attempted_ = false;
+    void *shared_aiv_ = nullptr;
     aclrtBinHandle  bin_ = nullptr;
     aclrtFuncHandle fn_rmsnorm_adaln_ = nullptr;
     aclrtFuncHandle fn_gate_res_ = nullptr;

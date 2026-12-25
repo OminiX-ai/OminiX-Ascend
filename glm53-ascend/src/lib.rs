@@ -1,5 +1,6 @@
 pub mod cann;
 pub mod chat;
+pub mod cluster;
 pub mod config;
 pub mod kv_cache;
 pub mod model;

@@ -1,13 +1,34 @@
 # OminiX-Ascend
 
-OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU 上的多模态 AI 推理实现，包含**四套原生高性能推理引擎**（均不依赖 Python/PyTorch 推理运行时）：
+OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend NPU（Atlas 800T A2 / Ascend 910B1）上的统一多模态 AI 推理仓库，已整合**纯 Rust 大语言模型 Workspace** 与 **原生 C++ 多模态引擎**，并统一共享独立轻量算子库 **[OminiX-ai/ominix-aiv-kernels](https://github.com/OminiX-ai/ominix-aiv-kernels)**（28 个 `dav-c220-vec` Ascend C 通用融合 AIV 算子，单 ELF 同时提供纯 C99/CMake 与零依赖 Rust 绑定，跨 7 个模型家族复用 36 处热路径算子调用，均零 Python / 零 PyTorch 运行时依赖）：
 
-## 项目定位
+## 项目定位与引擎矩阵
 
-- **纯 Rust + Ascend C 原生引擎（`glm53-ascend/`）**：面向 **GLM-5.3 满血 753B（`GlmMoeDsaForCausalLM`）** 的 8× Ascend 910B1 原生 CANN 9.3 引擎，**零 Python、零 `llama.cpp`、零 `ggml`**，内置 **13 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子**、全链路原生 **FP16 Group-128 W4A16 MoE + FP16 `FRACTAL_NZ` 路由**、Absorbed MLA + 21 层 IndexShare DSA、右对齐定长 `AclGraph` Layer 78 递归 MTP（单用户 **`48.63 tok/s`**、`128/128` 字节级无损，高并发 **`765.3 tok/s`**）及原生 OASP（5K 智能体上下文 **`10.97×` TTFT 加速**），详见 **[GLM-5.3 753B 架构与实测文档](docs/glm53_architecture.md)**。
-- **纯 Rust + Ascend C 原生引擎（`deepseek-v41-ascend/`，同步独立仓库 [OminiX-ds4f-ascend](https://github.com/OminiX-ai/OminiX-ds4f-ascend)）**：直接调用华为 CANN 9.3 C API（`libascendcl`/`libopapi`/`libhccl`）与 16 个自研 `dav-c220-vec` Ascend C 融合 AIV 算子，**不依赖 `llama.cpp` 或 `ggml`**，面向 8× Ascend 910B1（Atlas 800T A2）提供 DeepSeek-V4.1-Flash W4A8 MoE + DSpark MTP + CPU Engram 100% 字节级确定性推理。
-- **C++ 原生 CANN 9.3 语音引擎（`tools/qwen_asr/`、`tools/qwen_tts/`、`tools/qwen_common/`）**：**零 `llama.cpp` 依赖**（`qwen_asr` / `libqwen_asr_api.so` / `qwen_tts` / `libqwen_tts_api.so` 均不链接 `libllama`），直调 CANN 9.3 W8A8 Fractal-NZ、10 个自研 `dav-c220-vec` Ascend C AIV 融合算子与零同步 `AclGraph`，面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
-- **C++ `ggml-cann` + `llama.cpp` 多模态引擎（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：基于 `ggml` 张量计算引擎与 `llama.cpp` 工具链（`llama-cli`、`llama-server`、`ominix-diffusion-cli`、`qwen_image_edit`），面向单卡/多卡 Ascend NPU 提供通用 LLM 与图像生成推理。
+- **共享 AIV 算子底座（[OminiX-ai/ominix-aiv-kernels](https://github.com/OminiX-ai/ominix-aiv-kernels)）**：将 RMSNorm/LayerNorm+INT8 量化、SwiGLU/Clamped ReLU²/GELU/AdaLN/GateRes、MXFP4 反量化与融合 GEMV、Causal Conv1D+SiLU、MoE TopK Gather/Scatter/Reduce、CastF32+ArgMax、Euler Step 与 INT8 Ulysses SP 通信打包解包等 **28 个通用 Ascend C 算子** 抽离为独立单 ELF 仓库；CMake（`OminiX::aiv_kernels`）与 Cargo（`ominix-aiv-kernels`）直接消费，避免跨语言源码重复维护。
+- **纯 Rust + Ascend C 统一 LLM Workspace（根目录 `Cargo.toml`，零 Python、零 `llama.cpp`、零 `ggml`）**：
+  - **`deepseek-v41-ascend/`（DeepSeek-V4.1-Flash）**：8× Ascend 910B1 原生 CANN 9.3 引擎（W4A8 MoE + DSpark MTP + CPU Engram + LMKDN L2 RAM KV + 原生 OASP 优先级调度与 HBM Pin），100% 字节级确定性推理，详见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**。
+  - **`glm53-ascend/`（GLM-5.3 753B `GlmMoeDsaForCausalLM`）**：8× Ascend 910B1 原生 CANN 9.3 引擎，全链路原生 **FP16 Group-128 W4A16 MoE + FP16 `FRACTAL_NZ` 路由**、Absorbed MLA + 21 层 IndexShare DSA、右对齐定长 `AclGraph` Layer 78 递归 MTP（单用户 **`48.63 tok/s`**、`128/128` 字节级无损，高并发 **`765.3 tok/s`**）及原生 OASP（5K 智能体上下文 **`10.97×` TTFT 加速**），详见 **[GLM-5.3 753B 架构与实测文档](docs/glm53_architecture.md)**。
+  - **`mistral5-ascend/`（Mistral-5 / NemoChonk-Flash-422B-A24B）**：8× Ascend 910B1 原生 CANN 9.3 引擎，支持混合 Mamba2/GDP/MQA + 512-Expert MXFP4 MoE、GroupedMatmulV4 + 11 个共享 `ominix-aiv-kernels` 融合算子与 `cann-bench-ops` 算子规格。
+- **C++ 原生 CANN 9.3 多模态视频与图像引擎（`tools/minimax_h3/`、`tools/qwen_image21/`）**：
+  - **`tools/minimax_h3/`（MiniMax-H3 33B 音视频生成）**：单进程 8 卡 HCCL Ulysses `SP=8` W8A8 FRACTAL_NZ + INT8 All-to-All + Sol-Attn + AclGraph 原生引擎（50L 1344×768 2-step DiT **`4.335 s` / `28.6 fps`**，10 个 AIV 算子接入 `ominix-aiv-kernels`）。
+  - **`tools/qwen_image21/`（Qwen-Image-2.1 / 2.1-Turbo 图像生成）**：8 卡 Ulysses `SP=8` W8A8 FRACTAL_NZ + 8× 并行条带 VAE + AclGraph 原生引擎（1024×1024 8 步 Turbo 稳态 **`61.3 ms/step`**，6 个 AIV 算子接入 `ominix-aiv-kernels`）。
+- **C++ 原生 CANN 9.3 语音引擎（`tools/qwen_asr/`、`tools/qwen_tts/`、`tools/qwen_common/`）**：**零 `llama.cpp` 依赖**（`qwen_asr` / `libqwen_asr_api.so` / `qwen_tts` / `libqwen_tts_api.so` 均不链接 `libllama`），直调 CANN 9.3 W8A8 Fractal-NZ、共享 `ominix-aiv-kernels`（4 处热路径接入）与零同步 `AclGraph`，面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
+- **C++ `ggml-cann` + `llama.cpp` 通用后端（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：面向单卡/多卡 Ascend NPU 提供通用 GGUF LLM 与扩散模型推理。
+
+### 快速构建（共享 `ominix-aiv-kernels`）
+
+```bash
+# 1. 拉取共享 AIV 算子库到同级目录（或指定 -DOMINIX_AIV_KERNELS_DIR=...）
+git clone https://github.com/OminiX-ai/ominix-aiv-kernels ../ominix-aiv-kernels
+
+# 2. 构建纯 Rust 统一 LLM Workspace（DeepSeek-V4.1 / GLM-5.3 / Mistral-5）
+cargo test --lib --workspace
+cargo build --release --workspace
+
+# 3. 构建原生 C++ 多模态引擎（MiniMax-H3 / Qwen-Image-2.1 / Qwen3-TTS / Qwen3-ASR）
+cmake -B build -DGGML_CANN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target qwen_image21 minimax_h3 h3_dit_bench qwen_tts qwen_asr qwen_tts_api qwen_asr_api -j
+```
 
 ## 架构概览
 
@@ -21,9 +42,9 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模态 | 支持的模型 |
 |------|-----------|
-| **LLM（大语言模型）** | **GLM-5.3 753B (`GlmMoeDsaForCausalLM`)**（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎，零 Python/零 `llama.cpp`，原生 FP16 W4A16 MoE + 21 层 IndexShare DSA + Layer 78 MTP + 原生 OASP）；DeepSeek-V4.1-Flash（8× Ascend 910B1 纯 Rust + CANN 9.3 引擎）；以及 llama.cpp 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
-| **图像生成** | Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
-| **视频生成 & 世界模型** | Wan2.2、Cosmos |
+| **LLM（大语言模型）** | **DeepSeek-V4.1-Flash**、**GLM-5.3 753B (`GlmMoeDsaForCausalLM`)**、**Mistral-5 / NemoChonk-Flash-422B-A24B**（统一根 `Cargo.toml` 纯 Rust + CANN 9.3 引擎，共享 `ominix-aiv-kernels`，零 Python / 零 `llama.cpp`）；以及 `llama.cpp` 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
+| **图像生成** | **Qwen-Image-2.1 / 2.1-Turbo**（8 卡 Ulysses `SP=8` + AclGraph + 共享 `ominix-aiv-kernels` 原生引擎）、Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
+| **视频生成 & 世界模型** | **MiniMax-H3 33B**（8 卡 Ulysses `SP=8` W8A8_NZ + INT8 A2A + Sol-Attn + 共享 `ominix-aiv-kernels` 原生引擎）、Wan2.2、Cosmos |
 | **VLM & VLA（视觉语言/动作模型）** | Moxin-VLA、OpenVLA、Qwen-VL、Vote、Pi-0.5、AntVLA |
 | **语音识别与合成 (ASR / TTS)** | Qwen3-ASR-1.7B、Qwen3-TTS-12Hz-1.7B（原生 CANN 9.3 零 `llama.cpp` 引擎 + 10 个自研 Ascend C AIV 算子）；Whisper、GPT-SoVITS、Fun-ASR |
 

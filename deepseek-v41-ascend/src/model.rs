@@ -1,19 +1,27 @@
 use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
-use crate::config::{ModelConfig, ParallelMode};
+use crate::cluster::{ClusterMaster, ClusterStepCmd, ClusterStepResp, ClusterWorker, ModelFingerprint};
+use crate::config::{ClusterConfig, ModelConfig, ParallelPlan};
 use crate::dspark::{
-    run_rank_dspark_propose, store_dspark_context_kv, DsparkGraphManager, DsparkProposeBatch,
-    DSPARK_ORI_TOPK,
+    run_rank_dspark_propose, store_dspark_context_kv, DsparkGraphKey, DsparkGraphManager,
+    DsparkProposeBatch, DSPARK_ORI_TOPK,
 };
 use crate::engram::{EngramHasher, EngramTables, ENGRAM_OUT_DIM, ENGRAM_ROWS_PER_TOK};
+use crate::kdn_bridge::{
+    decode_staging_slab_bin, encode_staging_slab_bin, gather_ascend_hbm_chunk,
+    scatter_ascend_hbm_chunk, AscendChunkBlocks, AscendHbmIo,
+};
 use crate::kv_cache::{c2_source_slot, kv_source_slot, KvCachePool, KV_BLOCK_SIZE};
+use lmkdn::adapters::PinnedStagingSlab;
 use crate::rope::RopeTables;
 use crate::safetensors::SafeTensorsStore;
-use crate::weights::{load_rank_weights, LayerWeights, RankWeights};
-use anyhow::{Context, Result};
+use crate::vision::{PreprocessedImage, VisionConfig, VisionEmbeds, VisionEncoder};
+use crate::weights::{load_rank_weights, LayerWeights, RankWeights, RoutedExpertsWeights};
+use anyhow::{bail, Context, Result};
 use half::bf16;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
 
@@ -50,8 +58,8 @@ fn pin_worker_to_numa_core(rank: usize) {
     }
 }
 
-/// Input batch for ONE Data-Parallel replica (DP0 or DP1) on a single forward step.
-#[derive(Clone, Debug)]
+/// Input batch for ONE Data-Parallel replica on a single forward step.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepBatch {
     /// Input token IDs concatenated across all requests in this batch (`[T]`).
     pub token_ids: Vec<i32>,
@@ -77,6 +85,13 @@ pub struct StepBatch {
     pub return_full_logits: bool,
     /// True when this DP replica has no active work and runs a 1-token dummy step in lockstep for EP8.
     pub is_dummy: bool,
+    /// Optional multimodal vision token indices in `0..T` whose embeddings should be replaced
+    /// with the corresponding `[5120]` BF16 rows from `vision_embeds_bf16` (empty on text-only steps).
+    #[serde(default)]
+    pub vision_row_indices: Vec<usize>,
+    /// Packed BF16 vision embeddings (`vision_row_indices.len() * 5120` u16 values; empty on text-only steps).
+    #[serde(default)]
+    pub vision_embeds_bf16: Vec<u16>,
 }
 
 impl StepBatch {
@@ -94,11 +109,13 @@ impl StepBatch {
             return_top_logprobs: 0,
             return_full_logits: false,
             is_dummy: true,
+            vision_row_indices: Vec::new(),
+            vision_embeds_bf16: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StepOutput {
     /// Greedy argmax token ID for each requested row in `logit_token_indices`.
     pub greedy_tokens: Vec<i32>,
@@ -119,7 +136,7 @@ struct PreparedDpBatch {
     max_q_len: i64,
     max_swa_seq_len: i64,
     max_c2_seq_len: i64,
-    min_c2_seq_len: i64,
+    _min_c2_seq_len: i64,
     swa_flat_slots: Vec<i32>,
     swa_bt_rect: Vec<i32>,
     swa_bt_cols: usize,
@@ -311,7 +328,7 @@ fn prepare_dp_batch(
         max_q_len,
         max_swa_seq_len,
         max_c2_seq_len,
-        min_c2_seq_len,
+        _min_c2_seq_len: min_c2_seq_len,
         swa_flat_slots,
         swa_bt_rect,
         swa_bt_cols,
@@ -328,21 +345,23 @@ fn prepare_dp_batch(
     }
 }
 
-/// Shared lock-step synchronization mailbox across all 8 NPU worker threads in the same Rust process.
+/// Shared lock-step synchronization mailbox across all local NPU worker threads in the same Rust process.
 pub(crate) struct SharedSync {
     pub(crate) barrier_all: Barrier,
-    /// Per-rank `[384]` routed expert counts exchanged in <2 µs in shared RAM (only for AlltoAllV fallback).
-    ep_expert_counts: Mutex<[[i32; 384]; 8]>,
-    /// Per-rank flag indicating whether an AclGraph capture is needed on this step.
-    pub(crate) graph_capture_flags: Mutex<[bool; 8]>,
+    /// Per-local-rank flag indicating whether an AclGraph capture is needed on this step.
+    pub(crate) graph_capture_flags: Mutex<Vec<bool>>,
     /// One-time startup lock serializing CANN custom AICPU `.so` registration (`SMLA + QLI + QSLI`).
     aicpu_init_lock: Mutex<()>,
-    /// Per-rank vocab-parallel logits/top-1 results collected at step end.
+    /// Per-local-rank vocab-parallel logits/top-1 results collected at step end.
     logit_shards: Mutex<Vec<Option<LogitShardResult>>>,
     /// Per-DP-replica DSpark proposed draft tokens (`[dp_size][B][k_draft]`).
     pub(crate) dspark_draft_results: Mutex<Vec<Option<Vec<Vec<i32>>>>>,
-    /// Per-DP flag recording whether the latest `forward_step` ran on the `AclGraph` path.
+    /// Per-node flag recording whether the latest `forward_step` ran on the `AclGraph` path.
     step_ran_graphed: Mutex<bool>,
+    /// Result mailbox for rank-0 NPU `VisionEncoder::encode` calls.
+    vision_result: Mutex<Option<Result<VisionEmbeds>>>,
+    /// Result mailbox for rank-0-of-DP NPU `gather_ascend_hbm_chunk` KDN D2H exports.
+    kdn_gather_result: Mutex<Option<Result<PinnedStagingSlab>>>,
 }
 
 #[derive(Clone)]
@@ -356,12 +375,29 @@ struct LogitShardResult {
 
 enum WorkerCmd {
     Step {
-        dp_batches: Vec<Arc<PreparedDpBatch>>,
+        dp_batches: Vec<Option<Arc<PreparedDpBatch>>>,
+        bucket: Option<(usize, usize)>,
+        t_local_ep: usize,
+        force_graph_capture: bool,
     },
     DsparkPropose {
-        dp_reqs: Vec<Arc<DsparkProposeBatch>>,
+        dp_reqs: Vec<Option<Arc<DsparkProposeBatch>>>,
         b_cap: usize,
         k_draft: usize,
+        force_graph_capture: bool,
+    },
+    EncodeVision {
+        img: Arc<PreprocessedImage>,
+    },
+    KdnGatherChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    },
+    KdnScatterChunk {
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: Arc<PinnedStagingSlab>,
     },
     Shutdown,
 }
@@ -373,27 +409,40 @@ struct CmdChannel {
     done_cv: Condvar,
 }
 
-/// Handle for an in-flight asynchronous DSpark MTP commit + propose command running across all 8 NPUs.
+/// Handle for an in-flight asynchronous DSpark MTP commit + propose command running across all NPUs.
 /// Allows the scheduler CPU thread to run detokenization, `<think>` splitting, SSE streaming,
-/// and APC prefix-block sealing concurrently while the 8 Ascend 910B1 NPUs execute DSpark!
+/// and APC prefix-block sealing concurrently while the Ascend 910B1 NPUs execute DSpark!
 pub struct DsparkPending {
     gen: u64,
+    key: DsparkGraphKey,
 }
 
-/// Multi-card 8× Ascend 910B1 Pure-Rust DeepSeek-V4.1-Flash Engine.
-/// Runs 8 persistent OS worker threads pinned to local PCIe NUMA cores, supporting both:
-/// - `ParallelMode::Perf` (`DP1 / TP8 / EP8`)
-/// - `ParallelMode::Throughput` (`DP2 / TP4 / EP8`)
+/// Multi-card Ascend 910B1 Pure-Rust DeepSeek-V4.1-Flash Engine.
+/// Runs `plan.local_npus` persistent local OS worker threads pinned to PCIe NUMA cores, supporting
+/// any valid single-node or multi-node `ParallelPlan { nnodes, local_npus, dp, tp, ep, dspark_ep }`
+/// (including all 4 legacy presets plus `auto` and explicit `DP × TP = EP` topologies).
 pub struct DeepSeekV41Engine {
     pub cfg: Arc<ModelConfig>,
-    pub mode: ParallelMode,
+    pub mode: ParallelPlan,
+    pub cluster: ClusterConfig,
     pub load_mtp: bool,
     pub hasher: Arc<EngramHasher>,
     pub engram_tables: Arc<EngramTables>,
     pub num_kv_blocks: usize,
     pub max_seqs: usize,
+    /// Loaded DeepSeek-V4.1 multimodal vision configuration when vision weights are active on Device 0.
+    pub vision_config: Option<VisionConfig>,
     cmd: Arc<CmdChannel>,
     sync: Arc<SharedSync>,
+    cluster_master: Option<Mutex<ClusterMaster>>,
+    cluster_worker: Option<Mutex<ClusterWorker>>,
+    /// Cluster-wide lockstep AclGraph key registry (tracked on master so ALL 16 ranks enter
+    /// Phase A eager + Phase B symmetric capture together whenever ANY DP replica misses!).
+    captured_decode_keys: Mutex<Vec<HashSet<DecodeGraphKey>>>,
+    captured_dspark_keys: Mutex<HashSet<DsparkGraphKey>>,
+    graph_disabled: bool,
+    tbo_enabled: bool,
+    tbo_min_b: usize,
     /// Retained read-only weight shard `mmap`s (0 open FDs, 0 anonymous RAM): keeping them mapped
     /// until process exit eliminates BOTH ~21s of synchronous boot `munmap` TLB shootdowns AND
     /// any background `mm->mmap_lock` stalls on first-request Engram page faults!
@@ -435,16 +484,70 @@ fn pin_thread_to_numa_node(rank: usize) {
     let _ = rank;
 }
 
+/// Partition `local_devices` into contiguous intra-node HCCS communicator groups of size `group_size`.
+fn init_intra_node_groups(local_devices: &[i32], group_size: usize) -> Result<Vec<HcclHandle>> {
+    anyhow::ensure!(
+        group_size >= 1 && local_devices.len() % group_size == 0,
+        "Invalid intra-node HCCL group_size={group_size} for {} local devices",
+        local_devices.len()
+    );
+    let mut out = Vec::with_capacity(local_devices.len());
+    for chunk in local_devices.chunks(group_size) {
+        let mut group = HcclHandle::init_all(chunk)?;
+        out.append(&mut group);
+    }
+    Ok(out)
+}
+
+/// Choose dynamic per-NPU eager scratch arena size from `ep_size` and current free HBM headroom
+/// (or honor explicit `DSV41_EAGER_ARENA_MIB` override).
+fn compute_eager_arena_bytes(ep_size: usize, free_hbm_bytes: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    if let Some(mib) = std::env::var("DSV41_EAGER_ARENA_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        return mib * MIB;
+    }
+    // 192 MiB * EP matches exact validated baselines (EP8 -> 1.5 GiB, EP16 -> 3.0 GiB) and scales
+    // smoothly up to 4.0 GiB on 3/4/8+ node EP clusters while clamping to <=15% of free HBM.
+    let target_bytes = (ep_size.saturating_mul(192)).clamp(1536, 4096) * MIB;
+    let hbm_cap = (free_hbm_bytes / 100).saturating_mul(15).max(512 * MIB);
+    let aligned_cap = (hbm_cap / (64 * MIB)) * (64 * MIB);
+    target_bytes.min(aligned_cap.max(512 * MIB))
+}
+
 impl DeepSeekV41Engine {
     pub fn load(
         model_dir: &str,
-        mode: ParallelMode,
+        mode: ParallelPlan,
         load_mtp: bool,
         max_kv_blocks_override: Option<usize>,
         max_seqs: usize,
     ) -> Result<Self> {
+        Self::load_with_cluster(
+            model_dir,
+            mode,
+            load_mtp,
+            max_kv_blocks_override,
+            max_seqs,
+            ClusterConfig::single_node(),
+        )
+    }
+
+    pub fn load_with_cluster(
+        model_dir: &str,
+        mode: ParallelPlan,
+        load_mtp: bool,
+        max_kv_blocks_override: Option<usize>,
+        max_seqs: usize,
+        cluster: ClusterConfig,
+    ) -> Result<Self> {
+        cluster.validate_for_plan(mode)?;
         let t0 = Instant::now();
         let cfg = Arc::new(ModelConfig::load(model_dir)?);
+        mode.validate_for_model(&cfg, load_mtp)?;
         let hasher = Arc::new(EngramHasher::build(
             model_dir,
             &cfg.text_config,
@@ -456,80 +559,206 @@ impl DeepSeekV41Engine {
         // are available to parallel weight loading & Engram lookups!
         let _ = rayon::current_num_threads();
         let ndev = AclRuntime::device_count()? as usize;
-        anyhow::ensure!(ndev >= 8, "Need 8 Ascend 910B1 NPUs, found {ndev}");
+        let local_n = mode.local_world_size();
+        anyhow::ensure!(ndev >= local_n, "Need {local_n} Ascend 910B1 NPUs, found {ndev}");
+
+        let local_devices: Vec<i32> = (0..local_n as i32).collect();
+        let mut cluster_master: Option<ClusterMaster> = None;
+        let mut cluster_worker: Option<ClusterWorker> = None;
 
         let t_hccl = Instant::now();
-        let ep_comms = HcclHandle::init_all(&[0, 1, 2, 3, 4, 5, 6, 7])?;
-        let tp_comms: Vec<HcclHandle> = match mode {
-            ParallelMode::Perf => HcclHandle::init_all(&[0, 1, 2, 3, 4, 5, 6, 7])?,
-            ParallelMode::Throughput => {
-                let mut g0 = HcclHandle::init_all(&[0, 1, 2, 3])?;
-                let mut g1 = HcclHandle::init_all(&[4, 5, 6, 7])?;
-                g0.append(&mut g1);
-                g0
+        let ep_comms: Vec<HcclHandle> = if cluster.is_multinode() {
+            let model_fp = ModelFingerprint::from_cfg(&cfg, load_mtp, max_seqs);
+            let rank_offset = mode.global_rank(cluster.node_rank, 0);
+            if let Some(ref rt_path) = cluster.rank_table_file {
+                // On CANN 9.3.0, HcclCommInitClusterInfo binds port 60000 and may only be called
+                // ONCE per NPU device: initialize the cross-node EP communicator first and reuse
+                // `comms[0].comm` strictly between lockstep forward steps for pure-RoCE control.
+                tracing::info!(
+                    "Node {}/{}: joining {}-rank cross-node RoCE EP communicator via rank_table '{}' (rank_offset={rank_offset})...",
+                    cluster.node_rank,
+                    cluster.nnodes,
+                    mode.ep_size(),
+                    rt_path
+                );
+                let comms = HcclHandle::init_cluster_info_parallel(
+                    &local_devices,
+                    mode.ep_size(),
+                    rank_offset,
+                    rt_path,
+                )?;
+                if cluster.is_master() {
+                    let master = ClusterMaster::accept_and_bootstrap_roce(
+                        &cluster,
+                        mode,
+                        &model_fp,
+                        comms[0].comm,
+                    )?;
+                    cluster_master = Some(master);
+                } else {
+                    let worker = ClusterWorker::connect_and_bootstrap_roce(
+                        &cluster,
+                        mode,
+                        &model_fp,
+                        comms[0].comm,
+                    )?;
+                    cluster_worker = Some(worker);
+                }
+                comms
+            } else {
+                let ep_root_info = if cluster.is_master() {
+                    let info = if mode.needs_cross_node_ep() {
+                        HcclHandle::get_root_info_on_device(local_devices[0])?
+                    } else {
+                        crate::cann::HcclRootInfo::default()
+                    };
+                    let master =
+                        ClusterMaster::accept_and_bootstrap(&cluster, mode, &model_fp, &info)?;
+                    cluster_master = Some(master);
+                    info
+                } else {
+                    let (worker, info) =
+                        ClusterWorker::connect_and_bootstrap(&cluster, mode, &model_fp)?;
+                    cluster_worker = Some(worker);
+                    info
+                };
+
+                if mode.needs_cross_node_ep() {
+                    tracing::info!(
+                        "Node {}/{}: joining {}-rank cross-node RoCE EP communicator (rank_offset={rank_offset})...",
+                        cluster.node_rank,
+                        cluster.nnodes,
+                        mode.ep_size()
+                    );
+                    HcclHandle::init_root_info_parallel(
+                        &local_devices,
+                        mode.ep_size(),
+                        rank_offset,
+                        &ep_root_info,
+                    )?
+                } else {
+                    init_intra_node_groups(&local_devices, mode.ep_size())?
+                }
             }
+        } else {
+            init_intra_node_groups(&local_devices, mode.ep_size())?
         };
+        let tp_comms = init_intra_node_groups(&local_devices, mode.tp_size())?;
+        let dspark_ep_comms: Vec<Option<HcclHandle>> =
+            if load_mtp && mode.dspark_ep != mode.ep && mode.dspark_ep != mode.tp {
+                init_intra_node_groups(&local_devices, mode.dspark_ep)?
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            } else {
+                (0..local_n).map(|_| None).collect()
+            };
         tracing::info!(
-            "HCCL initialized in {:.2}s (mode={}, DP={} TP={} EP=8)",
+            "HCCL initialized in {:.2}s (node={}/{}, mode={}, local_npus={}, DP={} TP={} EP={} DSparkEP={})",
             t_hccl.elapsed().as_secs_f64(),
+            cluster.node_rank,
+            cluster.nnodes,
             mode.name(),
+            mode.local_npus,
             mode.dp_size(),
-            mode.tp_size()
+            mode.tp_size(),
+            mode.ep_size(),
+            mode.dspark_ep_size()
         );
 
         let store = Arc::new(SafeTensorsStore::open(model_dir)?);
         let cmd = Arc::new(CmdChannel {
             state: Mutex::new((0, None)),
             cv: Condvar::new(),
-            done_state: Mutex::new((0, 0, (0..8).map(|_| None).collect())),
+            done_state: Mutex::new((0, 0, (0..local_n).map(|_| None).collect())),
             done_cv: Condvar::new(),
         });
         let sync = Arc::new(SharedSync {
-            barrier_all: Barrier::new(8),
-            ep_expert_counts: Mutex::new([[0i32; 384]; 8]),
-            graph_capture_flags: Mutex::new([false; 8]),
+            barrier_all: Barrier::new(local_n),
+            graph_capture_flags: Mutex::new(vec![false; local_n]),
             aicpu_init_lock: Mutex::new(()),
-            logit_shards: Mutex::new(vec![None; 8]),
+            logit_shards: Mutex::new(vec![None; local_n]),
             dspark_draft_results: Mutex::new(vec![None; mode.dp_size()]),
             step_ran_graphed: Mutex::new(false),
+            vision_result: Mutex::new(None),
+            kdn_gather_result: Mutex::new(None),
         });
 
-        let init_done = Arc::new((Mutex::new(Vec::<Result<usize>>::new()), Condvar::new()));
+        let enable_vision = std::env::var("DSV41_VISION").map(|v| v != "0").unwrap_or(true)
+            && cluster.is_master()
+            && VisionEncoder::has_vision_weights(model_dir);
+        let vision_config = if enable_vision {
+            Some(VisionConfig::from_model_dir(model_dir)?)
+        } else {
+            None
+        };
+        let model_dir_owned = model_dir.to_string();
 
-        let mut workers = Vec::with_capacity(8);
+        let phase1_done = Arc::new((Mutex::new(Vec::<Result<(usize, usize)>>::new()), Condvar::new()));
+        let kv_plan_gate = Arc::new((Mutex::new(None::<Result<usize>>), Condvar::new()));
+        let phase2_done = Arc::new((Mutex::new(Vec::<Result<usize>>::new()), Condvar::new()));
+
+        let node_rank = cluster.node_rank;
+        let mut workers = Vec::with_capacity(local_n);
         let ep_iter = ep_comms.into_iter();
         let tp_iter = tp_comms.into_iter();
-        for (rank, (ep_comm, tp_comm)) in ep_iter.zip(tp_iter).enumerate() {
+        let dspark_ep_iter = dspark_ep_comms.into_iter();
+        for (local_rank, ((ep_comm, tp_comm), dspark_ep_comm_opt)) in
+            ep_iter.zip(tp_iter).zip(dspark_ep_iter).enumerate()
+        {
+            let global_rank = mode.global_rank(node_rank, local_rank);
             let store_c = Arc::clone(&store);
             let cfg_c = Arc::clone(&cfg);
             let eng_c = Arc::clone(&engram_tables);
             let cmd_c = Arc::clone(&cmd);
             let sync_c = Arc::clone(&sync);
-            let init_c = Arc::clone(&init_done);
+            let p1_c = Arc::clone(&phase1_done);
+            let kv_gate_c = Arc::clone(&kv_plan_gate);
+            let p2_c = Arc::clone(&phase2_done);
+            let model_dir_c = model_dir_owned.clone();
+            let load_vision_on_rank = enable_vision && local_rank == 0 && node_rank == 0;
             let handle = std::thread::Builder::new()
-                .name(format!("dsv41-npu-{rank}"))
+                .name(format!("dsv41-npu-{local_rank}-g{global_rank}"))
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
-                    pin_thread_to_numa_node(rank);
-                    let init_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, KvCachePool)> {
+                    pin_thread_to_numa_node(local_rank);
+                    let phase1_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, Option<VisionEncoder>, usize, usize, f64, f64, f64, f64)> {
                         let t_r0 = Instant::now();
                         // 512 MiB persistent workspace prevents mid-serving workspace reallocation
                         // during chunked prefill (which would otherwise invalidate all pre-captured AclGraphs!).
-                        let mut ctx = DeviceCtx::new(rank as i32, 512 * 1024 * 1024)?;
+                        let mut ctx = DeviceCtx::new(local_rank as i32, 512 * 1024 * 1024)?;
                         let weights = load_rank_weights(
                             &store_c,
                             &cfg_c,
                             &eng_c,
                             mode,
-                            rank,
+                            global_rank,
                             load_mtp,
                             &mut ctx,
                         )?;
                         drop(store_c);
+                        let vision_enc = if load_vision_on_rank {
+                            let tv = Instant::now();
+                            let enc = VisionEncoder::load(&ctx, &model_dir_c)?;
+                            tracing::info!(
+                                "Node 0 NPU 0 loaded VisionEncoder ({} BF16 tensors) in {:.2}s",
+                                enc.loaded_tensors(),
+                                tv.elapsed().as_secs_f64()
+                            );
+                            Some(enc)
+                        } else {
+                            None
+                        };
                         let dt_weights = t_r0.elapsed().as_secs_f64();
                         let t_arena = Instant::now();
-                        let rope = RopeTables::build(rank as i32, &cfg_c.text_config, 131_072)?;
-                        ctx.init_arena(1536 * 1024 * 1024)?; // 1.5 GiB eager bump arena
+                        // Pad RoPE tables by +128 entries beyond MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE (131,072)
+                        // so DSpark speculative verification (pos..pos+K+1) near max_model_len never triggers
+                        // GatherV3 out-of-range AIV assertions on multi-node clusters where KV > 128K.
+                        let rope_max_pos = MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE + 128;
+                        let rope = RopeTables::build(local_rank as i32, &cfg_c.text_config, rope_max_pos)?;
+                        let (free_before_arena, _) = ctx.mem_info()?;
+                        let eager_arena_bytes = compute_eager_arena_bytes(mode.ep_size(), free_before_arena);
+                        ctx.init_arena(eager_arena_bytes)?;
                         ctx.init_graph_arena(512 * 1024 * 1024)?; // 512 MiB static AclGraph scratch arena (supports TBO!)
                         let dt_arena = t_arena.elapsed().as_secs_f64();
                         let t_aicpu = Instant::now();
@@ -576,71 +805,121 @@ impl DeepSeekV41Engine {
                         sync_c.barrier_all.wait();
                         {
                             let s1 = ctx.arena_zeros(&[16], DType::BF16)?;
-                            let r8 = ctx.arena_zeros(&[128], DType::BF16)?;
-                            ep_comm.all_gather(s1.buf.ptr, r8.buf.ptr, 16, DType::BF16, ctx.stream)?;
-                            ep_comm.reduce_scatter_sum(r8.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
+                            let r_ep = ctx.arena_zeros(&[16 * (mode.ep_size() as i64)], DType::BF16)?;
+                            ep_comm.all_gather(s1.buf.ptr, r_ep.buf.ptr, 16, DType::BF16, ctx.stream)?;
+                            ep_comm.reduce_scatter_sum(r_ep.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
                             let rtp = ctx.arena_zeros(&[16 * (mode.tp_size() as i64)], DType::BF16)?;
                             tp_comm.all_gather(s1.buf.ptr, rtp.buf.ptr, 16, DType::BF16, ctx.stream)?;
                             tp_comm.reduce_scatter_sum(rtp.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
+                            if let Some(ref d_comm) = dspark_ep_comm_opt {
+                                let rd = ctx.arena_zeros(&[16 * (d_comm.world_size as i64)], DType::BF16)?;
+                                d_comm.all_gather(s1.buf.ptr, rd.buf.ptr, 16, DType::BF16, ctx.stream)?;
+                                d_comm.reduce_scatter_sum(rd.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
+                            }
                             ctx.sync()?;
                             ctx.arena_reset_to(0);
                         }
                         let dt_hccl_warm = t_bar.elapsed().as_secs_f64();
-                        let t_kv = Instant::now();
                         let (free_b, _) = ctx.mem_info()?;
                         let (rec_swa, rec_long) = KvCachePool::recommend_blocks(
                             free_b,
-                            if load_mtp { 3840 * 1024 * 1024 } else { 2816 * 1024 * 1024 },
+                            // Both 512 MiB workspaces + 1.5 GiB arena + 512 MiB graph_arena are already allocated;
+                            // pre-captured AclGraphs need ~460 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
+                            std::env::var("DSV41_RESERVE_HBM_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|m| m * 1024 * 1024).unwrap_or_else(|| if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 }),
                             load_mtp,
                         );
-                        let n_blocks = max_kv_blocks_override.unwrap_or((rec_swa.min(rec_long) / 16) * 16);
-                        let kv = KvCachePool::allocate(
-                            &ctx,
-                            &cfg_c.text_config,
-                            n_blocks,
-                            n_blocks,
-                            max_seqs,
-                            load_mtp,
-                        )?;
-                        if rank == 0 {
-                            tracing::info!(
-                                "NPU 0 init breakdown: weights={dt_weights:.2}s arena={dt_arena:.2}s aicpu_reg={dt_aicpu:.2}s hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s",
-                                t_kv.elapsed().as_secs_f64()
-                            );
-                        }
-                        Ok((ctx, weights, rope, kv))
+                        let rec_blocks = (rec_swa.min(rec_long) / 16) * 16;
+                        Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm))
                     })();
 
-                    let (mut ctx, weights, rope, mut kv) = match init_res {
-                        Ok(tuple) => {
-                            let nb = tuple.3.num_swa_blocks;
-                            let mut g = init_c.0.lock().unwrap();
-                            g.push(Ok(nb));
-                            if g.len() == 8 {
-                                init_c.1.notify_all();
+                    let (mut ctx, weights, rope, vision_enc, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm) = match phase1_res {
+                        Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, dw, da, dai, dhw)) => {
+                            let mut g = p1_c.0.lock().unwrap();
+                            g.push(Ok((free_b, rec_blocks)));
+                            if g.len() == local_n {
+                                p1_c.1.notify_all();
                             }
-                            tuple
+                            (ctx, weights, rope, vision_enc, dw, da, dai, dhw)
                         }
                         Err(e) => {
-                            let mut g = init_c.0.lock().unwrap();
+                            let mut g = p1_c.0.lock().unwrap();
                             g.push(Err(e));
-                            if g.len() == 8 {
-                                init_c.1.notify_all();
+                            if g.len() == local_n {
+                                p1_c.1.notify_all();
                             }
                             return;
                         }
                     };
 
+                    // Wait for cluster-wide agreed `num_kv_blocks`
+                    let agreed_blocks = {
+                        let mut g = kv_gate_c.0.lock().unwrap();
+                        while g.is_none() {
+                            g = kv_gate_c.1.wait(g).unwrap();
+                        }
+                        match g.as_ref().unwrap() {
+                            Ok(n) => *n,
+                            Err(_) => return,
+                        }
+                    };
+
+                    let t_kv = Instant::now();
+                    let kv_res = KvCachePool::allocate(
+                        &ctx,
+                        &cfg_c.text_config,
+                        agreed_blocks,
+                        agreed_blocks,
+                        max_seqs,
+                        load_mtp,
+                    );
+                    let mut kv = match kv_res {
+                        Ok(kv) => {
+                            if local_rank == 0 {
+                                tracing::info!(
+                                    "Node {node_rank} NPU 0 (global_rank={global_rank}) init breakdown: \
+                                     weights={dt_weights:.2}s arena={dt_arena:.2}s aicpu_reg={dt_aicpu:.2}s \
+                                     hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s (blocks={agreed_blocks})",
+                                    t_kv.elapsed().as_secs_f64()
+                                );
+                            }
+                            let nb = kv.num_swa_blocks;
+                            let mut g = p2_c.0.lock().unwrap();
+                            g.push(Ok(nb));
+                            if g.len() == local_n {
+                                p2_c.1.notify_all();
+                            }
+                            kv
+                        }
+                        Err(e) => {
+                            let mut g = p2_c.0.lock().unwrap();
+                            g.push(Err(e));
+                            if g.len() == local_n {
+                                p2_c.1.notify_all();
+                            }
+                            return;
+                        }
+                    };
+
+                    let dspark_ep_comm = dspark_ep_comm_opt.as_ref().unwrap_or(
+                        if mode.dspark_ep == mode.ep {
+                            &ep_comm
+                        } else {
+                            &tp_comm
+                        },
+                    );
                     worker_loop(
-                        rank,
+                        local_rank,
+                        global_rank,
                         &cfg_c,
                         mode,
                         &mut ctx,
                         &weights,
                         &rope,
+                        vision_enc.as_ref(),
                         &mut kv,
                         &ep_comm,
                         &tp_comm,
+                        dspark_ep_comm,
                         &cmd_c,
                         &sync_c,
                     );
@@ -648,12 +927,59 @@ impl DeepSeekV41Engine {
             workers.push(handle);
         }
 
-        // Wait for all 8 NPU workers to finish loading weights + KV cache!
-        let mut num_kv_blocks = usize::MAX;
+        // Wait for Phase 1 on all 8 local NPUs
+        let mut local_min_free = usize::MAX;
+        let mut local_min_blocks = usize::MAX;
         {
-            let mut g = init_done.0.lock().unwrap();
-            while g.len() < 8 {
-                g = init_done.1.wait(g).unwrap();
+            let mut g = phase1_done.0.lock().unwrap();
+            while g.len() < local_n {
+                g = phase1_done.1.wait(g).unwrap();
+            }
+            for r in g.drain(..) {
+                let (free_b, rec_b) = match r {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let mut kg = kv_plan_gate.0.lock().unwrap();
+                        *kg = Some(Err(anyhow::anyhow!("Phase 1 init failed")));
+                        kv_plan_gate.1.notify_all();
+                        return Err(e);
+                    }
+                };
+                local_min_free = local_min_free.min(free_b);
+                local_min_blocks = local_min_blocks.min(rec_b);
+            }
+        }
+
+        // Negotiate cluster-wide uniform `num_kv_blocks` across all nodes before Phase 2 KV allocation
+        let kv_plan: Result<usize> = if let Some(ref mut master) = cluster_master {
+            master.negotiate_kv_plan(local_min_blocks, max_kv_blocks_override)
+        } else if let Some(ref mut worker) = cluster_worker {
+            worker.report_and_receive_kv_plan(local_min_free, local_min_blocks)
+        } else {
+            Ok(max_kv_blocks_override.unwrap_or(local_min_blocks))
+        };
+
+        let agreed_blocks = match kv_plan {
+            Ok(n) => {
+                let mut kg = kv_plan_gate.0.lock().unwrap();
+                *kg = Some(Ok(n));
+                kv_plan_gate.1.notify_all();
+                n
+            }
+            Err(e) => {
+                let mut kg = kv_plan_gate.0.lock().unwrap();
+                *kg = Some(Err(anyhow::anyhow!("{e:#}")));
+                kv_plan_gate.1.notify_all();
+                return Err(e);
+            }
+        };
+
+        // Wait for Phase 2 KV allocation across all 8 local NPUs
+        let mut num_kv_blocks = agreed_blocks;
+        {
+            let mut g = phase2_done.0.lock().unwrap();
+            while g.len() < local_n {
+                g = phase2_done.1.wait(g).unwrap();
             }
             for r in g.drain(..) {
                 let nb = r?;
@@ -663,57 +989,202 @@ impl DeepSeekV41Engine {
         let retained_shards = store.take_all_shards();
         drop(store);
         tracing::info!(
-            "DeepSeekV41Engine ready in {:.2}s (retained {} zero-FD shard mmaps) | KV blocks/DP={} ({} tokens/DP)",
+            "DeepSeekV41Engine ready in {:.2}s (node={}/{}, mode={}, retained {} zero-FD shard mmaps) \
+             | KV blocks/DP={} ({} tokens/DP, {} total cluster KV tokens)",
             t0.elapsed().as_secs_f64(),
+            cluster.node_rank,
+            cluster.nnodes,
+            mode.name(),
             retained_shards.len(),
             num_kv_blocks,
-            num_kv_blocks * KV_BLOCK_SIZE
+            num_kv_blocks * KV_BLOCK_SIZE,
+            num_kv_blocks * KV_BLOCK_SIZE * mode.dp_size()
         );
 
+        let (graph_disabled, tbo_enabled, tbo_min_b) = read_graph_env_flags();
         Ok(Self {
             cfg,
             mode,
+            cluster,
             load_mtp,
             hasher,
             engram_tables,
             num_kv_blocks,
             max_seqs,
+            vision_config,
             cmd,
             sync,
+            cluster_master: cluster_master.map(Mutex::new),
+            cluster_worker: cluster_worker.map(Mutex::new),
+            captured_decode_keys: Mutex::new(vec![HashSet::new(); mode.dp_size()]),
+            captured_dspark_keys: Mutex::new(HashSet::new()),
+            graph_disabled,
+            tbo_enabled,
+            tbo_min_b,
             _retained_shards: retained_shards,
             workers,
             _runtime: runtime,
         })
     }
 
-    /// Execute one synchronous forward step across all DP replicas (`len == mode.dp_size()`).
-    pub fn forward_step(&self, dp_batches: Vec<StepBatch>) -> Result<Vec<StepOutput>> {
-        anyhow::ensure!(
-            dp_batches.len() == self.mode.dp_size(),
-            "Expected {} DP batches, got {}",
-            self.mode.dp_size(),
-            dp_batches.len()
-        );
-        let prepared: Vec<Arc<PreparedDpBatch>> = dp_batches
-            .into_par_iter()
-            .map(|b| Arc::new(prepare_dp_batch(b, &self.hasher, &self.engram_tables)))
-            .collect();
+    /// Returns true if this engine instance is the master of a multi-node cluster.
+    pub fn is_cluster_master(&self) -> bool {
+        self.cluster_master.is_some()
+    }
 
-        // Dispatch command to all 8 NPU worker threads
+    /// Send a lightweight zero-compute keepalive ping over the RoCE/TCP cluster control plane
+    /// so idle workers never hit `HCCL_EXEC_TIMEOUT` (`507048`) while waiting in `HcclRecv(hdr)`.
+    pub fn cluster_heartbeat(&self) -> Result<()> {
+        if let Some(ref master_mtx) = self.cluster_master {
+            let mut master = master_mtx.lock().unwrap();
+            master.broadcast_cmd(&ClusterStepCmd::Heartbeat)?;
+            let _ = master.collect_resps()?;
+        }
+        Ok(())
+    }
+
+    /// Run the lockstep worker loop on non-master cluster nodes (`node_rank > 0`) until master shuts down.
+    pub fn serve_cluster_worker(&self) -> Result<()> {
+        let worker_mtx = self
+            .cluster_worker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("serve_cluster_worker called on non-worker node"))?;
+        let mut worker = worker_mtx.lock().unwrap();
+        tracing::info!(
+            "Cluster worker node {} entering lockstep serving loop (mode={}, local_dp_ranks={:?}, kv_blocks={}, mtp={})",
+            self.cluster.node_rank,
+            self.mode.name(),
+            self.mode.local_dp_ranks(self.cluster.node_rank),
+            self.num_kv_blocks,
+            self.load_mtp
+        );
+        loop {
+            let cmd = worker.recv_cmd()?;
+            match cmd {
+                ClusterStepCmd::ForwardStep {
+                    local_dp_batches,
+                    bucket,
+                    t_local_ep,
+                    force_graph_capture,
+                } => {
+                    let resp = match self.forward_step_local(
+                        local_dp_batches,
+                        bucket,
+                        t_local_ep,
+                        force_graph_capture,
+                    ) {
+                        Ok(outs) => ClusterStepResp::ForwardStep(outs),
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::DsparkPropose {
+                    local_dp_reqs,
+                    b_cap,
+                    k_draft,
+                    force_graph_capture,
+                } => {
+                    let resp = match self.dspark_propose_local(
+                        local_dp_reqs,
+                        b_cap,
+                        k_draft,
+                        force_graph_capture,
+                    ) {
+                        Ok(outs) => ClusterStepResp::DsparkPropose(outs),
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::KdnGatherChunk {
+                    dp_idx,
+                    blocks,
+                    include_swa,
+                } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        match self.kdn_gather_chunk_local(dp_idx, blocks, include_swa) {
+                            Ok(slab) => ClusterStepResp::KdnGatherChunk(encode_staging_slab_bin(&slab)),
+                            Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                        }
+                    } else {
+                        ClusterStepResp::KdnGatherChunk(Vec::new())
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::KdnScatterChunk {
+                    dp_idx,
+                    blocks,
+                    slab_bin,
+                } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        match decode_staging_slab_bin(&slab_bin)
+                            .and_then(|slab| self.kdn_scatter_chunk_local(dp_idx, blocks, Arc::new(slab)))
+                        {
+                            Ok(()) => ClusterStepResp::Ack,
+                            Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                        }
+                    } else {
+                        ClusterStepResp::Ack
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::Heartbeat => {
+                    worker.send_resp(&ClusterStepResp::Ack)?;
+                }
+                ClusterStepCmd::Shutdown => {
+                    let _ = worker.send_resp(&ClusterStepResp::Ack);
+                    tracing::info!(
+                        "Cluster worker node {} received Shutdown from master",
+                        self.cluster.node_rank
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute local node's portion of `forward_step`, returning `(dp_rank, StepOutput)` for each DP hosted on this node.
+    fn forward_step_local(
+        &self,
+        local_dp_batches: Vec<(usize, StepBatch)>,
+        bucket: Option<(usize, usize)>,
+        t_local_ep: usize,
+        force_graph_capture: bool,
+    ) -> Result<Vec<(usize, StepOutput)>> {
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        let tp_size = self.mode.tp_size();
+
+        // Prepare ONLY the DP batches hosted on THIS node (zero remote Engram CPU work!)
+        let prepared_local: Vec<(usize, Arc<PreparedDpBatch>)> = local_dp_batches
+            .into_par_iter()
+            .map(|(dp, b)| (dp, Arc::new(prepare_dp_batch(b, &self.hasher, &self.engram_tables))))
+            .collect();
+        let mut prepared_slots: Vec<Option<Arc<PreparedDpBatch>>> = vec![None; self.mode.dp_size()];
+        for (dp, pb) in prepared_local {
+            prepared_slots[dp] = Some(pb);
+        }
+
+        // Dispatch command to all 8 local NPU worker threads
         let gen = {
             let mut st = self.cmd.state.lock().unwrap();
             st.0 += 1;
             st.1 = Some(WorkerCmd::Step {
-                dp_batches: prepared.clone(),
+                dp_batches: prepared_slots.clone(),
+                bucket,
+                t_local_ep,
+                force_graph_capture,
             });
             self.cmd.cv.notify_all();
             st.0
         };
 
-        // Wait for all 8 NPU worker threads to finish
+        // Wait for all 8 local NPU worker threads to finish
+        let local_n = self.mode.local_world_size();
         {
             let mut dg = self.cmd.done_state.lock().unwrap();
-            while dg.0 < gen || dg.1 < 8 {
+            while dg.0 < gen || dg.1 < local_n {
                 dg = self.cmd.done_cv.wait(dg).unwrap();
             }
             for slot in dg.2.iter_mut() {
@@ -723,31 +1194,34 @@ impl DeepSeekV41Engine {
             }
         }
 
-        // Assemble outputs per DP replica from vocab-parallel TP shards
+        // Assemble outputs for each local DP replica from its local vocab-parallel TP shards
         let shards = self.sync.logit_shards.lock().unwrap();
-        let tp_size = self.mode.tp_size();
         let vocab_size = self.cfg.text_config.vocab_size;
-        let mut outputs = Vec::with_capacity(self.mode.dp_size());
+        let node_rank_base = self.cluster.node_rank * local_n;
+        let ran_graphed = *self.sync.step_ran_graphed.lock().unwrap();
+        let mut outputs = Vec::with_capacity(local_dps.len());
 
-        for dp in 0..self.mode.dp_size() {
-            let pb = &prepared[dp];
+        for dp in local_dps {
+            let pb = prepared_slots[dp].as_ref().expect("missing local PreparedDpBatch");
             let m_out = pb.batch.logit_token_indices.len();
             if pb.batch.is_dummy {
-                let ran_graphed = *self.sync.step_ran_graphed.lock().unwrap();
-                outputs.push(StepOutput {
-                    greedy_tokens: vec![0; m_out],
-                    top_logprobs: Vec::new(),
-                    full_logits: None,
-                    ran_graphed,
-                });
+                outputs.push((
+                    dp,
+                    StepOutput {
+                        greedy_tokens: vec![0; m_out],
+                        top_logprobs: Vec::new(),
+                        full_logits: None,
+                        ran_graphed,
+                    },
+                ));
                 continue;
             }
-            let r0 = dp * tp_size;
+            let local_r0 = dp * tp_size - node_rank_base;
             let mut greedy_tokens = vec![0i32; m_out];
             let mut best_vals = vec![f32::NEG_INFINITY; m_out];
 
             for tp in 0..tp_size {
-                let sh = shards[r0 + tp].as_ref().expect("missing logit shard");
+                let sh = shards[local_r0 + tp].as_ref().expect("missing logit shard");
                 for row in 0..m_out {
                     if sh.greedy_vals[row] > best_vals[row] {
                         best_vals[row] = sh.greedy_vals[row];
@@ -761,7 +1235,7 @@ impl DeepSeekV41Engine {
             if pb.batch.return_top_logprobs > 0 || pb.batch.return_full_logits {
                 let mut rows_full = vec![vec![0.0f32; vocab_size]; m_out];
                 for tp in 0..tp_size {
-                    let sh = shards[r0 + tp].as_ref().expect("missing logit shard");
+                    let sh = shards[local_r0 + tp].as_ref().expect("missing logit shard");
                     let fl = sh.full_logits.as_ref().expect("missing full_logits");
                     for row in 0..m_out {
                         let src = &fl[row * sh.vocab_len..(row + 1) * sh.vocab_len];
@@ -801,19 +1275,156 @@ impl DeepSeekV41Engine {
                 }
             }
 
-            let ran_graphed = *self.sync.step_ran_graphed.lock().unwrap();
-            outputs.push(StepOutput {
-                greedy_tokens,
-                top_logprobs,
-                full_logits: full_logits_out,
-                ran_graphed,
-            });
+            outputs.push((
+                dp,
+                StepOutput {
+                    greedy_tokens,
+                    top_logprobs,
+                    full_logits: full_logits_out,
+                    ran_graphed,
+                },
+            ));
         }
 
         Ok(outputs)
     }
 
-    /// Launch a DSpark 3-layer parallel block MTP commit + draft propose step asynchronously across all 8 NPUs.
+    /// Execute one synchronous forward step across all DP replicas (`len == mode.dp_size()`).
+    pub fn forward_step(&self, dp_batches: Vec<StepBatch>) -> Result<Vec<StepOutput>> {
+        let dp_size = self.mode.dp_size();
+        anyhow::ensure!(
+            dp_batches.len() == dp_size,
+            "Expected {dp_size} DP batches, got {}",
+            dp_batches.len()
+        );
+        let tp_size = self.mode.tp_size();
+        let bucket = select_decode_bucket_raw(&dp_batches);
+        let t_local_ep = dp_batches
+            .iter()
+            .map(|b| (b.token_ids.len() + tp_size - 1) / tp_size)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let step_keys: Option<Vec<DecodeGraphKey>> = if !self.graph_disabled {
+            bucket.map(|(b_cap, q_len)| {
+                dp_batches
+                    .iter()
+                    .map(|b| {
+                        decode_graph_key_from_raw(
+                            b,
+                            b_cap,
+                            q_len,
+                            tp_size,
+                            self.tbo_enabled,
+                            self.tbo_min_b,
+                        )
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        };
+        let force_graph_capture = if let Some(ref keys) = step_keys {
+            let reg = self.captured_decode_keys.lock().unwrap();
+            keys.iter().enumerate().any(|(dp, k)| !reg[dp].contains(k))
+        } else {
+            false
+        };
+
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_forward_step(
+                self.mode,
+                &dp_batches,
+                bucket,
+                t_local_ep,
+                force_graph_capture,
+            )?;
+        }
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        let local_dp_batches: Vec<(usize, StepBatch)> = dp_batches
+            .into_iter()
+            .enumerate()
+            .filter(|(dp, _)| local_dps.contains(dp))
+            .collect();
+        let local_outs =
+            self.forward_step_local(local_dp_batches, bucket, t_local_ep, force_graph_capture)?;
+        let mut by_dp: Vec<Option<StepOutput>> = vec![None; dp_size];
+        for (dp, out) in local_outs {
+            by_dp[dp] = Some(out);
+        }
+        if let Some(ref mut m) = master_guard {
+            for (_node_rank, resp) in m.collect_resps()? {
+                match resp {
+                    ClusterStepResp::ForwardStep(remote_outs) => {
+                        for (dp, out) in remote_outs {
+                            by_dp[dp] = Some(out);
+                        }
+                    }
+                    other => bail!("Unexpected cluster ForwardStep response: {other:?}"),
+                }
+            }
+        }
+        if force_graph_capture {
+            if let Some(keys) = step_keys {
+                let mut reg = self.captured_decode_keys.lock().unwrap();
+                for (dp, k) in keys.into_iter().enumerate() {
+                    reg[dp].insert(k);
+                }
+            }
+        }
+        Ok(by_dp
+            .into_iter()
+            .enumerate()
+            .map(|(dp, o)| o.unwrap_or_else(|| panic!("missing StepOutput for dp_rank={dp}")))
+            .collect())
+    }
+
+    fn dspark_propose_local(
+        &self,
+        local_dp_reqs: Vec<(usize, DsparkProposeBatch)>,
+        b_cap: usize,
+        k_draft: usize,
+        force_graph_capture: bool,
+    ) -> Result<Vec<(usize, Vec<Vec<i32>>)>> {
+        let mut req_slots: Vec<Option<Arc<DsparkProposeBatch>>> = vec![None; self.mode.dp_size()];
+        for (dp, req) in local_dp_reqs {
+            req_slots[dp] = Some(Arc::new(req));
+        }
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::DsparkPropose {
+                dp_reqs: req_slots,
+                b_cap,
+                k_draft,
+                force_graph_capture,
+            });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        let mut g = self.sync.dspark_draft_results.lock().unwrap();
+        let mut out = Vec::with_capacity(local_dps.len());
+        for dp in local_dps {
+            out.push((dp, g[dp].take().unwrap_or_default()));
+        }
+        Ok(out)
+    }
+
+    /// Launch a DSpark 3-layer parallel block MTP commit + draft propose step asynchronously across all NPUs.
     /// Returns immediately in <5 µs so the host scheduler can overlap detokenization, SSE emission,
     /// and APC chunk sealing with the ~7 ms NPU DSpark execution!
     pub fn dspark_propose_launch(&self, dp_reqs: Vec<DsparkProposeBatch>) -> Result<DsparkPending> {
@@ -842,27 +1453,43 @@ impl DeepSeekV41Engine {
             .copied()
             .find(|&cap| cap >= max_b)
             .unwrap_or(max_b);
-        let arc_reqs: Vec<Arc<DsparkProposeBatch>> = dp_reqs.into_iter().map(Arc::new).collect();
+        let key = DsparkGraphKey { b_cap, k_draft };
+        let force_graph_capture = !self.captured_dspark_keys.lock().unwrap().contains(&key);
 
+        // Broadcast ONLY each worker's local DP reqs in compact binary BEFORE launching local workers!
+        if let Some(ref master_mtx) = self.cluster_master {
+            let mut m = master_mtx.lock().unwrap();
+            m.broadcast_dspark_propose(self.mode, &dp_reqs, b_cap, k_draft, force_graph_capture)?;
+        }
+
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        let mut req_slots: Vec<Option<Arc<DsparkProposeBatch>>> = vec![None; self.mode.dp_size()];
+        for (dp, req) in dp_reqs.into_iter().enumerate() {
+            if local_dps.contains(&dp) {
+                req_slots[dp] = Some(Arc::new(req));
+            }
+        }
         let gen = {
             let mut st = self.cmd.state.lock().unwrap();
             st.0 += 1;
             st.1 = Some(WorkerCmd::DsparkPropose {
-                dp_reqs: arc_reqs,
+                dp_reqs: req_slots,
                 b_cap,
                 k_draft,
+                force_graph_capture,
             });
             self.cmd.cv.notify_all();
             st.0
         };
-        Ok(DsparkPending { gen })
+        Ok(DsparkPending { gen, key })
     }
 
     /// Wait for an in-flight `dspark_propose_launch` step to complete and collect `[dp_size][B_dp][k_draft]` drafts.
     pub fn dspark_propose_wait(&self, pending: DsparkPending) -> Result<Vec<Vec<Vec<i32>>>> {
+        let local_n = self.mode.local_world_size();
         {
             let mut dg = self.cmd.done_state.lock().unwrap();
-            while dg.0 < pending.gen || dg.1 < 8 {
+            while dg.0 < pending.gen || dg.1 < local_n {
                 dg = self.cmd.done_cv.wait(dg).unwrap();
             }
             for r in dg.2.iter_mut() {
@@ -871,15 +1498,33 @@ impl DeepSeekV41Engine {
                 }
             }
         }
-        let mut g = self.sync.dspark_draft_results.lock().unwrap();
-        let mut out = Vec::with_capacity(self.mode.dp_size());
-        for d in 0..self.mode.dp_size() {
-            out.push(g[d].take().unwrap_or_default());
+        let dp_size = self.mode.dp_size();
+        let mut by_dp: Vec<Option<Vec<Vec<i32>>>> = vec![None; dp_size];
+        {
+            let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+            let mut g = self.sync.dspark_draft_results.lock().unwrap();
+            for dp in local_dps {
+                by_dp[dp] = Some(g[dp].take().unwrap_or_default());
+            }
         }
-        Ok(out)
+        if let Some(ref master_mtx) = self.cluster_master {
+            let mut m = master_mtx.lock().unwrap();
+            for (_node_rank, resp) in m.collect_resps()? {
+                match resp {
+                    ClusterStepResp::DsparkPropose(remote_outs) => {
+                        for (dp, drafts) in remote_outs {
+                            by_dp[dp] = Some(drafts);
+                        }
+                    }
+                    other => bail!("Unexpected cluster DsparkPropose response: {other:?}"),
+                }
+            }
+        }
+        self.captured_dspark_keys.lock().unwrap().insert(pending.key);
+        Ok(by_dp.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
 
-    /// Execute one synchronized DSpark 3-layer parallel block MTP commit + draft propose step across all 8 NPUs.
+    /// Execute one synchronized DSpark 3-layer parallel block MTP commit + draft propose step across all NPUs.
     /// Returns `[dp_size][B_dp][k_draft]` proposed draft token IDs.
     pub fn dspark_propose(&self, dp_reqs: Vec<DsparkProposeBatch>) -> Result<Vec<Vec<Vec<i32>>>> {
         let pending = self.dspark_propose_launch(dp_reqs)?;
@@ -899,7 +1544,7 @@ impl DeepSeekV41Engine {
                 continue;
             }
             let q_len = k + 1;
-            for &(tag, seq_len) in &[("short", (q_len as i32) + 8), ("long-qli", 1200i32)] {
+            for &(tag, seq_len) in &[("short", (q_len as i32) + 8), ("mid-c1-qli", 600i32), ("long-qli", 1200i32)] {
                 let n_swa_bt = ((seq_len as usize) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
                 let n_c2_bt = (((seq_len as usize) / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
                 let t = b_cap * q_len;
@@ -926,6 +1571,8 @@ impl DeepSeekV41Engine {
                     return_top_logprobs: 0,
                     return_full_logits: false,
                     is_dummy: false,
+                    vision_row_indices: Vec::new(),
+                    vision_embeds_bf16: Vec::new(),
                 };
                 self.forward_step(vec![batch; dp])?;
                 tracing::info!("Pre-captured verify AclGraph ({tag}, b_cap={b_cap}, q_len={q_len})");
@@ -952,14 +1599,184 @@ impl DeepSeekV41Engine {
         Ok(())
     }
 
+    /// Encode a preprocessed image on Node 0 Device 0 using the loaded `VisionEncoder`
+    /// (32-layer ViT + 3x3 spatial downsample + GELU Aligner + sentinels -> `[num_tokens, 5120]` BF16).
+    pub fn encode_vision(&self, img: Arc<PreprocessedImage>) -> Result<VisionEmbeds> {
+        anyhow::ensure!(
+            self.vision_config.is_some(),
+            "image inputs are not enabled on this server (vision weights not loaded)"
+        );
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::EncodeVision { img });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        self.sync
+            .vision_result
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing vision encoding result from rank 0"))?
+    }
+
+    /// Gather one 256-token paged KV chunk from a DP replica hosted on THIS node via `aclrtMemcpy`
+    /// (executed on `tp_rank == 0` of `dp_idx`).
+    pub fn kdn_gather_chunk_local(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    ) -> Result<PinnedStagingSlab> {
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::KdnGatherChunk {
+                dp_idx,
+                blocks,
+                include_swa,
+            });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        self.sync
+            .kdn_gather_result
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing KDN HBM gather result for dp_idx={dp_idx} on node {}",
+                    self.cluster.node_rank
+                )
+            })?
+    }
+
+    /// Scatter one decoded 256-token KDN chunk into ALL TP ranks of a DP replica hosted on THIS node
+    /// via `aclrtMemcpy` H2D.
+    pub fn kdn_scatter_chunk_local(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: Arc<PinnedStagingSlab>,
+    ) -> Result<()> {
+        let gen = {
+            let mut st = self.cmd.state.lock().unwrap();
+            st.0 += 1;
+            st.1 = Some(WorkerCmd::KdnScatterChunk {
+                dp_idx,
+                blocks,
+                slab,
+            });
+            self.cmd.cv.notify_all();
+            st.0
+        };
+        let local_n = self.mode.local_world_size();
+        {
+            let mut dg = self.cmd.done_state.lock().unwrap();
+            while dg.0 < gen || dg.1 < local_n {
+                dg = self.cmd.done_cv.wait(dg).unwrap();
+            }
+            for r in dg.2.iter_mut() {
+                if let Some(res) = r.take() {
+                    res?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gather one 256-token paged KV chunk from ANY DP replica across the cluster (local NPU HBM
+    /// on Node 0 or remote worker node via cluster control plane).
+    pub fn kdn_gather_chunk(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+    ) -> Result<PinnedStagingSlab> {
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            return self.kdn_gather_chunk_local(dp_idx, blocks, include_swa);
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        let mut master = master_mtx.lock().unwrap();
+        master.broadcast_cmd(&ClusterStepCmd::KdnGatherChunk {
+            dp_idx,
+            blocks,
+            include_swa,
+        })?;
+        let resps = master.collect_resps()?;
+        for (_rank, resp) in resps {
+            if let ClusterStepResp::KdnGatherChunk(bin) = resp {
+                if !bin.is_empty() {
+                    return decode_staging_slab_bin(&bin);
+                }
+            }
+        }
+        bail!("no worker node returned KDN HBM gather payload for dp_idx={dp_idx}")
+    }
+
+    /// Scatter one decoded 256-token KDN chunk into ALL TP ranks of ANY DP replica across the cluster.
+    pub fn kdn_scatter_chunk(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        slab: &PinnedStagingSlab,
+    ) -> Result<()> {
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            return self.kdn_scatter_chunk_local(dp_idx, blocks, Arc::new(slab.clone()));
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        let mut master = master_mtx.lock().unwrap();
+        master.broadcast_cmd(&ClusterStepCmd::KdnScatterChunk {
+            dp_idx,
+            blocks,
+            slab_bin: encode_staging_slab_bin(slab),
+        })?;
+        let _ = master.collect_resps()?;
+        Ok(())
+    }
+
     /// Pre-warm CANN kernels and pre-capture 40-layer decode `AclGraph`s for standard batch buckets
     /// using permanently reserved null block 0 (never touches real KV blocks!).
     /// Eliminates cold multi-second JIT stalls on the first live requests.
     pub fn warmup_decode_graphs(&self, buckets: &[usize]) -> Result<()> {
         let t0 = Instant::now();
         let dp = self.mode.dp_size();
-        // Warm short-context graphs (`seq_len = 10`) AND long-context QLI V3 + QSLI graphs (`seq_len = 1200`)
-        for &(tag, seq_len) in &[("short", 10i32), ("long-qli", 1200i32)] {
+        // Warm short-context (`seq_len=10`), mid C1-QLI (`seq_len=600`), AND long C2+C1 QLI (`seq_len=1200`) graphs
+        for &(tag, seq_len) in &[("short", 10i32), ("mid-c1-qli", 600i32), ("long-qli", 1200i32)] {
             let n_swa_bt = ((seq_len as usize) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             let n_c2_bt = (((seq_len as usize) / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
             for &b_cap in buckets {
@@ -979,6 +1796,8 @@ impl DeepSeekV41Engine {
                     return_top_logprobs: 0,
                     return_full_logits: false,
                     is_dummy: false,
+                    vision_row_indices: Vec::new(),
+                    vision_embeds_bf16: Vec::new(),
                 };
                 let dp_batches = vec![batch; dp];
                 self.forward_step(dp_batches)?;
@@ -993,8 +1812,37 @@ impl DeepSeekV41Engine {
     }
 }
 
+impl AscendHbmIo for DeepSeekV41Engine {
+    fn gather_blocks(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        include_swa: bool,
+        dst: &mut PinnedStagingSlab,
+    ) -> Result<()> {
+        let gathered = self.kdn_gather_chunk(dp_idx, blocks, include_swa)?;
+        *dst = gathered;
+        Ok(())
+    }
+
+    fn scatter_blocks(
+        &self,
+        dp_idx: usize,
+        blocks: AscendChunkBlocks,
+        src: &PinnedStagingSlab,
+    ) -> Result<()> {
+        self.kdn_scatter_chunk(dp_idx, blocks, src)
+    }
+}
+
 impl Drop for DeepSeekV41Engine {
     fn drop(&mut self) {
+        if let Some(ref master_mtx) = self.cluster_master {
+            if let Ok(mut m) = master_mtx.lock() {
+                let _ = m.broadcast_cmd(&ClusterStepCmd::Shutdown);
+                let _ = m.collect_resps();
+            }
+        }
         {
             let mut st = self.cmd.state.lock().unwrap();
             st.0 += 1;
@@ -1373,22 +2221,55 @@ struct DecodeGraphManager {
     tbo_min_b: usize,
 }
 
+fn read_graph_env_flags() -> (bool, bool, usize) {
+    let disabled = std::env::var("DSV41_DISABLE_ACLGRAPH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let tbo_enabled = std::env::var("DSV41_ENABLE_TBO")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let tbo_min_b = std::env::var("DSV41_TBO_MIN_B")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(16);
+    (disabled, tbo_enabled, tbo_min_b)
+}
+
+#[inline]
+fn decode_graph_key_from_raw(
+    batch: &StepBatch,
+    b_cap: usize,
+    q_len: usize,
+    tp_size: usize,
+    tbo_enabled: bool,
+    tbo_min_b: usize,
+) -> DecodeGraphKey {
+    let max_swa_seq_len = batch.seq_lens.iter().copied().max().unwrap_or(1) as i64;
+    let max_c2_seq_len = batch.seq_lens.iter().map(|&l| l / 2).max().unwrap_or(0) as i64;
+    let has_c2 = batch.is_dummy || max_c2_seq_len > 0;
+    let use_qli_c2 = !batch.is_dummy && has_c2 && max_c2_seq_len > 512;
+    let use_qli_c1 = !batch.is_dummy && max_swa_seq_len > 512;
+    let use_tbo = tbo_enabled
+        && b_cap >= tbo_min_b
+        && b_cap % 2 == 0
+        && ((b_cap / 2) * q_len) % tp_size == 0;
+    DecodeGraphKey {
+        b_cap,
+        q_len,
+        has_c2,
+        use_qli_c2,
+        use_qli_c1,
+        use_tbo,
+    }
+}
+
 impl DecodeGraphManager {
     fn new(workspace_gen: u64) -> Self {
-        let disabled = std::env::var("DSV41_DISABLE_ACLGRAPH")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
         // Empirically on 8x910B1 (EP8 = 34 GB/card W4A8 MoE weights), decode/verify batches up to
         // b_cap=32,q=6 (M_per_expert=6 << 128 ridge point) are HBM weight-bandwidth-bound, so
         // 2x MoE weight reads in TBO outweigh the ~18 ms HCCL overlap (+26% slower). Keep TBO
         // cleanly opt-in via `DSV41_ENABLE_TBO=1` for compute-bound / high-HCCS-latency workloads!
-        let tbo_enabled = std::env::var("DSV41_ENABLE_TBO")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let tbo_min_b = std::env::var("DSV41_TBO_MIN_B")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(16);
+        let (disabled, tbo_enabled, tbo_min_b) = read_graph_env_flags();
         Self {
             bufs: HashMap::new(),
             graphs: HashMap::new(),
@@ -1408,18 +2289,31 @@ impl DecodeGraphManager {
     }
 }
 
-/// Select static `(b_cap, q_len)` decode/verify AclGraph bucket when all non-dummy DP replicas have uniform `q_len <= 6`.
-fn select_decode_bucket(dp_batches: &[Arc<PreparedDpBatch>]) -> Option<(usize, usize)> {
+/// Select static `(b_cap, q_len)` decode/verify AclGraph bucket directly from raw `StepBatch`es
+/// (deterministic across all nodes without running Engram lookups for remote DP replicas).
+fn select_decode_bucket_raw(dp_batches: &[StepBatch]) -> Option<(usize, usize)> {
     let mut max_b = 0usize;
     let mut uniform_q: Option<usize> = None;
-    for pb in dp_batches {
-        if pb.batch.is_dummy {
+    for batch in dp_batches {
+        if batch.is_dummy {
             continue;
         }
-        if pb.max_q_len < 1 || pb.max_q_len > 6 {
+        if !batch.vision_row_indices.is_empty() {
             return None;
         }
-        let q = pb.max_q_len as usize;
+        let b = batch.seq_lens.len();
+        let t = batch.token_ids.len();
+        let mut max_q_len = 0i64;
+        for i in 0..b {
+            let ql = (batch.cu_seqlens_q[i + 1] - batch.cu_seqlens_q[i]) as i64;
+            if ql > max_q_len {
+                max_q_len = ql;
+            }
+        }
+        if max_q_len < 1 || max_q_len > 6 {
+            return None;
+        }
+        let q = max_q_len as usize;
         if let Some(uq) = uniform_q {
             if uq != q {
                 return None;
@@ -1427,36 +2321,37 @@ fn select_decode_bucket(dp_batches: &[Arc<PreparedDpBatch>]) -> Option<(usize, u
         } else {
             uniform_q = Some(q);
         }
-        if pb.t != pb.b * q {
+        if t != b * q {
             return None;
         }
-        for r in 0..pb.b {
-            let ql = (pb.batch.cu_seqlens_q[r + 1] - pb.batch.cu_seqlens_q[r]) as usize;
+        for r in 0..b {
+            let ql = (batch.cu_seqlens_q[r + 1] - batch.cu_seqlens_q[r]) as usize;
             if ql != q {
                 return None;
             }
         }
-        if pb.swa_bt_cols > MAX_GRAPH_BT_COLS || pb.c2_bt_cols > MAX_GRAPH_BT_COLS {
+        let swa_bt_cols = batch.swa_block_tables.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
+        let c2_bt_cols = batch.c2_block_tables.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
+        if swa_bt_cols > MAX_GRAPH_BT_COLS || c2_bt_cols > MAX_GRAPH_BT_COLS {
             return None;
         }
-        // Require logit_token_indices == [0, 1, ..., t-1] (standard for decode & speculative verify)
-        if pb.batch.logit_token_indices.len() != pb.t {
+        if batch.logit_token_indices.len() != t {
             return None;
         }
-        for (i, &idx) in pb.batch.logit_token_indices.iter().enumerate() {
+        for (i, &idx) in batch.logit_token_indices.iter().enumerate() {
             if idx != i {
                 return None;
             }
         }
-        // If QLI V3 runs on C2, ensure every real request in the batch has c2_seq_len >= 1
-        if pb.short_c2_indices.is_none() && pb.min_c2_seq_len < 1 {
+        let max_c2_seq_len = batch.seq_lens.iter().map(|&l| l / 2).max().unwrap_or(0) as i64;
+        let min_c2_seq_len = batch.seq_lens.iter().map(|&l| l / 2).min().unwrap_or(0) as i64;
+        if max_c2_seq_len > 512 && min_c2_seq_len < 1 {
             return None;
         }
-        max_b = max_b.max(pb.b);
+        max_b = max_b.max(b);
     }
     let q_len = uniform_q.unwrap_or(1);
     let b_cap = DECODE_BUCKETS.iter().copied().find(|&cap| cap >= max_b.max(1))?;
-    // Cap total tokens per DP in graph arena (`b_cap * q_len <= 256`)
     if b_cap * q_len > 256 {
         return None;
     }
@@ -1465,28 +2360,48 @@ fn select_decode_bucket(dp_batches: &[Arc<PreparedDpBatch>]) -> Option<(usize, u
 
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
-    rank: usize,
+    local_rank: usize,
+    global_rank: usize,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
+    vision_enc: Option<&VisionEncoder>,
     kv: &mut KvCachePool,
     ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
+    dspark_ep_comm: &HcclHandle,
     cmd: &CmdChannel,
     sync: &SharedSync,
 ) {
     // Pin worker thread to its local PCIe NUMA core AFTER weight loading & CANN/rayon thread init!
-    pin_worker_to_numa_core(rank);
+    pin_worker_to_numa_core(local_rank);
     let mut graph_mgr = DecodeGraphManager::new(ctx.workspace_gen);
     let mut dspark_mgr = DsparkGraphManager::new();
     let mut last_graph_buf_key: Option<(usize, usize)> = None;
+    let mut kdn_pinned: Option<PinnedBuf<u8>> = None;
     let mut last_gen = 0u64;
     loop {
         enum WorkItem {
-            Step(Vec<Arc<PreparedDpBatch>>),
-            Dspark(Vec<Arc<DsparkProposeBatch>>, usize, usize),
+            Step {
+                dp_batches: Vec<Option<Arc<PreparedDpBatch>>>,
+                bucket: Option<(usize, usize)>,
+                t_local_ep: usize,
+                force_graph_capture: bool,
+            },
+            Dspark(Vec<Option<Arc<DsparkProposeBatch>>>, usize, usize, bool),
+            EncodeVision(Arc<PreprocessedImage>),
+            KdnGather {
+                dp_idx: usize,
+                blocks: AscendChunkBlocks,
+                include_swa: bool,
+            },
+            KdnScatter {
+                dp_idx: usize,
+                blocks: AscendChunkBlocks,
+                slab: Arc<PinnedStagingSlab>,
+            },
             Shutdown,
         }
         let work = {
@@ -1496,27 +2411,110 @@ fn worker_loop(
             }
             last_gen = st.0;
             match st.1.as_ref() {
-                Some(WorkerCmd::Step { dp_batches }) => WorkItem::Step(dp_batches.clone()),
-                Some(WorkerCmd::DsparkPropose { dp_reqs, b_cap, k_draft }) => {
-                    WorkItem::Dspark(dp_reqs.clone(), *b_cap, *k_draft)
-                }
+                Some(WorkerCmd::Step {
+                    dp_batches,
+                    bucket,
+                    t_local_ep,
+                    force_graph_capture,
+                }) => WorkItem::Step {
+                    dp_batches: dp_batches.clone(),
+                    bucket: *bucket,
+                    t_local_ep: *t_local_ep,
+                    force_graph_capture: *force_graph_capture,
+                },
+                Some(WorkerCmd::DsparkPropose {
+                    dp_reqs,
+                    b_cap,
+                    k_draft,
+                    force_graph_capture,
+                }) => WorkItem::Dspark(dp_reqs.clone(), *b_cap, *k_draft, *force_graph_capture),
+                Some(WorkerCmd::EncodeVision { img }) => WorkItem::EncodeVision(Arc::clone(img)),
+                Some(WorkerCmd::KdnGatherChunk {
+                    dp_idx,
+                    blocks,
+                    include_swa,
+                }) => WorkItem::KdnGather {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                    include_swa: *include_swa,
+                },
+                Some(WorkerCmd::KdnScatterChunk {
+                    dp_idx,
+                    blocks,
+                    slab,
+                }) => WorkItem::KdnScatter {
+                    dp_idx: *dp_idx,
+                    blocks: *blocks,
+                    slab: Arc::clone(slab),
+                },
                 Some(WorkerCmd::Shutdown) | None => WorkItem::Shutdown,
             }
         };
-        let dp_rank = mode.dp_rank_of(rank);
+        let dp_rank = mode.dp_rank_of(global_rank);
         let res = match work {
             WorkItem::Shutdown => break,
-            WorkItem::Step(dp_batches) => {
+            WorkItem::EncodeVision(img) => {
+                if local_rank == 0 {
+                    let enc_res = match vision_enc {
+                        Some(enc) => enc.encode(ctx, &img),
+                        None => Err(anyhow::anyhow!("VisionEncoder not loaded on rank 0")),
+                    };
+                    *sync.vision_result.lock().unwrap() = Some(enc_res);
+                }
+                Ok(())
+            }
+            WorkItem::KdnGather {
+                dp_idx,
+                blocks,
+                include_swa,
+            } => {
+                if dp_rank == dp_idx && mode.tp_rank_of(global_rank) == 0 {
+                    let mut slab = PinnedStagingSlab::default();
+                    let r = gather_ascend_hbm_chunk(
+                        ctx,
+                        kv,
+                        &mut kdn_pinned,
+                        blocks,
+                        include_swa,
+                        &mut slab,
+                    )
+                    .map(|()| slab);
+                    *sync.kdn_gather_result.lock().unwrap() = Some(r);
+                }
+                Ok(())
+            }
+            WorkItem::KdnScatter {
+                dp_idx,
+                blocks,
+                slab,
+            } => {
+                if dp_rank == dp_idx {
+                    scatter_ascend_hbm_chunk(ctx, kv, &mut kdn_pinned, blocks, &slab)
+                } else {
+                    Ok(())
+                }
+            }
+            WorkItem::Step {
+                dp_batches,
+                bucket,
+                t_local_ep,
+                force_graph_capture,
+            } => {
+                let pb = dp_batches[dp_rank]
+                    .as_ref()
+                    .expect("missing local PreparedDpBatch for dp_rank");
                 if !graph_mgr.disabled {
-                    if let Some((b_cap, q_len)) = select_decode_bucket(&dp_batches) {
-                        if rank == 0 {
+                    if let Some((b_cap, q_len)) = bucket {
+                        if local_rank == 0 {
                             *sync.step_ran_graphed.lock().unwrap() = true;
                         }
                         last_graph_buf_key = Some((b_cap, q_len));
                         run_rank_decode_graphed(
-                            rank,
+                            local_rank,
+                            global_rank,
                             b_cap,
                             q_len,
+                            force_graph_capture,
                             cfg,
                             mode,
                             ctx,
@@ -1525,24 +2523,18 @@ fn worker_loop(
                             kv,
                             ep_comm,
                             tp_comm,
-                            &dp_batches[dp_rank],
+                            pb,
                             sync,
                             &mut graph_mgr,
                         )
                     } else {
-                        if rank == 0 {
+                        if local_rank == 0 {
                             *sync.step_ran_graphed.lock().unwrap() = false;
                         }
                         last_graph_buf_key = None;
-                        let tp_size = mode.tp_size();
-                        let t_local_ep = dp_batches
-                            .iter()
-                            .map(|pb| (pb.t + tp_size - 1) / tp_size)
-                            .max()
-                            .unwrap_or(1)
-                            .max(1);
                         run_rank_step_eager(
-                            rank,
+                            local_rank,
+                            global_rank,
                             t_local_ep,
                             cfg,
                             mode,
@@ -1552,24 +2544,18 @@ fn worker_loop(
                             kv,
                             ep_comm,
                             tp_comm,
-                            &dp_batches[dp_rank],
+                            pb,
                             sync,
                         )
                     }
                 } else {
-                    if rank == 0 {
+                    if local_rank == 0 {
                         *sync.step_ran_graphed.lock().unwrap() = false;
                     }
                     last_graph_buf_key = None;
-                    let tp_size = mode.tp_size();
-                    let t_local_ep = dp_batches
-                        .iter()
-                        .map(|pb| (pb.t + tp_size - 1) / tp_size)
-                        .max()
-                        .unwrap_or(1)
-                        .max(1);
                     run_rank_step_eager(
-                        rank,
+                        local_rank,
+                        global_rank,
                         t_local_ep,
                         cfg,
                         mode,
@@ -1579,12 +2565,12 @@ fn worker_loop(
                         kv,
                         ep_comm,
                         tp_comm,
-                        &dp_batches[dp_rank],
+                        pb,
                         sync,
                     )
                 }
             }
-            WorkItem::Dspark(dp_reqs, b_cap, k_draft) => {
+            WorkItem::Dspark(dp_reqs, b_cap, k_draft, force_graph_capture) => {
                 let (last_ctx, last_c2_kv, last_c2_g) = if let Some(k) = last_graph_buf_key {
                     if let Some(gb) = graph_mgr.bufs.get(&k) {
                         (
@@ -1599,18 +2585,22 @@ fn worker_loop(
                     (None, None, None)
                 };
                 run_rank_dspark_propose(
-                    rank,
+                    local_rank,
+                    global_rank,
                     b_cap,
                     k_draft,
+                    force_graph_capture,
                     cfg,
                     mode,
                     ctx,
                     weights,
                     rope,
                     kv,
-                    ep_comm,
+                    dspark_ep_comm,
                     tp_comm,
-                    &dp_reqs[dp_rank],
+                    dp_reqs[dp_rank]
+                        .as_ref()
+                        .expect("missing local DsparkProposeBatch for dp_rank"),
                     last_ctx,
                     last_c2_kv,
                     last_c2_g,
@@ -1622,7 +2612,7 @@ fn worker_loop(
 
         if let Err(ref e) = res {
             tracing::error!(
-                "FATAL: NPU rank {rank} failed during worker step: {e:#}. \
+                "FATAL: NPU local_rank={local_rank} (global_rank={global_rank}) failed during worker step: {e:#}. \
                  Terminating process immediately to prevent partial-DP HCCL deadlock \
                  and ensure healthchecks detect the failure."
             );
@@ -1634,9 +2624,9 @@ fn worker_loop(
             dg.0 = last_gen;
             dg.1 = 0;
         }
-        dg.2[rank] = Some(res);
+        dg.2[local_rank] = Some(res);
         dg.1 += 1;
-        if dg.1 == 8 {
+        if dg.1 == mode.local_world_size() {
             cmd.done_cv.notify_all();
         }
     }
@@ -1725,7 +2715,7 @@ fn run_engram_layer_inner(
 
     let mut kv_all = ctx.arena_alloc(&[t, (hc + 1) * d], DType::BF16)?;
     let mut hidden_f32 = ctx.arena_alloc(&[t, hc, d], DType::F32)?;
-    let orig_f32_opt = if weights.quarot_uniform {
+    let orig_f32_opt = if weights.quarot_uniform && !weights.quarot_is_identity {
         Some(ctx.arena_alloc(&[t, hc, d], DType::F32)?)
     } else {
         None
@@ -2140,36 +3130,40 @@ fn run_compressor_decode_static(
     )
 }
 
-/// Zero-Sync Sequence-Parallel EP8 MoE with:
-/// - Custom Ascend C (`dav-c220-vec`) fused router + 64B-aligned pack (`dsv41_fused_router_pack_ep8_i8`)
-/// - Single-Collective Packed `AllGather(I8)` (`5184` B/row)
-/// - Custom Ascend C fused unpack + local-expert mask (`dsv41_fused_unpack_mask_i8`)
+/// Zero-Sync Sequence-Parallel EP8/EP16 MoE with:
+/// - Custom Ascend C (`dav-c220-vec`) fused router + 64B-aligned pack (`dsv41_fused_router_pack_ep8_i8`/`bf16_384`)
+/// - Single-Collective Packed `AllGather(I8)` (`5184` B/row W4A8, `10304` B/row W4A16)
+/// - Custom Ascend C fused unpack + local-expert mask (`dsv41_fused_unpack_mask_i8`/`bf16_384`)
 /// - `aux_stream` concurrent W8A8 `shared_experts` with bit-exact `dsv41_fused_clipped_swiglu_quant_i8(10.0)`
 /// ZERO `ctx.sync()`, ZERO D2H, ZERO CPU barrier, ZERO extra TP AllGather, 100% `AclGraph`-capturable!
 #[allow(clippy::too_many_arguments)]
-fn run_moe_ep8_zerosync<F>(
-    rank: usize,
+fn run_moe_ep_zerosync<F>(
     ctx: &mut DeviceCtx,
-    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_mhc_post_collapse_norm)
-    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_mhc_post_collapse_norm)
-    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_mhc_post_collapse_norm)
+    x_norm_sp: &Tensor, // [t_local, H] BF16 (from dsv41_fused_mhc_post_collapse_norm)
+    x_i8_sp: &Tensor,   // [t_local, H] I8   (from dsv41_fused_mhc_post_collapse_norm)
+    x_sc_sp: &Tensor,   // [t_local] F32     (from dsv41_fused_mhc_post_collapse_norm)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
     routed_scaling_factor: f32,
-    ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
+    ffn_out_sp: &mut Tensor, // [t_local, H] BF16
     mut aux_tail: F,
 ) -> Result<()>
 where
     F: FnMut(&mut DeviceCtx) -> Result<()>,
 {
     let t_local = x_norm_sp.shape[0];
-    let t_ep = t_local * 8;
-    let h = 5120i64;
-    let k = 6i64;
-    let pack_bytes = 5184i64; // 64B-aligned: 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) + 12 pad
+    let ep_size = ep_comm.world_size as i64;
+    let ep_rank = ep_comm.rank as i64;
+    let n_experts = n_routed_experts as i64;
+    let n_local_experts = n_experts / ep_size;
+    let t_ep = t_local * ep_size;
+    let h = x_norm_sp.shape[1];
+    let k = num_experts_per_tok as i64;
     let num_pairs = t_ep * k;
-    let first_exp = (rank * 48) as i64;
-    let last_exp = ((rank + 1) * 48) as i64;
+    let first_exp = ep_rank * n_local_experts;
+    let last_exp = first_exp + n_local_experts;
 
     // 1. Fork `aux_stream` to run W8A8 `shared_experts` (with bit-exact `dsv41_fused_clipped_swiglu_quant_i8(10.0)`)
     //    CONCURRENTLY with Router+Pack + EP8 AllGather + Unpack+Mask + Routed GMM1/2 + ReduceScatter!
@@ -2197,110 +3191,198 @@ where
             &mut shared_out_sp,
         )?;
         // Run independent FFN `mhc_pre_sinkhorn_v2` right after `shared_experts` on `aux_stream`,
-        // 100% overlapped with Routed W4A8 MoE + EP8 ReduceScatter on `main_stream`!
+        // 100% overlapped with Routed MoE + EP8 ReduceScatter on `main_stream`!
         aux_tail(ac)
     })?;
 
-    // 2. Gate projection + Custom Ascend C Fused Router + 64B-aligned EP8 Pack (replaces 11 ops with 1!)
-    let mut logits_bf16 = ctx.arena_alloc(&[t_local, 384], DType::BF16)?;
+    // 2. Gate projection + Custom Ascend C Fused Router + EP Pack -> AllGather -> Unpack+Mask -> Local Routing -> GMM1/2 -> Unpermute
+    let mut logits_bf16 = ctx.arena_alloc(&[t_local, n_experts], DType::BF16)?;
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
 
-    let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
-    ops::dsv41_fused_router_pack_ep8_i8(
-        ctx,
-        &logits_bf16,
-        &layer.gate_bias,
-        x_i8_sp,
-        x_sc_sp,
-        &mut pack_sp,
-        routed_scaling_factor,
-    )?;
-
-    // 3. Single EP8 AllGather(I8) carrying activations + scales + top-6 ids + normalized weights
-    let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
-    ep_comm.all_gather(
-        pack_sp.buf.ptr,
-        pack_ep.buf.ptr,
-        (t_local * pack_bytes) as u64,
-        DType::I8,
-        ctx.stream,
-    )?;
-
-    // 4. Custom Ascend C Fused Unpack + Local-Expert `[first_exp, last_exp)` Weight Mask -> BF16 (replaces 10 ops with 1!)
-    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
-    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
-    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-    ops::dsv41_fused_unpack_mask_i8(
-        ctx,
-        &pack_ep,
-        &mut x_i8_ep,
-        &mut x_sc_ep,
-        &mut topk_ids_ep,
-        &mut masked_w_bf16,
-        first_exp as i32,
-        last_exp as i32,
-    )?;
-
-    // 5. On-device local routing (`I8 -> I8`, `quant_mode = -1`, `expert_tokens` = I64 counts)
-    let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
-    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-    let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
-    let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::moe_init_routing_v3(
-        ctx,
-        &x_i8_ep,
-        &topk_ids_ep,
-        Some(&x_sc_ep),
-        num_pairs,
-        384,
-        1,
-        -1,
-        [first_exp, last_exp],
-        &mut expanded_x_i8,
-        &mut expanded_row_idx,
-        &mut expert_tokens,
-        Some(&mut expanded_scale),
-    )?;
-
-    // 6. Local 48-expert Fused W4A8 NZ GMM1+SwiGLU+Quant (`aclnnGroupedMatmulSwigluQuantWeightNzV2`) -> W4A8 NZ GMM2!
-    let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
-    let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::grouped_matmul_swiglu_quant_w4a8_nz(
-        ctx,
-        &expanded_x_i8,
-        &layer.routed_experts.w13_nz,
-        &layer.routed_experts.w13_scale_i64,
-        &layer.routed_experts.w13_scale_bias,
-        &expanded_scale,
-        &expert_tokens,
-        1,
-        &mut mid_i8,
-        &mut mid_sc,
-    )?;
-
-    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-    ops::grouped_matmul_w4a8_nz(
-        ctx,
-        &mid_i8,
-        &layer.routed_experts.w2_nz,
-        &layer.routed_experts.w2_scale_i64,
-        &layer.routed_experts.w2_scale_bias,
-        &mid_sc,
-        &expert_tokens,
-        1,
-        &mut gmm2_out,
-    )?;
-
-    // 7. Local unpermute with masked weights -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp!
     let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-    ops::moe_token_unpermute(
-        ctx,
-        &gmm2_out,
-        &expanded_row_idx,
-        Some(&masked_w_bf16),
-        &mut routed_ep,
-    )?;
+    match &layer.routed_experts {
+        RoutedExpertsWeights::W4A8(w4a8) => {
+            let pack_bytes = 5184i64; // 64B-aligned: 5120 (x_i8) + 4 (x_sc) + 24 (topk_ids) + 24 (norm_w) + 12 pad
+            let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
+            ops::dsv41_fused_router_pack_ep8_i8(
+                ctx,
+                &logits_bf16,
+                &layer.gate_bias,
+                x_i8_sp,
+                x_sc_sp,
+                &mut pack_sp,
+                routed_scaling_factor,
+            )?;
+
+            let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
+            ep_comm.all_gather(
+                pack_sp.buf.ptr,
+                pack_ep.buf.ptr,
+                (t_local * pack_bytes) as u64,
+                DType::I8,
+                ctx.stream,
+            )?;
+
+            let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+            let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_i8(
+                ctx,
+                &pack_ep,
+                &mut x_i8_ep,
+                &mut x_sc_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
+            let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_i8_ep,
+                &topk_ids_ep,
+                Some(&x_sc_ep),
+                num_pairs,
+                n_experts,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_i8,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale),
+            )?;
+
+            let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
+            let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                ctx,
+                &expanded_x_i8,
+                &w4a8.w13_nz,
+                &w4a8.w13_scale_i64,
+                &w4a8.w13_scale_bias,
+                &expanded_scale,
+                &expert_tokens,
+                1,
+                &mut mid_i8,
+                &mut mid_sc,
+            )?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a8_nz(
+                ctx,
+                &mid_i8,
+                &w4a8.w2_nz,
+                &w4a8.w2_scale_i64,
+                &w4a8.w2_scale_bias,
+                &mid_sc,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                &mut routed_ep,
+            )?;
+        }
+        RoutedExpertsWeights::W4A16Group32(w4a16) => {
+            let pack_bytes = 10304i64; // 64B-aligned: 10240 (x_bf16) + 24 (topk_ids) + 24 (norm_w) + 16 pad
+            let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
+            ops::dsv41_fused_router_pack_ep8_bf16_384(
+                ctx,
+                &logits_bf16,
+                &layer.gate_bias,
+                x_norm_sp,
+                &mut pack_sp,
+                routed_scaling_factor,
+            )?;
+
+            let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
+            ep_comm.all_gather(
+                pack_sp.buf.ptr,
+                pack_ep.buf.ptr,
+                (t_local * pack_bytes) as u64,
+                DType::I8,
+                ctx.stream,
+            )?;
+
+            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_bf16_384(
+                ctx,
+                &pack_ep,
+                &mut x_bf16_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
+            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_bf16_ep,
+                &topk_ids_ep,
+                None,
+                num_pairs,
+                n_experts,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_bf16,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale_dummy),
+            )?;
+
+            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &expanded_x_bf16,
+                &w4a16.w13_packed,
+                &w4a16.w13_scale,
+                &expert_tokens,
+                1,
+                &mut gmm1_out,
+            )?;
+
+            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
+            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &sw_out,
+                &w4a16.w2_packed,
+                &w4a16.w2_scale,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                &mut routed_ep,
+            )?;
+        }
+    }
+
     ep_comm.reduce_scatter_sum(
         routed_ep.buf.ptr,
         ffn_out_sp.buf.ptr,
@@ -2321,24 +3403,31 @@ struct AlltoAllFallbackBufs {
     shared_out: Tensor,
 }
 
-/// Sequence-parallel `AlltoAllV` EP8 MoE fallback for huge prefill chunks (`t_ep > 1536`).
+/// Sequence-parallel `AlltoAllV` EP MoE fallback for huge prefill chunks (`t_ep > ZEROSYNC_MOE_MAX_T_EP`).
+/// Exchanges `[n_routed_experts]` I32 routing histograms directly via `ep_comm.all_gather` so it works identically
+/// across arbitrary single-node and multi-node EP sizes!
 #[allow(clippy::too_many_arguments)]
-fn run_moe_ep8_alltoallv(
-    rank: usize,
+fn run_moe_ep_alltoallv(
     ctx: &mut DeviceCtx,
     loop_mark: usize,
     fb: &mut AlltoAllFallbackBufs,
-    x_norm_sp: &Tensor, // [t_local, 5120] BF16 (from dsv41_fused_rms_norm_bf16_i8)
-    x_i8_sp: &Tensor,   // [t_local, 5120] I8   (from dsv41_fused_rms_norm_bf16_i8)
-    x_sc_sp: &Tensor,   // [t_local] F32        (from dsv41_fused_rms_norm_bf16_i8)
+    x_norm_sp: &Tensor, // [t_local, H] BF16 (from dsv41_fused_rms_norm_bf16_i8)
+    x_i8_sp: &Tensor,   // [t_local, H] I8   (from dsv41_fused_rms_norm_bf16_i8)
+    x_sc_sp: &Tensor,   // [t_local] F32     (from dsv41_fused_rms_norm_bf16_i8)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
-    sync: &SharedSync,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
     routed_scaling_factor: f32,
-    ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
+    ffn_out_sp: &mut Tensor, // [t_local, H] BF16
 ) -> Result<()> {
     let t_local = x_norm_sp.shape[0] as usize;
-    let h = 5120usize;
+    let ep_size = ep_comm.world_size;
+    let ep_rank = ep_comm.rank;
+    let n_experts = n_routed_experts;
+    let n_local_experts = n_experts / ep_size;
+    let h = x_norm_sp.shape[1] as usize;
+    let k = num_experts_per_tok;
 
     let mut sh_gu = ctx.arena_alloc(&[t_local as i64, 4608], DType::BF16)?;
     ops::quant_matmul_w8a8(
@@ -2362,11 +3451,11 @@ fn run_moe_ep8_alltoallv(
         &mut fb.shared_out,
     )?;
 
-    let mut logits_bf16 = ctx.arena_alloc(&[t_local as i64, 384], DType::BF16)?;
+    let mut logits_bf16 = ctx.arena_alloc(&[t_local as i64, n_experts as i64], DType::BF16)?;
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
 
-    let mut topk_ids_i32 = ctx.arena_alloc(&[t_local as i64, 6], DType::I32)?;
-    let mut norm_w = ctx.arena_alloc(&[t_local as i64, 6], DType::F32)?;
+    let mut topk_ids_i32 = ctx.arena_alloc(&[t_local as i64, k as i64], DType::I32)?;
+    let mut norm_w = ctx.arena_alloc(&[t_local as i64, k as i64], DType::F32)?;
     ops::dsv41_fused_router(
         ctx,
         &logits_bf16,
@@ -2377,7 +3466,7 @@ fn run_moe_ep8_alltoallv(
     )?;
     ops::cast(ctx, &norm_w, &mut fb.topk_w_bf16)?;
 
-    let num_pairs = t_local * 6;
+    let num_pairs = t_local * k;
     ops::moe_token_permute(
         ctx,
         x_norm_sp,
@@ -2392,41 +3481,50 @@ fn run_moe_ep8_alltoallv(
     topk_ids_i32.buf.copy_to_host(&mut host_ids)?;
     ctx.arena_reset_to(loop_mark);
 
-    let mut my_counts = [0i32; 384];
+    let mut my_counts = vec![0i32; n_experts];
     for &eid in &host_ids {
-        if (0..384).contains(&eid) {
+        if (0..n_experts as i32).contains(&eid) {
             my_counts[eid as usize] += 1;
         }
     }
-    {
-        let mut g = sync.ep_expert_counts.lock().unwrap();
-        g[rank] = my_counts;
-    }
-    sync.barrier_all.wait();
-    let all_counts = *sync.ep_expert_counts.lock().unwrap();
-    sync.barrier_all.wait();
+    // Cross-node-safe count exchange via HCCL AllGather (`n_experts` I32 per rank)
+    let my_counts_dev = ctx.arena_from_slice(&[n_experts as i64], DType::I32, &my_counts)?;
+    let all_counts_dev = ctx.arena_alloc(&[(ep_size * n_experts) as i64], DType::I32)?;
+    ep_comm.all_gather(
+        my_counts_dev.buf.ptr,
+        all_counts_dev.buf.ptr,
+        n_experts as u64,
+        DType::I32,
+        ctx.stream,
+    )?;
+    ctx.sync()?;
+    let mut all_counts = vec![0i32; ep_size * n_experts];
+    all_counts_dev.buf.copy_to_host(&mut all_counts)?;
+    ctx.arena_reset_to(loop_mark);
 
-    let mut send_counts_el = [0u64; 8];
-    let mut recv_counts_el = [0u64; 8];
-    let mut sdispls = [0u64; 8];
-    let mut rdispls = [0u64; 8];
+    let mut send_counts_el = vec![0u64; ep_size];
+    let mut recv_counts_el = vec![0u64; ep_size];
+    let mut sdispls = vec![0u64; ep_size];
+    let mut rdispls = vec![0u64; ep_size];
     let mut s_acc = 0u64;
     let mut r_acc = 0u64;
     let mut recv_local_eids: Vec<i32> = Vec::new();
-    let mut group_list_host = [0i64; 48];
+    let mut group_list_host = vec![0i64; n_local_experts];
 
-    for peer in 0..8 {
+    let my_off = ep_rank * n_experts;
+    for peer in 0..ep_size {
         let mut st = 0u64;
-        for e in (peer * 48)..((peer + 1) * 48) {
-            st += all_counts[rank][e] as u64;
+        for e in (peer * n_local_experts)..((peer + 1) * n_local_experts) {
+            st += all_counts[my_off + e] as u64;
         }
         send_counts_el[peer] = st * (h as u64);
         sdispls[peer] = s_acc;
         s_acc += send_counts_el[peer];
 
+        let peer_off = peer * n_experts;
         let mut rt = 0u64;
-        for le in 0..48 {
-            let c = all_counts[peer][rank * 48 + le] as u64;
+        for le in 0..n_local_experts {
+            let c = all_counts[peer_off + ep_rank * n_local_experts + le] as u64;
             rt += c;
             group_list_host[le] += c as i64;
             for _ in 0..c {
@@ -2456,7 +3554,7 @@ fn run_moe_ep8_alltoallv(
     let mut send_back_buf = ctx.arena_alloc(&[alloc_recv as i64, h as i64], DType::BF16)?;
     if m_recv > 0 {
         let recv_eids_dev = ctx.arena_from_slice(&[m_recv as i64, 1], DType::I32, &recv_local_eids)?;
-        let group_list_dev = ctx.arena_from_slice(&[48], DType::I64, &group_list_host)?;
+        let group_list_dev = ctx.arena_from_slice(&[n_local_experts as i64], DType::I64, &group_list_host)?;
 
         let mut sorted_recv = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::BF16)?;
         let mut recv_sorted_idx = ctx.arena_alloc(&[m_recv as i64], DType::I32)?;
@@ -2469,37 +3567,66 @@ fn run_moe_ep8_alltoallv(
             &mut recv_sorted_idx,
         )?;
 
-        let mut sorted_i8 = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::I8)?;
-        let mut sorted_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
-        ops::dynamic_quant(ctx, &sorted_recv, &mut sorted_i8, &mut sorted_sc)?;
-
-        let mut mid_i8 = ctx.arena_alloc(&[m_recv as i64, 2304], DType::I8)?;
-        let mut mid_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
-        ops::grouped_matmul_swiglu_quant_w4a8_nz(
-            ctx,
-            &sorted_i8,
-            &layer.routed_experts.w13_nz,
-            &layer.routed_experts.w13_scale_i64,
-            &layer.routed_experts.w13_scale_bias,
-            &sorted_sc,
-            &group_list_dev,
-            1,
-            &mut mid_i8,
-            &mut mid_sc,
-        )?;
-
         let mut gmm2_out = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::BF16)?;
-        ops::grouped_matmul_w4a8_nz(
-            ctx,
-            &mid_i8,
-            &layer.routed_experts.w2_nz,
-            &layer.routed_experts.w2_scale_i64,
-            &layer.routed_experts.w2_scale_bias,
-            &mid_sc,
-            &group_list_dev,
-            1,
-            &mut gmm2_out,
-        )?;
+        match &layer.routed_experts {
+            RoutedExpertsWeights::W4A8(w4a8) => {
+                let mut sorted_i8 = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::I8)?;
+                let mut sorted_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
+                ops::dynamic_quant(ctx, &sorted_recv, &mut sorted_i8, &mut sorted_sc)?;
+
+                let mut mid_i8 = ctx.arena_alloc(&[m_recv as i64, 2304], DType::I8)?;
+                let mut mid_sc = ctx.arena_alloc(&[m_recv as i64], DType::F32)?;
+                ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                    ctx,
+                    &sorted_i8,
+                    &w4a8.w13_nz,
+                    &w4a8.w13_scale_i64,
+                    &w4a8.w13_scale_bias,
+                    &sorted_sc,
+                    &group_list_dev,
+                    1,
+                    &mut mid_i8,
+                    &mut mid_sc,
+                )?;
+
+                ops::grouped_matmul_w4a8_nz(
+                    ctx,
+                    &mid_i8,
+                    &w4a8.w2_nz,
+                    &w4a8.w2_scale_i64,
+                    &w4a8.w2_scale_bias,
+                    &mid_sc,
+                    &group_list_dev,
+                    1,
+                    &mut gmm2_out,
+                )?;
+            }
+            RoutedExpertsWeights::W4A16Group32(w4a16) => {
+                let mut gmm1_out = ctx.arena_alloc(&[m_recv as i64, 4608], DType::BF16)?;
+                ops::grouped_matmul_w4a16_v5(
+                    ctx,
+                    &sorted_recv,
+                    &w4a16.w13_packed,
+                    &w4a16.w13_scale,
+                    &group_list_dev,
+                    1,
+                    &mut gmm1_out,
+                )?;
+
+                let mut sw_out = ctx.arena_alloc(&[m_recv as i64, 2304], DType::BF16)?;
+                ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+                ops::grouped_matmul_w4a16_v5(
+                    ctx,
+                    &sw_out,
+                    &w4a16.w2_packed,
+                    &w4a16.w2_scale,
+                    &group_list_dev,
+                    1,
+                    &mut gmm2_out,
+                )?;
+            }
+        }
         ops::moe_token_unpermute(ctx, &gmm2_out, &recv_sorted_idx, None, &mut send_back_buf)?;
     }
 
@@ -2534,10 +3661,10 @@ fn run_moe_ep8_alltoallv(
 /// Uses ONLY `gbuf.*`, `weights.*`, `rope.*`, `kv.*`, and `ctx.graph_arena` — ZERO host calls!
 #[allow(clippy::too_many_arguments)]
 fn run_decode_graph_body(
-    rank: usize,
+    _rank: usize,
     key: DecodeGraphKey,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
@@ -3104,15 +4231,16 @@ fn run_decode_graph_body(
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
-        // 2k. Zero-Sync EP8 MoE (with FFN `mhc_pre_sinkhorn_v2` overlapped on `aux_stream` right after `shared_experts`!)
-        run_moe_ep8_zerosync(
-            rank,
+        // 2k. Zero-Sync EP MoE (with FFN `mhc_pre_sinkhorn_v2` overlapped on `aux_stream` right after `shared_experts`!)
+        run_moe_ep_zerosync(
             ctx,
             &x_norm_sp,
             &x_i8_sp,
             &x_sc_sp,
             layer,
             ep_comm,
+            tc.n_routed_experts,
+            tc.num_experts_per_tok,
             tc.routed_scaling_factor as f32,
             &mut ffn_out_sp,
             |ac| {
@@ -4012,23 +5140,37 @@ fn tbo_mb_pre_moe(
         eps as f32,
     )?;
 
-    // Gate projection + Fused Router + 64B-aligned EP8 Pack
-    let mut logits_bf16 = ctx.arena_alloc(&[tl_h, 384], DType::BF16)?;
+    // Gate projection + Fused Router + 64B-aligned EP Pack
+    let mut logits_bf16 = ctx.arena_alloc(&[tl_h, tc.n_routed_experts as i64], DType::BF16)?;
     ops::matmul(ctx, &st.x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
-    ops::dsv41_fused_router_pack_ep8_i8(
-        ctx,
-        &logits_bf16,
-        &layer.gate_bias,
-        &st.x_i8_sp,
-        &st.x_sc_sp,
-        pack_sp,
-        tc.routed_scaling_factor as f32,
-    )
+    if layer.routed_experts.is_w4a16() {
+        ops::dsv41_fused_router_pack_ep8_bf16_384(
+            ctx,
+            &logits_bf16,
+            &layer.gate_bias,
+            &st.x_norm_sp,
+            pack_sp,
+            tc.routed_scaling_factor as f32,
+        )
+    } else {
+        ops::dsv41_fused_router_pack_ep8_i8(
+            ctx,
+            &logits_bf16,
+            &layer.gate_bias,
+            &st.x_i8_sp,
+            &st.x_sc_sp,
+            pack_sp,
+            tc.routed_scaling_factor as f32,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn tbo_mb_moe_compute(
-    rank: usize,
+    ep_rank: usize,
+    ep_size: i64,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
     ctx: &mut DeviceCtx,
     layer: &LayerWeights,
     tl_h: i64,
@@ -4036,85 +5178,157 @@ fn tbo_mb_moe_compute(
     routed_ep: &mut Tensor,
     st: &mut TboMbState,
 ) -> Result<()> {
-    let t_ep = tl_h * 8;
-    let h = 5120i64;
-    let k = 6i64;
+    let t_ep = tl_h * ep_size;
+    let h = routed_ep.shape[1];
+    let k = num_experts_per_tok as i64;
     let num_pairs = t_ep * k;
-    let first_exp = (rank * 48) as i64;
-    let last_exp = ((rank + 1) * 48) as i64;
+    let n_experts = n_routed_experts as i64;
+    let n_local_experts = n_experts / ep_size;
+    let first_exp = (ep_rank as i64) * n_local_experts;
+    let last_exp = first_exp + n_local_experts;
 
-    // 1. Unpack + Local-Expert Weight Mask
-    let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
-    let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
-    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-    ops::dsv41_fused_unpack_mask_i8(
-        ctx,
-        pack_ep,
-        &mut x_i8_ep,
-        &mut x_sc_ep,
-        &mut topk_ids_ep,
-        &mut masked_w_bf16,
-        first_exp as i32,
-        last_exp as i32,
-    )?;
+    // 1-2. Unpack + Local-Expert Mask + Local Routing + Local-Expert GMM1/2 + Unpermute
+    match &layer.routed_experts {
+        RoutedExpertsWeights::W4A8(w4a8) => {
+            let mut x_i8_ep = ctx.arena_alloc(&[t_ep, h], DType::I8)?;
+            let mut x_sc_ep = ctx.arena_alloc(&[t_ep], DType::F32)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_i8(
+                ctx,
+                pack_ep,
+                &mut x_i8_ep,
+                &mut x_sc_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
 
-    // 2. Local routing + 48-expert W4A8 NZ GMM1+SwiGLU+Quant -> W4A8 NZ GMM2 -> Unpermute
-    let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
-    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-    let mut expert_tokens = ctx.arena_alloc(&[48], DType::I64)?;
-    let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::moe_init_routing_v3(
-        ctx,
-        &x_i8_ep,
-        &topk_ids_ep,
-        Some(&x_sc_ep),
-        num_pairs,
-        384,
-        1,
-        -1,
-        [first_exp, last_exp],
-        &mut expanded_x_i8,
-        &mut expanded_row_idx,
-        &mut expert_tokens,
-        Some(&mut expanded_scale),
-    )?;
+            let mut expanded_x_i8 = ctx.arena_alloc(&[num_pairs, h], DType::I8)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
+            let mut expanded_scale = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_i8_ep,
+                &topk_ids_ep,
+                Some(&x_sc_ep),
+                num_pairs,
+                n_experts,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_i8,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale),
+            )?;
 
-    let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
-    let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::grouped_matmul_swiglu_quant_w4a8_nz(
-        ctx,
-        &expanded_x_i8,
-        &layer.routed_experts.w13_nz,
-        &layer.routed_experts.w13_scale_i64,
-        &layer.routed_experts.w13_scale_bias,
-        &expanded_scale,
-        &expert_tokens,
-        1,
-        &mut mid_i8,
-        &mut mid_sc,
-    )?;
+            let mut mid_i8 = ctx.arena_alloc(&[num_pairs, 2304], DType::I8)?;
+            let mut mid_sc = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::grouped_matmul_swiglu_quant_w4a8_nz(
+                ctx,
+                &expanded_x_i8,
+                &w4a8.w13_nz,
+                &w4a8.w13_scale_i64,
+                &w4a8.w13_scale_bias,
+                &expanded_scale,
+                &expert_tokens,
+                1,
+                &mut mid_i8,
+                &mut mid_sc,
+            )?;
 
-    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-    ops::grouped_matmul_w4a8_nz(
-        ctx,
-        &mid_i8,
-        &layer.routed_experts.w2_nz,
-        &layer.routed_experts.w2_scale_i64,
-        &layer.routed_experts.w2_scale_bias,
-        &mid_sc,
-        &expert_tokens,
-        1,
-        &mut gmm2_out,
-    )?;
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a8_nz(
+                ctx,
+                &mid_i8,
+                &w4a8.w2_nz,
+                &w4a8.w2_scale_i64,
+                &w4a8.w2_scale_bias,
+                &mid_sc,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
 
-    ops::moe_token_unpermute(
-        ctx,
-        &gmm2_out,
-        &expanded_row_idx,
-        Some(&masked_w_bf16),
-        routed_ep,
-    )?;
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                routed_ep,
+            )?;
+        }
+        RoutedExpertsWeights::W4A16Group32(w4a16) => {
+            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+            ops::dsv41_fused_unpack_mask_bf16_384(
+                ctx,
+                pack_ep,
+                &mut x_bf16_ep,
+                &mut topk_ids_ep,
+                &mut masked_w_bf16,
+                first_exp as i32,
+                last_exp as i32,
+            )?;
+
+            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
+            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+            ops::moe_init_routing_v3(
+                ctx,
+                &x_bf16_ep,
+                &topk_ids_ep,
+                None,
+                num_pairs,
+                n_experts,
+                1,
+                -1,
+                [first_exp, last_exp],
+                &mut expanded_x_bf16,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                Some(&mut expanded_scale_dummy),
+            )?;
+
+            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &expanded_x_bf16,
+                &w4a16.w13_packed,
+                &w4a16.w13_scale,
+                &expert_tokens,
+                1,
+                &mut gmm1_out,
+            )?;
+
+            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
+            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+
+            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+            ops::grouped_matmul_w4a16_v5(
+                ctx,
+                &sw_out,
+                &w4a16.w2_packed,
+                &w4a16.w2_scale,
+                &expert_tokens,
+                1,
+                &mut gmm2_out,
+            )?;
+
+            ops::moe_token_unpermute(
+                ctx,
+                &gmm2_out,
+                &expanded_row_idx,
+                Some(&masked_w_bf16),
+                routed_ep,
+            )?;
+        }
+    }
 
     // 3. Inline W8A8 shared experts on this microbatch's stream (overlaps with peer microbatch's HCCL!)
     let mut sh_gu = ctx.arena_alloc(&[tl_h, 4608], DType::BF16)?;
@@ -4233,10 +5447,10 @@ fn tbo_mb_tail(
 
 #[allow(clippy::too_many_arguments)]
 fn run_decode_graph_body_tbo(
-    rank: usize,
+    _rank: usize,
     key: DecodeGraphKey,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
@@ -4247,11 +5461,15 @@ fn run_decode_graph_body_tbo(
 ) -> Result<()> {
     ctx.set_use_graph_arena(true);
     let tp_size = mode.tp_size();
+    let ep_size = ep_comm.world_size as i64;
+    let ep_rank = ep_comm.rank;
+    let n_routed_experts = cfg.text_config.n_routed_experts;
+    let num_experts_per_tok = cfg.text_config.num_experts_per_tok;
     let bc_h = (gbuf.t_cap / 2) as i64;
     let tl_h = (gbuf.t_local_ep / 2) as i64;
     let h = cfg.text_config.hidden_size as i64;
-    let pack_bytes = 5184i64;
-    let t_ep_h = tl_h * 8;
+    let pack_bytes = if weights.layers[0].routed_experts.is_w4a16() { 10304i64 } else { 5184i64 };
+    let t_ep_h = tl_h * ep_size;
 
     let mut mb0_v = TboMbViews::from_gbuf(gbuf, 0);
     let mut mb1_v = TboMbViews::from_gbuf(gbuf, 1);
@@ -4361,8 +5579,19 @@ fn run_decode_graph_body_tbo(
         })?;
         ctx.tbo_record_aux(4)?;
 
-        // MB0 MoE Cube (Unpack + Routing + W4A8 GMM1/2 + Unpermute + W8A8 Shared) runs CONCURRENTLY with MB1 TP_RS_1 + EP_AG_1!
-        tbo_mb_moe_compute(rank, ctx, layer, tl_h, &mb0_pack_ep, &mut mb0_routed_ep, &mut mb0_s)?;
+        // MB0 MoE Cube (Unpack + Routing + GMM1/2 + Unpermute + W8A8 Shared) runs CONCURRENTLY with MB1 TP_RS_1 + EP_AG_1!
+        tbo_mb_moe_compute(
+            ep_rank,
+            ep_size,
+            n_routed_experts,
+            num_experts_per_tok,
+            ctx,
+            layer,
+            tl_h,
+            &mb0_pack_ep,
+            &mut mb0_routed_ep,
+            &mut mb0_s,
+        )?;
 
         // Stage 5: MB0 EP_RS_0 (waits ev4) -> ev5 + Post-MoE, overlapped with MB1 MoE Cube!
         ctx.tbo_wait_main(4)?;
@@ -4378,7 +5607,18 @@ fn run_decode_graph_body_tbo(
 
         // MB1 MoE Cube runs on `aux_stream` CONCURRENTLY with MB0 EP_RS_0 + Post-MoE!
         ctx.with_aux_stream(|ac| {
-            tbo_mb_moe_compute(rank, ac, layer, tl_h, &mb1_pack_ep, &mut mb1_routed_ep, &mut mb1_s)
+            tbo_mb_moe_compute(
+                ep_rank,
+                ep_size,
+                n_routed_experts,
+                num_experts_per_tok,
+                ac,
+                layer,
+                tl_h,
+                &mb1_pack_ep,
+                &mut mb1_routed_ep,
+                &mut mb1_s,
+            )
         })?;
 
         // Stage 6: MB1 EP_RS_1 (waits ev5) + Post-MoE -> join `aux_stream` back into `stream`!
@@ -4552,11 +5792,13 @@ fn build_smla_qli_metadata(
 
 #[allow(clippy::too_many_arguments)]
 fn run_rank_decode_graphed(
-    rank: usize,
+    local_rank: usize,
+    global_rank: usize,
     b_cap: usize,
     q_len: usize,
+    force_graph_capture: bool,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
@@ -4575,7 +5817,7 @@ fn run_rank_decode_graphed(
 
     let tc = &cfg.text_config;
     let tp_size = mode.tp_size();
-    let tp_rank = mode.tp_rank_of(rank);
+    let tp_rank = mode.tp_rank_of(global_rank);
     let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
     let head_dim = tc.head_dim as i64;
     let bc = b_cap as i64;
@@ -4611,15 +5853,15 @@ fn run_rank_decode_graphed(
         graph_mgr.bufs.insert(buf_key, b);
     }
 
-    // Lockstep check across all 8 ranks: if ANY rank misses its graph cache, ALL 8 ranks
+    // Lockstep check across all local ranks: if ANY rank misses its graph cache, ALL local ranks
     // run Phase A (eager real step) + Phase B (symmetric AclGraph::capture) so HCCL never deadlocks!
     let my_need = !graph_mgr.graphs.contains_key(&key);
     {
         let mut f = sync.graph_capture_flags.lock().unwrap();
-        f[rank] = my_need;
+        f[local_rank] = my_need;
     }
     sync.barrier_all.wait();
-    let any_need = sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
+    let any_need = force_graph_capture || sync.graph_capture_flags.lock().unwrap().iter().any(|&v| v);
     sync.barrier_all.wait();
 
     let gbuf = graph_mgr.bufs.get_mut(&buf_key).unwrap();
@@ -4750,11 +5992,11 @@ fn run_rank_decode_graphed(
         // Phase A: Execute eagerly ONCE (computes real KV cache updates + real logits + warms workspaces!)
         if key.use_tbo {
             run_decode_graph_body_tbo(
-                rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
             )?;
         } else {
             run_decode_graph_body(
-                rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
             )?;
         }
         if !pb.batch.is_dummy {
@@ -4794,26 +6036,26 @@ fn run_rank_decode_graphed(
     };
 
     if any_need {
-        // Phase B: Symmetric 8-card AclGraph capture (records kernels ONLY — does NOT re-execute or mutate KV!)
+        // Phase B: Symmetric local AclGraph capture (records kernels ONLY — does NOT re-execute or mutate KV!)
         sync.barrier_all.wait();
         let t_cap = Instant::now();
         let graph = AclGraph::capture(ctx, |ctx| {
             if key.use_tbo {
                 run_decode_graph_body_tbo(
-                    rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                    global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
                 )
             } else {
                 run_decode_graph_body(
-                    rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                    global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
                 )
             }
         })
-        .with_context(|| format!("rank {rank} AclGraph capture {key:?}"))?;
+        .with_context(|| format!("rank {global_rank} AclGraph capture {key:?}"))?;
         ctx.set_use_graph_arena(false);
         graph_mgr.graphs.insert(key, graph);
         graph_mgr.workspace_gen = ctx.workspace_gen;
         sync.barrier_all.wait();
-        if rank == 0 {
+        if global_rank == 0 {
             tracing::info!(
                 "Captured 40-layer AclGraph {:?} in {:.1}ms (total cached={})",
                 key,
@@ -4825,7 +6067,7 @@ fn run_rank_decode_graphed(
 
     {
         let mut g = sync.logit_shards.lock().unwrap();
-        g[rank] = Some(LogitShardResult {
+        g[local_rank] = Some(LogitShardResult {
             vocab_start: weights.vocab_shard_start,
             vocab_len: weights.vocab_shard_len,
             greedy_vals: gv,
@@ -4842,10 +6084,11 @@ fn run_rank_decode_graphed(
 
 #[allow(clippy::too_many_arguments)]
 fn run_rank_step_eager(
-    rank: usize,
+    local_rank: usize,
+    global_rank: usize,
     t_local_ep: usize,
     cfg: &ModelConfig,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     ctx: &mut DeviceCtx,
     weights: &RankWeights,
     rope: &RopeTables,
@@ -4855,6 +6098,7 @@ fn run_rank_step_eager(
     pb: &PreparedDpBatch,
     sync: &SharedSync,
 ) -> Result<()> {
+    let rank = global_rank;
     ctx.set_current()?;
     ctx.set_use_graph_arena(false);
     ctx.arena_reset_to(0);
@@ -4869,11 +6113,12 @@ fn run_rank_step_eager(
     let tp_rank = mode.tp_rank_of(rank);
     let tl = t_local_ep as i64;
     let t_dp_pad = tl * (tp_size as i64);
-    let t_ep = t_local_ep * 8;
+    let t_ep = t_local_ep * mode.ep_size();
+    let default_zerosync_max_t_ep = (mode.ep_size().saturating_mul(256)).clamp(ZEROSYNC_MOE_MAX_T_EP, 8192);
     let zerosync_max_t_ep = std::env::var("DSV41_ZEROSYNC_MAX_T_EP")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(ZEROSYNC_MOE_MAX_T_EP);
+        .unwrap_or(default_zerosync_max_t_ep);
     let use_zerosync_moe = t_ep <= zerosync_max_t_ep;
     let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
     let n_local_groups = (tc.o_groups / tp_size) as i64;
@@ -5147,6 +6392,46 @@ fn run_rank_step_eager(
     // Sequence-parallel Embedding -> `[tl, 4, 5120]` + `pre_mix_sp` `[tl, 4]`
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     ops::embedding(ctx, &weights.embed, &token_ids_sp_dev, &mut emb_sp)?;
+
+    // Multimodal vision splice: replace `IMAGE_TOKEN_ID` rows owned by this TP rank with
+    // precomputed BF16 embeddings from `VisionEncoder` via stream-ordered async D2D copies.
+    if !pb.batch.vision_row_indices.is_empty() {
+        let sp_lo = tp_rank * t_local_ep;
+        let sp_hi = sp_lo + t_local_ep;
+        let h_usize = h as usize;
+        let mut local_u16: Vec<u16> = Vec::new();
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for (k, &g_idx) in pb.batch.vision_row_indices.iter().enumerate() {
+            if g_idx >= sp_lo && g_idx < sp_hi {
+                let l_row = g_idx - sp_lo;
+                let v_row = local_u16.len() / h_usize;
+                let src_off = k * h_usize;
+                local_u16.extend_from_slice(&pb.batch.vision_embeds_bf16[src_off..src_off + h_usize]);
+                if let Some(last) = runs.last_mut() {
+                    if last.0 + last.2 == l_row && last.1 + last.2 == v_row {
+                        last.2 += 1;
+                        continue;
+                    }
+                }
+                runs.push((l_row, v_row, 1));
+            }
+        }
+        if !runs.is_empty() {
+            let n_vis = (local_u16.len() / h_usize) as i64;
+            let vis_dev = ctx.arena_from_slice_async(&[n_vis, h], DType::BF16, &local_u16)?;
+            let row_bytes = h_usize * 2;
+            for (l_start, v_start, r_len) in runs {
+                ops::copy_d2d_bytes_async(
+                    ctx,
+                    &mut emb_sp,
+                    l_start * row_bytes,
+                    &vis_dev,
+                    v_start * row_bytes,
+                    r_len * row_bytes,
+                )?;
+            }
+        }
+    }
 
     let mut hidden_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
     let mut hidden_next_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
@@ -5633,14 +6918,15 @@ fn run_rank_step_eager(
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
         if use_zerosync_moe {
-            run_moe_ep8_zerosync(
-                rank,
+            run_moe_ep_zerosync(
                 ctx,
                 &x_norm_sp,
                 &x_i8_sp,
                 &x_sc_sp,
                 layer,
                 ep_comm,
+                tc.n_routed_experts,
+                tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,
                 &mut ffn_out_sp,
                 |ac| {
@@ -5689,8 +6975,7 @@ fn run_rank_step_eager(
                 &mut norm_out_sp,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_pre"))?;
-            run_moe_ep8_alltoallv(
-                rank,
+            run_moe_ep_alltoallv(
                 ctx,
                 loop_mark,
                 fallback_bufs.as_mut().unwrap(),
@@ -5699,7 +6984,8 @@ fn run_rank_step_eager(
                 &x_sc_sp,
                 layer,
                 ep_comm,
-                sync,
+                tc.n_routed_experts,
+                tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,
                 &mut ffn_out_sp,
             )
@@ -5833,7 +7119,7 @@ fn run_rank_step_eager(
 
     {
         let mut g = sync.logit_shards.lock().unwrap();
-        g[rank] = Some(LogitShardResult {
+        g[local_rank] = Some(LogitShardResult {
             vocab_start: weights.vocab_shard_start,
             vocab_len: weights.vocab_shard_len,
             greedy_vals: gv,

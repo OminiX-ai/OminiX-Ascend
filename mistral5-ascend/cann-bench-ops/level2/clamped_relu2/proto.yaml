@@ -1,0 +1,13 @@
+operator:
+  name: ClampedRelu2
+  category: Activation
+  difficulty: L2
+  description: Mistral 5 有界平方 ReLU 激活函数 relu(s * tanh(x / s))^2
+  formula: "y = max(s * tanh(x / s), 0)^2"
+  shape_support: "x: arbitrary contiguous BF16 -> out: same shape BF16"
+  inputs:
+  - {name: x, shape: "[N]", dtype: [bfloat16]}
+  outputs:
+  - {name: out, shape: "[N]", dtype: [bfloat16]}
+  attrs:
+  - {name: clamp_scale, type: float, default: 16.0}

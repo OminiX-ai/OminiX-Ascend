@@ -1,0 +1,21 @@
+task,trial_id,reward,exception,octos_exit,trial_s,agent_s,llm_calls,input_tokens,cache_tokens,cache_hit_pct,output_tokens,octos_error
+algotune-affine-transform-2d,algotune-affine-transform-2d__mUqN5Hf,0.0,,1,664.81,600.31,23,519579,491264,94.55,22199,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: Exit code: 124
+algotune-battery-scheduling,algotune-battery-scheduling__2rhiXzL,21.197,,0,384.67,239.58,15,349956,333312,95.24,15241,
+algotune-btsp,algotune-btsp__zBApgQt,7.6783,,0,1010.67,906.2,43,1434486,1404928,97.94,41069,
+algotune-cholesky-factorization,algotune-cholesky-factorization__yEAzsSu,1.4412,,0,350.46,44.4,5,56687,54016,95.29,1700,
+algotune-communicability,algotune-communicability__K2teNeo,2.1549,,0,152.26,97.6,8,115010,109312,95.05,4909,
+algotune-count-riemann-zeta-zeros,algotune-count-riemann-zeta-zero__MnX9Seb,7.2941,,0,954.31,833.86,45,2383647,2327296,97.64,36719,
+algotune-cumulative-simpson-multid,algotune-cumulative-simpson-mult__vCv7VpW,28.2687,,0,459.52,298.84,12,268342,256512,95.59,20972,
+algotune-elementwise-integration,algotune-elementwise-integration__xEuJpW9,11.3889,,0,934.95,794.13,43,1574572,1543936,98.05,47375,
+algotune-fft-convolution,algotune-fft-convolution__fnU9mXC,1.3008,,0,817.83,557.68,27,925241,902144,97.5,36741,
+algotune-graph-isomorphism,algotune-graph-isomorphism__kUXbufZ,7.7247,,0,988.78,903.08,26,1159676,1136640,98.01,55244,
+algotune-l0-pruning,algotune-l0-pruning__8tkfYS8,2.6969,,0,292.18,96.81,4,53491,48896,91.41,6012,
+algotune-matrix-exponential,algotune-matrix-exponential__Ca7WoME,1.4843,,0,730.65,552.18,35,1038803,1014528,97.66,32781,
+algotune-matrix-sqrt,algotune-matrix-sqrt__ndonARm,1.0,,0,742.48,629.2,37,1265113,1231616,97.35,39039,
+algotune-ode-nbodyproblem,algotune-ode-nbodyproblem__33S9nB8,0.0,,0,851.53,794.79,35,1227183,1189120,96.9,39288,
+algotune-optimal-advertising,algotune-optimal-advertising__xtrjp3k,0.0,,1,462.61,399.65,14,272168,262144,96.32,19105,Stopped after 4 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: TypeError: unsupported operand type(s) for +: 'NoneType' and 'f
+algotune-polynomial-real,algotune-polynomial-real__h9QTVy8,0.0,,0,1011.52,949.98,56,2672357,2627840,98.33,64532,
+algotune-rocket-landing-optimization,algotune-rocket-landing-optimiza__D3SvAbW,4.822,,0,668.98,523.89,36,1247583,1210880,97.06,38639,
+algotune-sparse-eigenvectors-complex,algotune-sparse-eigenvectors-com__tE6iwZk,1.1609,,0,933.17,689.84,51,2455584,2410240,98.15,47975,
+algotune-spectral-clustering,algotune-spectral-clustering__JqAUAx9,16.0555,,0,879.85,558.28,47,2273138,2217472,97.55,38612,
+algotune-unit-simplex-projection,algotune-unit-simplex-projection__7JQDvhD,1.4508,,0,365.95,235.27,10,200806,191744,95.49,17561,

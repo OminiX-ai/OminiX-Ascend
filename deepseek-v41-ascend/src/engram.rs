@@ -241,46 +241,110 @@ impl EngramHasher {
 }
 
 /// Zero-copy shared host-RAM Engram tables (both layers 1 & 14 mmapped once and shared across all 8 NPU threads).
+/// Supports BOTH `1017-w4a8` (`I8` + `E8M0`) AND native `1214` (`F8_E4M3` + `E8M0`) checkpoints!
 pub struct EngramTables {
     _shards: [Arc<MmapShard>; 2],
-    /// Raw byte slices into mmap for `layers.{1,14}.engram.embed.weight` (`[num_rows, 256]` i8)
-    weight_ptrs: [(*const i8, usize); 2],
+    /// Raw byte slices into mmap for `layers.{1,14}.engram.embed.weight` (`[num_rows, 256]` i8 or f8_e4m3)
+    weight_ptrs: [(*const u8, usize); 2],
     /// Raw byte slices into mmap for `layers.{1,14}.engram.embed.scale` (`[num_rows, 8]` E8M0 u8)
     scale_ptrs: [(*const u8, usize); 2],
+    /// True for native `1214` (`F8_E4M3`), false for `1017-w4a8` (`I8`).
+    is_fp8: [bool; 2],
     e8m0_lut: [f32; 256],
+    fp8_e4m3_lut: [f32; 256],
     /// Block-32 QuaRot rotation matrix (`[32, 32]` f32, or `[160, 32, 32]` if distinct per block)
     pub quarot_block: Vec<f32>,
     pub quarot_uniform: bool,
+    /// True when `optional/quarot.safetensors` is absent (e.g. native `1214`), so QuaRot is an exact identity no-op!
+    pub quarot_is_identity: bool,
 }
 
 unsafe impl Send for EngramTables {}
 unsafe impl Sync for EngramTables {}
 
+/// Exact OCP FP8 E4M3FN -> f32 lookup table (`0x7F`/`0xFF` NaN mapped to `0.0`).
+pub fn build_fp8_e4m3_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for b in 0..256usize {
+        let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (b >> 3) & 0x0F;
+        let mant = b & 0x07;
+        let val = if exp == 15 && mant == 7 {
+            0.0f32
+        } else if exp == 0 {
+            (mant as f32 / 8.0) * 2.0f32.powi(-6)
+        } else {
+            (1.0 + mant as f32 / 8.0) * 2.0f32.powi((exp as i32) - 7)
+        };
+        lut[b] = sign * val;
+    }
+    lut
+}
+
+fn resolve_engram_shard_paths(root: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let idx_path = if root.join("quant_model_weights.safetensors.index.json").is_file() {
+        Some(root.join("quant_model_weights.safetensors.index.json"))
+    } else if root.join("model.safetensors.index.json").is_file() {
+        Some(root.join("model.safetensors.index.json"))
+    } else {
+        None
+    };
+    if let Some(ip) = idx_path {
+        let text = std::fs::read_to_string(&ip)
+            .with_context(|| format!("Failed reading {}", ip.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("Failed parsing {}", ip.display()))?;
+        if let Some(wm) = val.get("weight_map").and_then(|v| v.as_object()) {
+            if let (Some(f1), Some(f14)) = (
+                wm.get("layers.1.engram.embed.weight").and_then(|v| v.as_str()),
+                wm.get("layers.14.engram.embed.weight").and_then(|v| v.as_str()),
+            ) {
+                return Ok((root.join(f1), root.join(f14)));
+            }
+        }
+    }
+    Ok((
+        root.join("quant_model_weights-engram-1.safetensors"),
+        root.join("quant_model_weights-engram-14.safetensors"),
+    ))
+}
+
 impl EngramTables {
     pub fn open(model_dir: impl AsRef<Path>, hidden_size: usize) -> Result<Self> {
         let root = model_dir.as_ref();
-        let s1 = Arc::new(MmapShard::open(root.join("quant_model_weights-engram-1.safetensors"))?);
-        let s14 = Arc::new(MmapShard::open(root.join("quant_model_weights-engram-14.safetensors"))?);
+        let (p1, p14) = resolve_engram_shard_paths(root)?;
+        let s1 = Arc::new(MmapShard::open(&p1)?);
+        let s14 = Arc::new(MmapShard::open(&p14)?);
 
-        let (w1_ptr, w1_rows, sc1_ptr, sc1_rows) = {
+        let (w1_ptr, w1_rows, sc1_ptr, sc1_rows, fp8_1) = {
             let (w1_m, w1_b) = s1.get_bytes("layers.1.engram.embed.weight")?;
             let (sc1_m, sc1_b) = s1.get_bytes("layers.1.engram.embed.scale")?;
             if w1_m.shape[1] != ENGRAM_HEAD_DIM || sc1_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
                 bail!("Unexpected engram-1 shape: w={:?} s={:?}", w1_m.shape, sc1_m.shape);
             }
+            let is_fp8 = match w1_m.dtype.as_str() {
+                "I8" => false,
+                "F8_E4M3" => true,
+                other => bail!("Unsupported engram-1 embed dtype: {other}"),
+            };
             advise_engram_mmap(w1_b);
             advise_engram_mmap(sc1_b);
-            (w1_b.as_ptr() as *const i8, w1_m.shape[0], sc1_b.as_ptr(), sc1_m.shape[0])
+            (w1_b.as_ptr(), w1_m.shape[0], sc1_b.as_ptr(), sc1_m.shape[0], is_fp8)
         };
-        let (w14_ptr, w14_rows, sc14_ptr, sc14_rows) = {
+        let (w14_ptr, w14_rows, sc14_ptr, sc14_rows, fp8_14) = {
             let (w14_m, w14_b) = s14.get_bytes("layers.14.engram.embed.weight")?;
             let (sc14_m, sc14_b) = s14.get_bytes("layers.14.engram.embed.scale")?;
             if w14_m.shape[1] != ENGRAM_HEAD_DIM || sc14_m.shape[1] != ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
                 bail!("Unexpected engram-14 shape: w={:?} s={:?}", w14_m.shape, sc14_m.shape);
             }
+            let is_fp8 = match w14_m.dtype.as_str() {
+                "I8" => false,
+                "F8_E4M3" => true,
+                other => bail!("Unsupported engram-14 embed dtype: {other}"),
+            };
             advise_engram_mmap(w14_b);
             advise_engram_mmap(sc14_b);
-            (w14_b.as_ptr() as *const i8, w14_m.shape[0], sc14_b.as_ptr(), sc14_m.shape[0])
+            (w14_b.as_ptr(), w14_m.shape[0], sc14_b.as_ptr(), sc14_m.shape[0], is_fp8)
         };
 
         // Precompute exact OCP E8M0 -> f32 LUT: 2^(e - 127)
@@ -289,21 +353,31 @@ impl EngramTables {
             e8m0_lut[e] = 2.0f32.powi(e as i32 - 127);
         }
         e8m0_lut[255] = 0.0;
+        let fp8_e4m3_lut = build_fp8_e4m3_lut();
 
-        // Load QuaRot global_rotation block32 diagonal from optional/quarot.safetensors
-        let (quarot_block, quarot_uniform) = load_quarot_blocks(root, hidden_size)?;
+        // Load QuaRot global_rotation block32 diagonal from optional/quarot.safetensors (if present)
+        let (quarot_block, quarot_uniform, quarot_is_identity) = load_quarot_blocks(root, hidden_size)?;
 
         Ok(Self {
             _shards: [s1, s14],
             weight_ptrs: [(w1_ptr, w1_rows), (w14_ptr, w14_rows)],
             scale_ptrs: [(sc1_ptr, sc1_rows), (sc14_ptr, sc14_rows)],
+            is_fp8: [fp8_1, fp8_14],
             e8m0_lut,
+            fp8_e4m3_lut,
             quarot_block,
             quarot_uniform,
+            quarot_is_identity,
         })
     }
 
-    /// Parallel CPU gather + INT8*E8M0 dequant directly into `[num_tokens, 6144]` BF16 buffer!
+    /// Borrow the already-mmapped Engram shard (`slot = 0` for layer 1, `slot = 1` for layer 14)
+    /// so `weights.rs` can read `engram.{wkv,q_weight,k_weight}` without opening a duplicate 94.5 GiB mmap.
+    pub fn shard(&self, slot: usize) -> &MmapShard {
+        &self._shards[slot]
+    }
+
+    /// Parallel CPU gather + (INT8 | FP8_E4M3) * E8M0 dequant directly into `[num_tokens, 6144]` BF16 buffer!
     /// All 8 NPU worker threads can share this read-only table concurrently with zero lock contention.
     pub fn lookup_batch_bf16(
         &self,
@@ -313,7 +387,9 @@ impl EngramTables {
     ) {
         let (w_base, max_rows) = self.weight_ptrs[slot];
         let (s_base, _) = self.scale_ptrs[slot];
+        let is_fp8 = self.is_fp8[slot];
         let lut = &self.e8m0_lut;
+        let fp8_lut = &self.fp8_e4m3_lut;
         let w_addr = w_base as usize;
         let s_addr = s_base as usize;
 
@@ -321,7 +397,7 @@ impl EngramTables {
             .par_chunks_exact_mut(ENGRAM_OUT_DIM)
             .zip(row_indices.par_iter())
             .for_each(|(tok_out, rows)| {
-                let w_ptr = w_addr as *const i8;
+                let w_ptr = w_addr as *const u8;
                 let s_ptr = s_addr as *const u8;
                 let n_heads = rows.len();
                 for (h, &row) in rows.iter().enumerate() {
@@ -329,7 +405,7 @@ impl EngramTables {
                     if h + 2 < n_heads {
                         let pf_r = rows[h + 2].min(max_rows - 1);
                         unsafe {
-                            prefetch_engram_row(w_ptr.add(pf_r * ENGRAM_HEAD_DIM), s_ptr.add(pf_r * 8));
+                            prefetch_engram_row(w_ptr.add(pf_r * ENGRAM_HEAD_DIM) as *const i8, s_ptr.add(pf_r * 8));
                         }
                     }
                     let r = row.min(max_rows - 1);
@@ -337,7 +413,11 @@ impl EngramTables {
                     unsafe {
                         let wr = w_ptr.add(r * ENGRAM_HEAD_DIM);
                         let sr = s_ptr.add(r * 8);
-                        dequant_engram_row_256(wr, sr, lut, dst);
+                        if is_fp8 {
+                            dequant_engram_row_256_fp8(wr, sr, fp8_lut, lut, dst);
+                        } else {
+                            dequant_engram_row_256(wr as *const i8, sr, lut, dst);
+                        }
                     }
                 }
             });
@@ -444,15 +524,34 @@ unsafe fn dequant_engram_row_256(
     }
 }
 
-fn load_quarot_blocks(model_dir: &Path, hidden_size: usize) -> Result<(Vec<f32>, bool)> {
+/// Bit-exact FP8_E4M3FN + E8M0 -> BF16 dequantization for one 256-element Engram row (`1214` format).
+#[inline(always)]
+unsafe fn dequant_engram_row_256_fp8(
+    wr: *const u8,
+    sr: *const u8,
+    fp8_lut: &[f32; 256],
+    e8m0_lut: &[f32; 256],
+    dst: &mut [bf16],
+) {
+    for g in 0..8usize {
+        let scale = *e8m0_lut.get_unchecked(*sr.add(g) as usize);
+        let base = g * 32;
+        for j in 0..32usize {
+            let v = *fp8_lut.get_unchecked(*wr.add(base + j) as usize) * scale;
+            *dst.get_unchecked_mut(base + j) = bf16::from_f32(v);
+        }
+    }
+}
+
+fn load_quarot_blocks(model_dir: &Path, hidden_size: usize) -> Result<(Vec<f32>, bool, bool)> {
     let qpath = model_dir.join("optional/quarot.safetensors");
     if !qpath.is_file() {
-        // Identity 32x32
+        // Identity 32x32 (native 1214 has no QuaRot rotation!)
         let mut id = vec![0.0f32; 32 * 32];
         for i in 0..32 {
             id[i * 32 + i] = 1.0;
         }
-        return Ok((id, true));
+        return Ok((id, true, true));
     }
     let shard = MmapShard::open(&qpath)
         .with_context(|| format!("Failed opening {}", qpath.display()))?;
@@ -477,9 +576,9 @@ fn load_quarot_blocks(model_dir: &Path, hidden_size: usize) -> Result<(Vec<f32>,
     let first = &blocks[0..1024];
     let uniform = (1..n_blocks).all(|b| &blocks[b * 1024..(b + 1) * 1024] == first);
     if uniform {
-        Ok((first.to_vec(), true))
+        Ok((first.to_vec(), true, false))
     } else {
-        Ok((blocks, false))
+        Ok((blocks, false, false))
     }
 }
 
@@ -521,6 +620,38 @@ mod tests {
                         weights[idx]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fp8_engram_dequant_exact() {
+        let fp8_lut = build_fp8_e4m3_lut();
+        assert_eq!(fp8_lut[0x00], 0.0);
+        assert_eq!(fp8_lut[0x38], 1.0); // exp=7, mant=0 -> 1.0
+        assert_eq!(fp8_lut[0xB8], -1.0);
+        assert_eq!(fp8_lut[0x7E], 448.0); // max normal E4M3FN
+        assert_eq!(fp8_lut[0x7F], 0.0); // NaN safe
+
+        let mut e8m0 = [0.0f32; 256];
+        for e in 0..255usize {
+            e8m0[e] = 2.0f32.powi(e as i32 - 127);
+        }
+        let mut weights = [0u8; 256];
+        for i in 0..256 {
+            weights[i] = i as u8;
+        }
+        let scales = [110u8, 120, 125, 127, 130, 134, 140, 255];
+        let mut dst = [bf16::ZERO; 256];
+        unsafe {
+            dequant_engram_row_256_fp8(weights.as_ptr(), scales.as_ptr(), &fp8_lut, &e8m0, &mut dst);
+        }
+        for g in 0..8 {
+            let sc = e8m0[scales[g] as usize];
+            for j in 0..32 {
+                let idx = g * 32 + j;
+                let expected = bf16::from_f32(fp8_lut[weights[idx] as usize] * sc);
+                assert_eq!(dst[idx].to_bits(), expected.to_bits());
             }
         }
     }

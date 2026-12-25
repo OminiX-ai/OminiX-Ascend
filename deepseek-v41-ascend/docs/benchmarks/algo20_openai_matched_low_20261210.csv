@@ -1,0 +1,21 @@
+task,trial_id,reward,exception,octos_exit,trial_s,agent_s,llm_calls,input_tokens,cache_tokens,cache_hit_pct,output_tokens,octos_error
+algotune-affine-transform-2d,algotune-affine-transform-2d__kYm4KeF,1.0,,0,905.64,846.95,88,2858179,2796544,97.84,90444,
+algotune-battery-scheduling,algotune-battery-scheduling__XaDnSzy,22.3065,,0,359.69,221.11,23,432174,414976,96.02,14858,
+algotune-btsp,algotune-btsp__3ZyYobe,0.0,,1,262.17,201.74,14,173306,164864,95.13,11834,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: TypeError: '<' not supp
+algotune-cholesky-factorization,algotune-cholesky-factorization__rNmpTjg,1.1406,,0,348.27,46.47,12,139406,133888,96.04,4022,
+algotune-communicability,algotune-communicability__WeztvaA,2.8009,,0,92.36,39.49,8,97833,92416,94.46,3630,
+algotune-count-riemann-zeta-zeros,algotune-count-riemann-zeta-zero__nGWoYXp,0.0,,1,2389.54,2330.43,8,90827,85760,94.42,20168,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+algotune-cumulative-simpson-multid,algotune-cumulative-simpson-mult__aTX8Bj3,0.0,,0,192.24,137.93,19,313784,294144,93.74,15225,
+algotune-elementwise-integration,algotune-elementwise-integration__pYwhXBQ,0.0,,1,2538.01,2475.78,171,7610905,7479552,98.27,253141,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+algotune-fft-convolution,algotune-fft-convolution__LvxQFzm,1.0,,0,339.44,42.51,7,78686,74752,95.0,3953,
+algotune-graph-isomorphism,algotune-graph-isomorphism__Qv5WUM7,11.9284,,1,762.0,681.04,23,381529,364032,95.41,29757,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: cycle 5000 0.4963 True
+algotune-l0-pruning,algotune-l0-pruning__PGCge3W,4.1009,,0,555.64,367.56,68,1465178,1430016,97.6,37760,
+algotune-matrix-exponential,algotune-matrix-exponential__fMmkSkS,1.0,,0,1550.04,1491.1,128,6076116,5904640,97.18,125227,
+algotune-matrix-sqrt,algotune-matrix-sqrt__fEWHLBH,0.0,,1,183.2,126.43,12,178375,167168,93.72,8657,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: <fortran function zgees
+algotune-ode-nbodyproblem,algotune-ode-nbodyproblem__C55oUqT,1.0,,1,447.23,385.69,26,576192,549888,95.43,31576,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: IndentationError: unind
+algotune-optimal-advertising,algotune-optimal-advertising__PLzs2ro,1.2365,,0,251.7,46.89,5,63095,57856,91.7,5315,
+algotune-polynomial-real,algotune-polynomial-real__FVWvn5B,1.0,,0,474.36,414.27,54,1384924,1346560,97.23,41575,
+algotune-rocket-landing-optimization,algotune-rocket-landing-optimiza__pn2TS8z,,VerifierTimeoutError,0,4173.03,520.92,65,2552319,2468096,96.7,62415,
+algotune-sparse-eigenvectors-complex,algotune-sparse-eigenvectors-com__PnakHtg,0.0,,1,692.4,630.8,25,454430,435456,95.82,38640,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: IndentationError: unind
+algotune-spectral-clustering,algotune-spectral-clustering__VbJ3c2A,3.9711,,0,2307.92,1844.08,90,4366552,4197632,96.13,70946,
+algotune-unit-simplex-projection,algotune-unit-simplex-projection__cCxuPSc,1.0782,,0,140.0,19.15,4,40736,38912,95.52,1690,

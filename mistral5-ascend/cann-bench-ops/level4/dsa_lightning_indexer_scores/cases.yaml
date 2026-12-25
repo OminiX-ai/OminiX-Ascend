@@ -1,0 +1,13 @@
+cases:
+- operator: DsaLightningIndexerScores
+  case_id: 1
+  input_shape: [[1, 8, 128], [4096, 128], [1, 8]]
+  dtype: [bfloat16, bfloat16, bfloat16]
+  attrs: {p0: 4095}
+  note: "4K context decode"
+- operator: DsaLightningIndexerScores
+  case_id: 2
+  input_shape: [[1, 8, 128], [32768, 128], [1, 8]]
+  dtype: [bfloat16, bfloat16, bfloat16]
+  attrs: {p0: 32767}
+  note: "32K context decode"

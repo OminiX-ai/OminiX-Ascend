@@ -1,0 +1,21 @@
+task,trial_id,reward,exception,octos_exit,trial_s,agent_s,llm_calls,input_tokens,cache_tokens,cache_hit_pct,output_tokens,octos_error
+yanagiorigami/frontier-cs-113,frontier-cs-113__mdJ8sY7,0.0,,1,1544.54,1511.35,26,1646047,1556224,94.54,95015,"oasp/DeepSeek-V4.1-Flash temporarily unavailable (This model's maximum context length is 110464 tokens. However, you requested 110496 tokens (110496 in the messages, 0 in the completion). Please reduce the length of the messages. (context_l"
+yanagiorigami/frontier-cs-11,frontier-cs-11__43QFsKC,0.0,,1,1659.3,1626.13,25,1388989,1318656,94.94,85565,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+yanagiorigami/frontier-cs-120,frontier-cs-120__oJUV5ww,0.0,,1,1686.95,1656.27,24,1552257,1530880,98.62,96591,"oasp/DeepSeek-V4.1-Flash temporarily unavailable (This model's maximum context length is 110464 tokens. However, you requested 110496 tokens (110496 in the messages, 0 in the completion). Please reduce the length of the messages. (context_l"
+yanagiorigami/frontier-cs-145,frontier-cs-145__T5m7znu,0.0,AgentTimeoutError,137,1833.79,1800.09,17,513124,491008,95.69,56781,
+yanagiorigami/frontier-cs-14,frontier-cs-14__5h442Ch,0.0,AgentTimeoutError,137,1832.73,1800.66,1,8807,8704,98.83,87,
+yanagiorigami/frontier-cs-151,frontier-cs-151__YUBTpE3,0.3265657885639299,,0,1803.09,1614.02,59,3302096,3256576,98.62,72519,
+yanagiorigami/frontier-cs-158,frontier-cs-158__TDMXQue,,AgentTimeoutError,137,2041.46,1800.17,59,4019187,3976448,98.94,81269,
+yanagiorigami/frontier-cs-175,frontier-cs-175__McTkyAa,0.5848508334425999,,0,1457.45,1413.72,56,3246944,3211520,98.91,76574,
+yanagiorigami/frontier-cs-183,frontier-cs-183__bjUKMqd,0.315986980528,,0,631.25,588.94,24,742295,730368,98.39,25657,
+yanagiorigami/frontier-cs-187,frontier-cs-187__z8QgZd3,0.5401134446341,,0,1539.75,1496.75,59,2202266,2130176,96.73,48498,
+yanagiorigami/frontier-cs-243,frontier-cs-243__LPdktNm,0.4937191000276668,AgentTimeoutError,137,1840.61,1800.12,17,1003160,958208,95.52,97042,
+yanagiorigami/frontier-cs-249,frontier-cs-249__3Q2eHFv,0.0,AgentTimeoutError,137,1835.04,1800.11,1,8806,8704,98.84,88,
+yanagiorigami/frontier-cs-25,frontier-cs-25__9JRKqR5,0.0,AgentTimeoutError,137,1831.86,1800.17,1,8806,8704,98.84,88,
+yanagiorigami/frontier-cs-27,frontier-cs-27__SaeFvfG,0.0,AgentTimeoutError,137,1837.23,1800.14,4,116206,112640,96.93,94355,
+yanagiorigami/frontier-cs-50,frontier-cs-50__S89btWw,0.0,,0,1358.44,1319.82,37,1442898,1418240,98.29,39651,
+yanagiorigami/frontier-cs-54,frontier-cs-54__4ZoMzfU,0.0,AgentTimeoutError,137,1833.25,1800.12,1,8806,8704,98.84,87,
+yanagiorigami/frontier-cs-5,frontier-cs-5__jYtvStR,0.44220473333329996,,1,1835.98,1790.25,32,2336188,2310912,98.92,99829,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+yanagiorigami/frontier-cs-68,frontier-cs-68__cE5izZF,0.0,AgentTimeoutError,137,1864.08,1800.17,1,8806,8704,98.84,88,
+yanagiorigami/frontier-cs-6,frontier-cs-6__XKfT3g5,0.0,AgentTimeoutError,137,1839.65,1800.17,8,245373,238848,97.34,27863,
+yanagiorigami/frontier-cs-85,frontier-cs-85__eXnHpVY,0.30004499850000005,,0,470.86,356.6,8,137889,132608,96.17,12902,

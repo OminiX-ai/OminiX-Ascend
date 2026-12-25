@@ -2198,3 +2198,176 @@ extern "C" __global__ __aicore__ void dsv41_fused_mhc_post_collapse_norm(
         }
     }
 }
+
+// =============================================================================
+// Kernel 18: dsv41_fused_router_pack_ep8_bf16_384
+// Native 1214 W4A16 Group-32 MoE (E=384, K=6, H=5120 BF16):
+//   Fuses sqrtsoftplus router + bias + top-6 + 64B-aligned EP8 BF16 pack:
+//   [x_bf16 (10240 B) | topk_ids (24 B) | norm_w_f32 (24 B) | pad (16 B)] = 10304 B
+// =============================================================================
+extern "C" __global__ __aicore__ void dsv41_fused_router_pack_ep8_bf16_384(
+    GM_ADDR logits_bf16,
+    GM_ADDR gate_bias_f32,
+    GM_ADDR x_bf16,
+    GM_ADDR pack_out,
+    int64_t T64,
+    uint64_t scale_bits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const int32_t T = static_cast<int32_t>(T64);
+    union { uint32_t u; float f; } sc_cvt;
+    sc_cvt.u = static_cast<uint32_t>(scale_bits);
+    const float scale = sc_cvt.f;
+
+    const int32_t blk_idx = GetBlockIdx();
+    const int32_t blk_dim = GetBlockNum();
+    if (T <= 0) {
+        return;
+    }
+
+    constexpr int32_t E = 384;
+    constexpr int32_t K = 6;
+    constexpr int32_t H_BYTES = 10240;
+    constexpr int32_t PACK_BYTES = 10304; // 10240 + 24 + 24 + 16 = 161 * 64
+
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf_bf16, buf_x, buf_bias, buf_tmp1, buf_tmp2;
+    TBuf<TPosition::VECCALC> buf_scores, buf_choice, buf_red, buf_work, buf_ids, buf_w;
+    TBuf<TPosition::VECCALC> buf_row;
+
+    pipe.InitBuffer(buf_bf16, E * sizeof(bfloat16_t));
+    pipe.InitBuffer(buf_x, E * sizeof(float));
+    pipe.InitBuffer(buf_bias, E * sizeof(float));
+    pipe.InitBuffer(buf_tmp1, E * sizeof(float));
+    pipe.InitBuffer(buf_tmp2, E * sizeof(float));
+    pipe.InitBuffer(buf_scores, E * sizeof(float));
+    pipe.InitBuffer(buf_choice, E * sizeof(float));
+    pipe.InitBuffer(buf_red, 32);
+    pipe.InitBuffer(buf_work, 512);
+    pipe.InitBuffer(buf_ids, 32);
+    pipe.InitBuffer(buf_w, 32);
+    pipe.InitBuffer(buf_row, PACK_BYTES);
+
+    LocalTensor<bfloat16_t> l_bf16 = buf_bf16.Get<bfloat16_t>();
+    LocalTensor<float> l_f32 = buf_x.Get<float>();
+    LocalTensor<float> bias_f32 = buf_bias.Get<float>();
+    LocalTensor<float> tmp1 = buf_tmp1.Get<float>();
+    LocalTensor<float> tmp2 = buf_tmp2.Get<float>();
+    LocalTensor<float> scores = buf_scores.Get<float>();
+    LocalTensor<float> choice = buf_choice.Get<float>();
+    LocalTensor<float> red_dst = buf_red.Get<float>();
+    LocalTensor<float> red_work = buf_work.Get<float>();
+    LocalTensor<int32_t> out_ids = buf_ids.Get<int32_t>();
+    LocalTensor<float> out_w = buf_w.Get<float>();
+    LocalTensor<uint32_t> out_ids_u32 = buf_ids.Get<uint32_t>();
+    LocalTensor<uint32_t> out_w_u32 = buf_w.Get<uint32_t>();
+    LocalTensor<int8_t> row_ub = buf_row.Get<int8_t>();
+    LocalTensor<uint32_t> row_u32 = buf_row.Get<uint32_t>();
+
+    GlobalTensor<bfloat16_t> g_logits;
+    GlobalTensor<float> g_bias;
+    GlobalTensor<int8_t> g_x, g_out;
+    g_logits.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(logits_bf16), (int64_t)T * E);
+    g_bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gate_bias_f32), E);
+    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(x_bf16), (int64_t)T * H_BYTES);
+    g_out.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(pack_out), (int64_t)T * PACK_BYTES);
+
+    DataCopy(bias_f32, g_bias, E);
+    PipeBarrier<PIPE_ALL>();
+
+    for (int32_t r = blk_idx; r < T; r += blk_dim) {
+        DataCopy(l_bf16, g_logits[(int64_t)r * E], E);
+        DataCopy(row_ub, g_x[(int64_t)r * H_BYTES], H_BYTES);
+        PipeBarrier<PIPE_ALL>();
+
+        compute_router_row_ub(
+            l_bf16, l_f32, bias_f32, tmp1, tmp2, scores, choice, red_dst, red_work, out_ids, out_w, E, K, scale);
+
+        for (int32_t j = 0; j < K; ++j) {
+            row_u32.SetValue(2560 + j, out_ids_u32.GetValue(j));
+            row_u32.SetValue(2566 + j, out_w_u32.GetValue(j));
+        }
+        row_u32.SetValue(2572, 0u);
+        row_u32.SetValue(2573, 0u);
+        row_u32.SetValue(2574, 0u);
+        row_u32.SetValue(2575, 0u);
+        PipeBarrier<PIPE_ALL>();
+
+        DataCopy(g_out[(int64_t)r * PACK_BYTES], row_ub, PACK_BYTES);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// =============================================================================
+// Kernel 19: dsv41_fused_unpack_mask_bf16_384
+// Unpacks [T_ep, 10304] I8 -> x_bf16_ep [T_ep, 5120], topk_ids [T_ep, 6], masked_w [T_ep, 6] BF16
+// =============================================================================
+extern "C" __global__ __aicore__ void dsv41_fused_unpack_mask_bf16_384(
+    GM_ADDR pack_ep,
+    GM_ADDR x_bf16_ep,
+    GM_ADDR topk_ids_ep,
+    GM_ADDR masked_w_bf16,
+    int64_t T_ep64,
+    int64_t first_exp64,
+    int64_t last_exp64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const int32_t T_ep = static_cast<int32_t>(T_ep64);
+    const int32_t first_exp = static_cast<int32_t>(first_exp64);
+    const int32_t last_exp = static_cast<int32_t>(last_exp64);
+    const int32_t blk_idx = GetBlockIdx();
+    const int32_t blk_dim = GetBlockNum();
+    if (T_ep <= 0) {
+        return;
+    }
+
+    constexpr int32_t H_BYTES = 10240;
+    constexpr int32_t PACK_BYTES = 10304;
+    constexpr int32_t K = 6;
+
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf_row, buf_ids, buf_mw;
+    pipe.InitBuffer(buf_row, PACK_BYTES);
+    pipe.InitBuffer(buf_ids, 32);
+    pipe.InitBuffer(buf_mw, 32);
+
+    LocalTensor<int8_t> row_ub = buf_row.Get<int8_t>();
+    LocalTensor<uint32_t> row_u32 = buf_row.Get<uint32_t>();
+    LocalTensor<float> row_f32 = buf_row.Get<float>();
+    LocalTensor<int32_t> ids_ub = buf_ids.Get<int32_t>();
+    LocalTensor<uint16_t> mw_ub = buf_mw.Get<uint16_t>();
+
+    GlobalTensor<int8_t> g_pack, g_x;
+    GlobalTensor<int32_t> g_ids;
+    GlobalTensor<uint16_t> g_mw;
+    g_pack.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(pack_ep), (int64_t)T_ep * PACK_BYTES);
+    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(x_bf16_ep), (int64_t)T_ep * H_BYTES);
+    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_ep), (int64_t)T_ep * K);
+    g_mw.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(masked_w_bf16), (int64_t)T_ep * K);
+
+    DataCopyExtParams ids_out{1, 24, 0, 0, 0};
+    DataCopyExtParams mw_out{1, 12, 0, 0, 0};
+
+    for (int32_t r = blk_idx; r < T_ep; r += blk_dim) {
+        DataCopy(row_ub, g_pack[(int64_t)r * PACK_BYTES], PACK_BYTES);
+        PipeBarrier<PIPE_ALL>();
+
+        DataCopy(g_x[(int64_t)r * H_BYTES], row_ub, H_BYTES);
+
+        for (int32_t j = 0; j < K; ++j) {
+            int32_t eid = static_cast<int32_t>(row_u32.GetValue(2560 + j));
+            ids_ub.SetValue(j, eid);
+            if (eid >= first_exp && eid < last_exp) {
+                float w = row_f32.GetValue(2566 + j);
+                mw_ub.SetValue(j, f32_to_bf16_rne(w));
+            } else {
+                mw_ub.SetValue(j, static_cast<uint16_t>(0));
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        DataCopyPad(g_ids[(int64_t)r * K], ids_ub, ids_out);
+        DataCopyPad(g_mw[(int64_t)r * K], mw_ub, mw_out);
+        PipeBarrier<PIPE_ALL>();
+    }
+}

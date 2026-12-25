@@ -112,11 +112,22 @@ impl SafeTensorsStore {
         let parsed: IndexJson = serde_json::from_str(&text)
             .with_context(|| format!("Failed parsing {}", idx_path.display()))?;
         // Pre-open all non-Engram safetensors shard headers in parallel once (eliminates 192-thread
-        // RwLock/JSON stalls AND skips duplicate 188.8 GiB Engram mmaps owned by `EngramTables`!).
+        // RwLock/JSON stalls AND skips duplicate ~189 GiB Engram mmaps owned by `EngramTables`!).
+        let engram_embed_shards: HashSet<&str> = [
+            "layers.1.engram.embed.weight",
+            "layers.14.engram.embed.weight",
+        ]
+        .iter()
+        .filter_map(|k| parsed.weight_map.get(*k).map(String::as_str))
+        .collect();
         let unique_files: Vec<String> = parsed
             .weight_map
             .values()
-            .filter(|f| !f.contains("engram-1.safetensors") && !f.contains("engram-14.safetensors"))
+            .filter(|f| {
+                !f.contains("engram-1.safetensors")
+                    && !f.contains("engram-14.safetensors")
+                    && !engram_embed_shards.contains(f.as_str())
+            })
             .cloned()
             .collect::<HashSet<_>>()
             .into_iter()

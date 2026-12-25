@@ -1,0 +1,7 @@
+cases:
+- operator: WideResidualFused
+  case_id: 1
+  input_shape: [[1, 3, 5632], [1, 5632], [1, 5632], [3], [3], [3], [5632], [3], [5632]]
+  dtype: [bfloat16, bfloat16, bfloat16, bfloat16, bfloat16, bfloat16, bfloat16, bfloat16, bfloat16]
+  attrs: {max_forget: 0.1, eps: 1e-5}
+  note: "Mistral 5 MoE cross-block write (routed+shared) + dual read (next attn + shortcut MoE)"

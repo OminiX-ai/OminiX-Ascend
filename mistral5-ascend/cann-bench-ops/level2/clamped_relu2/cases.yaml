@@ -1,0 +1,11 @@
+cases:
+- operator: ClampedRelu2
+  case_id: 1
+  input_shape: [[1, 7168]]
+  dtype: [bfloat16]
+  attrs: {clamp_scale: 16.0}
+- operator: ClampedRelu2
+  case_id: 2
+  input_shape: [[32, 22528]]
+  dtype: [bfloat16]
+  attrs: {clamp_scale: 16.0}

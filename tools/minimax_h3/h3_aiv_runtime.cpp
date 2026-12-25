@@ -1,6 +1,9 @@
 #include "h3_aiv_runtime.h"
 #include "h3_aiv_kernels_elf.h"
 #include "../qwen_tts/cp_cann_symbols.h"
+#ifdef OMINIX_HAS_SHARED_AIV
+#include "ominix_aiv.h"
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -95,9 +98,17 @@ bool H3AivRuntime::ensure_loaded(int dev_id) {
     }
 
     ready_ = true;
+#ifdef OMINIX_HAS_SHARED_AIV
+    shared_aiv_ = ominix_aiv_get_device_handle(dev_id, nullptr);
+    if (dev_id == 0) {
+        fprintf(stderr, "[h3_aiv] Loaded 22 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
+                H3_AIV_ELF_LEN, shared_aiv_ ? "ACTIVE: 10 ops routed" : "fallback");
+    }
+#else
     if (dev_id == 0) {
         fprintf(stderr, "[h3_aiv] Loaded 22 dav-c220-vec AIV kernels (%zu bytes ELF)\n", H3_AIV_ELF_LEN);
     }
+#endif
     return true;
 }
 
@@ -109,6 +120,14 @@ bool H3AivRuntime::launch_rmsnorm_adaln_q8(
     void *out_f16, void *out_i8, void *out_sc_f32,
     int32_t T, int32_t D, float eps, int64_t flags) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_rmsnorm_adaln_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, delta_f16, norm_w_f16, shift_f16, scale_f16, gate_f16,
+            adaln_idx_i32, out_f16, out_i8, out_sc_f32, T, D, eps, flags) == 0;
+    }
+#endif
     struct Args {
         void *x, *d, *nw, *sh, *sc, *g, *idx, *of16, *oi8, *osc;
         int64_t T64, D64;
@@ -125,6 +144,13 @@ bool H3AivRuntime::launch_gate_res(
     void *x_f16, void *delta_f16, void *gate_f16, void *adaln_idx_i32,
     int32_t T, int32_t D) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_gate_res_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, delta_f16, gate_f16, adaln_idx_i32, T, D) == 0;
+    }
+#endif
     struct Args { void *x, *d, *g, *idx; int64_t T64, D64; } a = {x_f16, delta_f16, gate_f16, adaln_idx_i32, T, D};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_gate_res_, choose_blocks(T, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
@@ -175,6 +201,13 @@ bool H3AivRuntime::launch_ulysses_unpack_qkv_i8(
     void *rx_i8, void *q_bnsd, void *k_bnsd, void *v_bnsd,
     int32_t W, int32_t SL, int32_t S_real, int32_t HL) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_unpack_qkv_i8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            rx_i8, q_bnsd, k_bnsd, v_bnsd, W, SL, S_real, 0, S_real, HL) == 0;
+    }
+#endif
     struct Args { void *rx, *q, *k, *v; int64_t W64, SL64, Sr64, HL64; } a = {rx_i8, q_bnsd, k_bnsd, v_bnsd, W, SL, S_real, HL};
     int32_t jobs = (S_real + 7) / 8;
     return g_cann.aclrtLaunchKernelWithHostArgs(
@@ -196,6 +229,13 @@ bool H3AivRuntime::launch_ulysses_pack_out_i8(
     void *o_bnsd_f16, void *o_tx_i8,
     int32_t W, int32_t SL, int32_t S_real, int32_t HL) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_pack_out_i8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            o_bnsd_f16, o_tx_i8, W, SL, S_real, HL) == 0;
+    }
+#endif
     struct Args { void *in, *out; int64_t W64, SL64, Sr64, HL64; } a = {o_bnsd_f16, o_tx_i8, W, SL, S_real, HL};
     int32_t jobs = W * (SL / 8);
     return g_cann.aclrtLaunchKernelWithHostArgs(
@@ -217,6 +257,13 @@ bool H3AivRuntime::launch_ulysses_unpack_out_i8_q8(
     void *o_rx_i8, void *out_f16, void *out_i8, void *out_sc_f32,
     int32_t W, int32_t SL, int32_t HL, int64_t flags) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_unpack_out_i8_q8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            o_rx_i8, out_f16, out_i8, out_sc_f32, W, SL, HL, flags) == 0;
+    }
+#endif
     struct Args { void *rx, *of16, *oi8, *osc; int64_t W64, SL64, HL64, flags; } a = {o_rx_i8, out_f16, out_i8, out_sc_f32, W, SL, HL, flags};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_out_unpack_i8_, choose_blocks(SL / 8, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
@@ -227,6 +274,13 @@ bool H3AivRuntime::launch_swiglu_q8(
     void *gate_up_f16, void *y_f16_out, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t N, int64_t flags) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_swiglu_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            gate_up_f16, y_f16_out, y_i8_out, y_sc_f32_out, T, N, flags) == 0;
+    }
+#endif
     struct Args { void *gu, *yf16, *yi8, *ysc; int64_t T64, N64, flags; } a = {gate_up_f16, y_f16_out, y_i8_out, y_sc_f32_out, T, N, flags};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_swiglu_, choose_blocks((T + 7) / 8, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
@@ -343,6 +397,13 @@ bool H3AivRuntime::launch_sol_merge_two_lse(
 bool H3AivRuntime::launch_euler_step_f32(
     aclrtStream stream, void *x_f32, void *v_f32, int64_t N, float coeff_v) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_euler_step_f32(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f32, v_f32, N, coeff_v) == 0;
+    }
+#endif
     struct Args { void *x, *v; int64_t N64; uint64_t cv_bits; } a = {x_f32, v_f32, N, f32_bits(coeff_v)};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_euler_, 48U, stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
@@ -355,6 +416,14 @@ bool H3AivRuntime::launch_rmsnorm_adaln_q8_bf16(
     void *adaln_idx_i32, void *out_bf16, void *out_i8, void *out_sc_f32,
     int32_t T, int32_t D, float eps, int64_t flags) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_rmsnorm_adaln_quant_i8_bf16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_bf16, delta_bf16, norm_w_bf16, shift_bf16, scale_bf16, gate_bf16,
+            adaln_idx_i32, out_bf16, out_i8, out_sc_f32, T, D, eps, flags) == 0;
+    }
+#endif
     struct Args { void *x,*d,*nw,*sh,*sc,*gt,*idx,*obf,*oi8,*osc; int64_t T64,D64; uint64_t eb; int64_t fl; }
     a = {x_bf16, delta_bf16, norm_w_bf16, shift_bf16, scale_bf16, gate_bf16, adaln_idx_i32, out_bf16, out_i8, out_sc_f32, T, D, f32_bits(eps), flags};
     return g_cann.aclrtLaunchKernelWithHostArgs(
@@ -366,6 +435,13 @@ bool H3AivRuntime::launch_gate_res_bf16(
     void *x_bf16, void *delta_bf16, void *gate_bf16, void *adaln_idx_i32,
     int32_t T, int32_t D) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_gate_res_bf16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_bf16, delta_bf16, gate_bf16, adaln_idx_i32, T, D) == 0;
+    }
+#endif
     struct Args { void *x,*d,*g,*idx; int64_t T64,D64; } a = {x_bf16, delta_bf16, gate_bf16, adaln_idx_i32, T, D};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_gate_res_bf16_, choose_blocks(T, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
@@ -376,6 +452,13 @@ bool H3AivRuntime::launch_swiglu_q8_bf16(
     void *gate_up_bf16, void *y_bf16_out, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t N, int64_t flags) const {
     if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_swiglu_quant_i8_bf16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            gate_up_bf16, y_bf16_out, y_i8_out, y_sc_f32_out, T, N, 0.0f, flags) == 0;
+    }
+#endif
     struct Args { void *gu,*ybf,*yi8,*ysc; int64_t T64,N64,fl; } a = {gate_up_bf16, y_bf16_out, y_i8_out, y_sc_f32_out, T, N, flags};
     return g_cann.aclrtLaunchKernelWithHostArgs(
         fn_swiglu_bf16_, choose_blocks((T + 7) / 8, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;

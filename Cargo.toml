@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "deepseek-v41-ascend",
+    "glm53-ascend",
+    "mistral5-ascend",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

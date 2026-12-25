@@ -263,6 +263,7 @@ public:
 
 private:
     bool ready_ = false;
+    void *shared_aiv_ = nullptr;
     void *bin_handle_ = nullptr;
     void *fn_add_rmsnorm_quant_i8_ = nullptr;
     void *fn_qk_norm_rope_kv_write_ = nullptr;

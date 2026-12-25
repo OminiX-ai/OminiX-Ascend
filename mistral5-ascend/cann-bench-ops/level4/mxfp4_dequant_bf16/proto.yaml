@@ -1,0 +1,12 @@
+operator:
+  name: MxFp4DequantBf16
+  category: Quantization
+  difficulty: L4
+  description: OCP MXFP4 (E2M1 nibbles + E8M0 block-32 scale) 到 BF16 的全 SIMD 向量化反量化算子
+  formula: "out[r, 2j] = bf16(E2M1[w[r,j]&0xF] * E8M0(s[r, j//16])); out[r, 2j+1] = bf16(E2M1[w[r,j]>>4] * E8M0(s[r, j//16]))"
+  shape_support: "w_u8: [N, K/2], scale_u8: [N, K/32], out_bf16: [N, K], K % 32 == 0"
+  inputs:
+  - {name: w_u8, shape: "[N, K/2]", dtype: [uint8], description: "紧凑打包的 OCP MXFP4 E2M1 权重"}
+  - {name: scale_u8, shape: "[N, K/32]", dtype: [uint8], description: "每 32 列共享的 OCP E8M0 尺度"}
+  outputs:
+  - {name: out_bf16, shape: "[N, K]", dtype: [bfloat16], description: "反量化后的 BF16 权重矩阵"}

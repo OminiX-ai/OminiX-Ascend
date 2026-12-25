@@ -8,13 +8,14 @@ use crate::cann::{
     check_acl, check_aclnn, contiguous_strides, last_acl_err, DType, DeviceBuf, DeviceCtx,
     PinnedBuf, Tensor,
 };
-use crate::config::{LayerRole, ModelConfig, ParallelMode};
-use crate::engram::EngramTables;
-use crate::safetensors::{SafeTensorsStore, TensorMeta};
+use crate::config::{LayerRole, ModelConfig, ParallelPlan};
+use crate::engram::{build_fp8_e4m3_lut, EngramTables};
+use crate::safetensors::{MmapShard, SafeTensorsStore, TensorMeta};
 use anyhow::{bail, Context, Result};
 use half::bf16;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::OnceLock;
 
 pub struct W8A8Linear {
     /// `[K, N]` INT8 in `FRACTAL_NZ` format
@@ -36,6 +37,31 @@ pub struct W4A8GroupedExperts {
     pub w2_scale_i64: Tensor,
     /// `[E_local, 5120]` F32 precomputed A8W4 scale_bias (summed across 16 K-partitions)
     pub w2_scale_bias: Tensor,
+}
+
+/// Native `1214` MXFP4 (`E2M1` + `F8_E8M0` group-32) repacked to MSE-optimal Group-32 INT4 W4A16
+/// for `aclnnGroupedMatmulV5` (`cos = 0.9986` vs MXFP4, zero BF16 scale underflow).
+pub struct W4A16GroupExperts {
+    /// `[E_local, K=5120, N/8=576]` INT32 packed (8× signed INT4 LSB-first) ND
+    pub w13_packed: Tensor,
+    /// `[E_local, K/32=160, 4608]` BF16 ND group-32 antiquant_scale
+    pub w13_scale: Tensor,
+    /// `[E_local, K=2304, N/8=640]` INT32 packed (8× signed INT4 LSB-first) ND
+    pub w2_packed: Tensor,
+    /// `[E_local, K/32=72, 5120]` BF16 ND group-32 antiquant_scale
+    pub w2_scale: Tensor,
+}
+
+pub enum RoutedExpertsWeights {
+    W4A8(W4A8GroupedExperts),
+    W4A16Group32(W4A16GroupExperts),
+}
+
+impl RoutedExpertsWeights {
+    #[inline]
+    pub fn is_w4a16(&self) -> bool {
+        matches!(self, Self::W4A16Group32(_))
+    }
 }
 
 pub struct MhcWeights {
@@ -108,7 +134,14 @@ pub struct LayerWeights {
     /// `[384]` F32 (replicated)
     pub gate_bias: Tensor,
     pub shared_experts: SharedExpertsWeights,
-    pub routed_experts: W4A8GroupedExperts,
+    pub routed_experts: RoutedExpertsWeights,
+}
+
+pub enum DsparkRoutedExperts {
+    /// `1017-w4a8`: `[16, 5120, 4608]` & `[16, 2304, 5120]` BF16 NZ
+    Bf16Nz { w13_nz: Tensor, w2_nz: Tensor },
+    /// Native `1214`: MSE-optimal Group-32 W4A16 (`aclnnGroupedMatmulV5`), saves 2.27 GiB/card HBM!
+    W4A16Group32(W4A16GroupExperts),
 }
 
 pub struct DsparkLayerWeights {
@@ -131,20 +164,20 @@ pub struct DsparkLayerWeights {
     pub shared_w13_nz: Tensor,
     /// `[2304, 5120]` BF16 NZ (shared expert down proj)
     pub shared_w2_nz: Tensor,
-    /// `[16, 5120, 4608]` BF16 NZ (128 experts / EP8 = 16/card)
-    pub experts_w13_nz: Tensor,
-    /// `[16, 2304, 5120]` BF16 NZ
-    pub experts_w2_nz: Tensor,
+    /// 16 local routed experts (128 / EP8): BF16 NZ (`1017`) or Group-32 W4A16 (`1214`)
+    pub routed_experts: DsparkRoutedExperts,
 }
 
 pub struct DsparkWeights {
-    pub embed: Tensor,           // [129280, 5120] BF16
+    /// Optional untied DSpark embed (`1017-w4a8`); `None` in `1214` (tied to backbone `RankWeights::embed`).
+    pub embed: Option<Tensor>,   // [129280, 5120] BF16
     pub main_proj_nz: Tensor,    // [15360, 5120] BF16 NZ
     pub main_norm: Tensor,       // [5120] BF16
     pub context_wkv_nz: Tensor,  // [5120, 1536] BF16 NZ (packed 3 layers wkv)
     pub layers: Vec<DsparkLayerWeights>,
     pub norm: Tensor,            // [5120] BF16
-    pub head_nz: Tensor,         // [5120, vocab/TP] BF16 NZ
+    /// Optional untied DSpark head (`1017-w4a8`); `None` in `1214` (tied to backbone `RankWeights::head_nz`).
+    pub head_nz: Option<Tensor>, // [5120, vocab/TP] BF16 NZ
     pub markov_embed: Tensor,    // [129280, 256] BF16
     pub markov_head_nz: Tensor,  // [256, vocab/TP] BF16 NZ
     pub confidence_w: Tensor,    // [5376, 1] BF16
@@ -154,7 +187,7 @@ pub struct RankWeights {
     pub global_rank: usize,
     pub dp_rank: usize,
     pub tp_rank: usize,
-    pub mode: ParallelMode,
+    pub mode: ParallelPlan,
     pub embed: Tensor,          // [129280, 5120] BF16
     pub norm: Tensor,           // [5120] BF16
     pub head_nz: Tensor,        // [5120, vocab_size/TP] BF16 NZ
@@ -163,8 +196,322 @@ pub struct RankWeights {
     /// QuaRot block-32 transpose (`rotation_block.T`) on NPU for `engram_gate`: `[32, 32]` or `[160, 32, 32]` F32
     pub quarot_t: Tensor,
     pub quarot_uniform: bool,
+    /// True when checkpoint has no QuaRot rotation (`1214`), skipping the no-op block-32 matmul.
+    pub quarot_is_identity: bool,
     pub layers: Vec<LayerWeights>,
     pub dspark: Option<DsparkWeights>,
+}
+
+// ---------------------------------------------------------------------------
+// Native 1214 FP8_E4M3 / E8M0 / MXFP4_E2M1 -> BF16 / W8A8 / Group-32 INT4 LUTs
+// ---------------------------------------------------------------------------
+
+fn fp8_e4m3_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(build_fp8_e4m3_lut)
+}
+
+fn e8m0_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        for e in 0..255usize {
+            lut[e] = 2.0f32.powi(e as i32 - 127);
+        }
+        lut[255] = 0.0;
+        lut
+    })
+}
+
+const FP4_E2M1_TABLE: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+struct Mxfp4ToInt4Tables {
+    cands: [f32; 8],
+    err2_mag: [[f32; 8]; 8],
+    q_nib: [[u8; 16]; 8],
+}
+
+fn mxfp4_to_int4_tables() -> &'static Mxfp4ToInt4Tables {
+    static TBL: OnceLock<Mxfp4ToInt4Tables> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let cands = [0.5f32, 4.0 / 7.0, 0.625, 2.0 / 3.0, 5.0 / 7.0, 0.75, 0.80, 6.0 / 7.0];
+        let mut err2_mag = [[0.0f32; 8]; 8];
+        let mut q_nib = [[0u8; 16]; 8];
+        for (m, &cs) in cands.iter().enumerate() {
+            for nib in 0..16usize {
+                let x = FP4_E2M1_TABLE[nib];
+                let q = (x / cs).round().clamp(-7.0, 7.0) as i32;
+                q_nib[m][nib] = (q & 0xF) as u8;
+                if nib < 8 {
+                    let diff = x - (q as f32) * cs;
+                    err2_mag[m][nib] = diff * diff;
+                }
+            }
+        }
+        Mxfp4ToInt4Tables {
+            cands,
+            err2_mag,
+            q_nib,
+        }
+    })
+}
+
+fn scale_name_for_weight(weight_name: &str) -> String {
+    if let Some(base) = weight_name.strip_suffix(".weight") {
+        format!("{base}.scale")
+    } else {
+        format!("{weight_name}.scale")
+    }
+}
+
+/// Parallel cache-tiled dequant of `[N_full, K_full]` F8_E4M3 + F8_E8M0 `[N_full/br, K_full/bc]`
+/// slice `[r0..r0+rn, c0..c0+cn]` -> transposed `[cn, dst_stride]` BF16 at column offset `dst_col_off`.
+#[allow(clippy::too_many_arguments)]
+fn dequant_fp8_e8m0_to_bf16_transposed(
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    n_full: usize,
+    k_full: usize,
+    s_cols: usize,
+    br: usize,
+    bc: usize,
+    r0: usize,
+    rn: usize,
+    c0: usize,
+    cn: usize,
+    dst: &mut [u16],
+    dst_stride: usize,
+    dst_col_off: usize,
+) {
+    use rayon::prelude::*;
+    assert!(r0 + rn <= n_full && c0 + cn <= k_full);
+    let fp8 = fp8_e4m3_lut();
+    let e8m0 = e8m0_lut();
+    const R_BLOCK: usize = 64;
+    let dst_ptr = SendMutPtr(dst.as_mut_ptr());
+    let n_blocks = rn.div_ceil(R_BLOCK);
+    (0..n_blocks).into_par_iter().for_each(|bi| {
+        let r_start = bi * R_BLOCK;
+        let r_rows = (rn - r_start).min(R_BLOCK);
+        let d_base = dst_ptr.as_ptr();
+        const TILE: usize = 32;
+        let mut tile = [[0u16; TILE]; TILE];
+        let mut rr = 0;
+        while rr < r_rows {
+            let r_len = (r_rows - rr).min(TILE);
+            let mut cc = 0;
+            while cc < cn {
+                let c_len = (cn - cc).min(TILE);
+                for r in 0..r_len {
+                    let rg = r0 + r_start + rr + r;
+                    let w_row = rg * k_full;
+                    let s_row = (rg / br) * s_cols;
+                    for c in 0..c_len {
+                        let cg = c0 + cc + c;
+                        let wv = unsafe { *fp8.get_unchecked(*w_bytes.get_unchecked(w_row + cg) as usize) };
+                        let sv = unsafe { *e8m0.get_unchecked(*s_bytes.get_unchecked(s_row + cg / bc) as usize) };
+                        tile[c][r] = bf16::from_f32(wv * sv).to_bits();
+                    }
+                }
+                let d_col = dst_col_off + r_start + rr;
+                for c in 0..c_len {
+                    let d_off = (cc + c) * dst_stride + d_col;
+                    unsafe {
+                        ptr::copy_nonoverlapping(tile.get_unchecked(c).as_ptr(), d_base.add(d_off), r_len);
+                    }
+                }
+                cc += TILE;
+            }
+            rr += TILE;
+        }
+    });
+}
+
+/// Parallel row-wise dequant of `[N_full, K_full]` F8_E4M3 + F8_E8M0 block `[br, bc]` slice `[r0..r0+rn, 0..K_full]`
+/// -> per-channel symmetric `INT8` `[rn, K_full]` + `F32` scales `[rn]`.
+#[allow(clippy::too_many_arguments)]
+fn dequant_fp8_e8m0_to_w8a8(
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    k_full: usize,
+    s_cols: usize,
+    br: usize,
+    bc: usize,
+    r0: usize,
+    rn: usize,
+) -> (Vec<i8>, Vec<f32>) {
+    use rayon::prelude::*;
+    let fp8 = fp8_e4m3_lut();
+    let e8m0 = e8m0_lut();
+    let mut q_out = vec![0i8; rn * k_full];
+    let mut sc_out = vec![0.0f32; rn];
+    q_out
+        .par_chunks_exact_mut(k_full)
+        .zip(sc_out.par_iter_mut())
+        .enumerate()
+        .for_each(|(ri, (q_row, sc_slot))| {
+            let rg = r0 + ri;
+            let w_off = rg * k_full;
+            let s_off = (rg / br) * s_cols;
+            let mut tmp = vec![0.0f32; k_full];
+            let mut amax = 0.0f32;
+            for c in 0..k_full {
+                let wv = unsafe { *fp8.get_unchecked(*w_bytes.get_unchecked(w_off + c) as usize) };
+                let sv = unsafe { *e8m0.get_unchecked(*s_bytes.get_unchecked(s_off + c / bc) as usize) };
+                let v = wv * sv;
+                tmp[c] = v;
+                let av = v.abs();
+                if av > amax {
+                    amax = av;
+                }
+            }
+            let sc = amax / 127.0;
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            *sc_slot = sc;
+            for c in 0..k_full {
+                q_row[c] = (tmp[c] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        });
+    (q_out, sc_out)
+}
+
+/// Exact dequant of 2D MXFP4 (`I8 [n_rows, k_cols/2]`, low nibble = even k, high nibble = odd k)
+/// + `F8_E8M0 [n_rows, k_cols/32]` -> transposed `[k_cols, dst_stride]` BF16 at column offset `dst_col_off`.
+/// Used for DSpark MTP BF16 routed experts (`16` experts/card, zero quantization loss!).
+#[allow(clippy::too_many_arguments, dead_code)]
+fn dequant_mxfp4_to_bf16_transposed(
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    n_rows: usize,
+    k_cols: usize,
+    dst: &mut [u16],
+    dst_stride: usize,
+    dst_col_off: usize,
+) {
+    let e8m0 = e8m0_lut();
+    let k_half = k_cols / 2;
+    let n_groups = k_cols / 32;
+    const TILE: usize = 32;
+    let mut tile = [[0u16; TILE]; TILE]; // tile[kk][rr]
+    let mut r0 = 0;
+    while r0 < n_rows {
+        let r_len = (n_rows - r0).min(TILE);
+        for g in 0..n_groups {
+            for rr in 0..r_len {
+                let r = r0 + rr;
+                let sc = unsafe { *e8m0.get_unchecked(*s_bytes.get_unchecked(r * n_groups + g) as usize) };
+                let b_base = r * k_half + g * 16;
+                for j in 0..16usize {
+                    let b = unsafe { *w_bytes.get_unchecked(b_base + j) };
+                    let v0 = FP4_E2M1_TABLE[(b & 0x0F) as usize] * sc;
+                    let v1 = FP4_E2M1_TABLE[((b >> 4) & 0x0F) as usize] * sc;
+                    tile[2 * j][rr] = bf16::from_f32(v0).to_bits();
+                    tile[2 * j + 1][rr] = bf16::from_f32(v1).to_bits();
+                }
+            }
+            let k_base = g * 32;
+            let d_col = dst_col_off + r0;
+            for kk in 0..32usize {
+                let d_off = (k_base + kk) * dst_stride + d_col;
+                unsafe {
+                    ptr::copy_nonoverlapping(tile[kk].as_ptr(), dst.as_mut_ptr().add(d_off), r_len);
+                }
+            }
+        }
+        r0 += TILE;
+    }
+}
+
+/// L1-resident, zero-alloc MSE-optimal Group-32 MXFP4 -> CANN `INT4Pack` (`i32` LSB-first) + `BF16` scale packer!
+/// Converts `[n_rows, k_cols/2]` MXFP4 + `[n_rows, k_cols/32]` E8M0 directly into:
+/// - `dst_packed`: `[k_cols, dst_nw_stride]` `i32` at word column offset `dst_nw_off` (`n_rows / 8` words)
+/// - `dst_scale`: `[k_cols/32, dst_n_stride]` `u16` (BF16) at column offset `dst_n_off` (`n_rows` cols)
+/// Achieves `cos = 0.9986` (`rel_L2 = 5.26%`, >3.3x better than per-channel W4A8) with zero BF16 scale underflow!
+#[allow(clippy::too_many_arguments)]
+fn repack_mxfp4_to_int4_g32_transposed(
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    n_rows: usize,
+    k_cols: usize,
+    dst_packed: &mut [i32],
+    dst_nw_stride: usize,
+    dst_nw_off: usize,
+    dst_scale: &mut [u16],
+    dst_n_stride: usize,
+    dst_n_off: usize,
+) {
+    debug_assert_eq!(n_rows % 8, 0);
+    debug_assert_eq!(k_cols % 32, 0);
+    let tbl = mxfp4_to_int4_tables();
+    let e8m0 = e8m0_lut();
+    let k_half = k_cols / 2;
+    let n_groups = k_cols / 32;
+    let n_words = n_rows / 8;
+
+    let mut q_buf = [[0u8; 32]; 8];
+    for nw in 0..n_words {
+        let r_base = nw * 8;
+        for g in 0..n_groups {
+            let s_row_dst = g * dst_n_stride + dst_n_off + r_base;
+            for j in 0..8usize {
+                let r = r_base + j;
+                let b_base = r * k_half + g * 16;
+                // 8-bin magnitude histogram (sign-symmetric!) -> 56 FLOPs per 32 elements!
+                let mut cnt = [0u32; 8];
+                for p in 0..16usize {
+                    let b = unsafe { *w_bytes.get_unchecked(b_base + p) };
+                    cnt[(b & 0x07) as usize] += 1;
+                    cnt[((b >> 4) & 0x07) as usize] += 1;
+                }
+                let mut best_m = 0usize;
+                let mut best_err = f32::INFINITY;
+                for m in 0..8usize {
+                    let em = &tbl.err2_mag[m];
+                    let err = (cnt[1] as f32) * em[1]
+                        + (cnt[2] as f32) * em[2]
+                        + (cnt[3] as f32) * em[3]
+                        + (cnt[4] as f32) * em[4]
+                        + (cnt[5] as f32) * em[5]
+                        + (cnt[6] as f32) * em[6]
+                        + (cnt[7] as f32) * em[7];
+                    if err < best_err {
+                        best_err = err;
+                        best_m = m;
+                    }
+                }
+                let sc_raw = unsafe { *e8m0.get_unchecked(*s_bytes.get_unchecked(r * n_groups + g) as usize) };
+                unsafe {
+                    *dst_scale.get_unchecked_mut(s_row_dst + j) =
+                        bf16::from_f32(sc_raw * tbl.cands[best_m]).to_bits();
+                }
+                let qmap = &tbl.q_nib[best_m];
+                let qrow = &mut q_buf[j];
+                for p in 0..16usize {
+                    let b = unsafe { *w_bytes.get_unchecked(b_base + p) };
+                    qrow[2 * p] = unsafe { *qmap.get_unchecked((b & 0x0F) as usize) };
+                    qrow[2 * p + 1] = unsafe { *qmap.get_unchecked(((b >> 4) & 0x0F) as usize) };
+                }
+            }
+            // Pack 8 rows' nibbles LSB-first into one i32 word per k in [g*32 .. g*32+32)
+            let k_base = g * 32;
+            for kk in 0..32usize {
+                let word: u32 = (q_buf[0][kk] as u32)
+                    | ((q_buf[1][kk] as u32) << 4)
+                    | ((q_buf[2][kk] as u32) << 8)
+                    | ((q_buf[3][kk] as u32) << 12)
+                    | ((q_buf[4][kk] as u32) << 16)
+                    | ((q_buf[5][kk] as u32) << 20)
+                    | ((q_buf[6][kk] as u32) << 24)
+                    | ((q_buf[7][kk] as u32) << 28);
+                unsafe {
+                    *dst_packed.get_unchecked_mut((k_base + kk) * dst_nw_stride + dst_nw_off + nw) =
+                        word as i32;
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +1069,18 @@ fn load_bf16_linear_nz(
                 if meta.dtype == "BF16" {
                     let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, n_full * k_full) };
                     transpose_2d_par_strided(&src[start..], rn, cn, k_full, dst, rn, 0);
+                } else if meta.dtype == "F8_E4M3" {
+                    let s_name = scale_name_for_weight(name);
+                    store.with_tensor(&s_name, |s_meta, s_bytes| {
+                        let s_rows = s_meta.shape[0];
+                        let s_cols = s_meta.shape[1];
+                        let br = n_full / s_rows;
+                        let bc = k_full / s_cols;
+                        dequant_fp8_e8m0_to_bf16_transposed(
+                            bytes, s_bytes, n_full, k_full, s_cols, br, bc, r0, rn, c0, cn, dst, rn, 0,
+                        );
+                        Ok(())
+                    })?;
                 } else if meta.dtype == "F32" {
                     // Row-parallel zero-alloc sliced F32 -> BF16 + tiled transpose (zero mmap_lock contention!)
                     use rayon::prelude::*;
@@ -803,7 +1162,8 @@ fn load_f32_pair_linear_nd(
     })
 }
 
-/// Load W8A8_DYNAMIC linear (`weight: I8 [N, K]`, `weight_scale: F32 [N, 1]`),
+/// Load W8A8_DYNAMIC linear (`weight: I8 [N, K]` + `weight_scale: F32 [N, 1]`, OR native `1214`
+/// `weight: F8_E4M3 [N, K]` + `scale: F8_E8M0 [N/32, K/32]` converted on-the-fly to per-channel W8A8),
 /// transposed in parallel directly into double-buffered `PinnedBuf`!
 fn load_w8a8_linear(
     store: &SafeTensorsStore,
@@ -815,15 +1175,47 @@ fn load_w8a8_linear(
     let w_name = format!("{prefix}.weight");
     let s_name = format!("{prefix}.weight_scale");
 
-    let (n_full, k_full, r0, rn) = store.with_tensor(&w_name, |meta, _| {
-        if meta.dtype != "I8" || meta.shape.len() != 2 {
-            bail!("{w_name}: expected I8 2D, got {} {:?}", meta.dtype, meta.shape);
+    let (n_full, k_full, r0, rn, is_fp8) = store.with_tensor(&w_name, |meta, _| {
+        if (meta.dtype != "I8" && meta.dtype != "F8_E4M3") || meta.shape.len() != 2 {
+            bail!("{w_name}: expected I8 or F8_E4M3 2D, got {} {:?}", meta.dtype, meta.shape);
         }
         let nf = meta.shape[0];
         let kf = meta.shape[1];
         let (r0, rn) = row_slice.unwrap_or((0, nf));
-        Ok((nf, kf, r0, rn))
+        Ok((nf, kf, r0, rn, meta.dtype == "F8_E4M3"))
     })?;
+
+    if is_fp8 {
+        let fp8_s_name = format!("{prefix}.scale");
+        let (q_i8, q_sc) = store.with_tensor(&w_name, |_wm, w_bytes| {
+            store.with_tensor(&fp8_s_name, |sm, s_bytes| {
+                let s_rows = sm.shape[0];
+                let s_cols = sm.shape[1];
+                let br = n_full / s_rows;
+                let bc = k_full / s_cols;
+                Ok(dequant_fp8_e8m0_to_w8a8(w_bytes, s_bytes, k_full, s_cols, br, bc, r0, rn))
+            })
+        })?;
+        let weight_nz = staging.upload_to_nz_via_pinned::<i8, _>(
+            ctx,
+            &[k_full as i64, rn as i64],
+            DType::I8,
+            DType::I8,
+            rn * k_full,
+            |dst| {
+                transpose_2d_par_into(&q_i8, rn, k_full, dst);
+                Ok(())
+            },
+        )?;
+        let weight_scale = staging.upload_nd_via_pinned::<f32, _>(ctx, &[rn as i64], DType::F32, rn, |dst| {
+            dst.copy_from_slice(&q_sc);
+            Ok(())
+        })?;
+        return Ok(W8A8Linear {
+            weight_nz,
+            weight_scale,
+        });
+    }
 
     let weight_nz = staging.upload_to_nz_via_pinned::<i8, _>(
         ctx,
@@ -856,48 +1248,80 @@ fn load_w8a8_linear(
 }
 
 /// Load fused W8A8 shared_experts (`w1` + `w3` concatenated along N -> `[K=5120, 4608]`, and `w2` `[2304, 5120]`).
+/// Supports both `I8 + weight_scale` (`1017-w4a8`) and `F8_E4M3 + scale` (`1214`).
 fn load_w8a8_shared_experts(
     store: &SafeTensorsStore,
     prefix: &str,
     ctx: &mut DeviceCtx,
     staging: &mut StagingUploader,
 ) -> Result<SharedExpertsWeights> {
-    let (k, n_half) = store.with_tensor(&format!("{prefix}.w1.weight"), |meta, _| {
-        Ok((meta.shape[1], meta.shape[0]))
+    let (k, n_half, is_fp8) = store.with_tensor(&format!("{prefix}.w1.weight"), |meta, _| {
+        Ok((meta.shape[1], meta.shape[0], meta.dtype == "F8_E4M3"))
     })?;
     let n_full = n_half * 2;
-    let w13_nz = staging.upload_to_nz_via_pinned::<i8, _>(
-        ctx,
-        &[k as i64, n_full as i64],
-        DType::I8,
-        DType::I8,
-        k * n_full,
-        |dst| {
-            store.with_tensor(&format!("{prefix}.w1.weight"), |_meta, bytes| {
-                let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
-                transpose_2d_par_strided(src, n_half, k, k, dst, n_full, 0);
-                Ok(())
-            })?;
-            store.with_tensor(&format!("{prefix}.w3.weight"), |_meta, bytes| {
-                let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
-                transpose_2d_par_strided(src, n_half, k, k, dst, n_full, n_half);
-                Ok(())
+    let (w13_nz, w13_scale) = if is_fp8 {
+        let (q1, s1) = store.with_tensor(&format!("{prefix}.w1.weight"), |_wm, wb| {
+            store.with_tensor(&format!("{prefix}.w1.scale"), |sm, sb| {
+                Ok(dequant_fp8_e8m0_to_w8a8(wb, sb, k, sm.shape[1], n_half / sm.shape[0], k / sm.shape[1], 0, n_half))
             })
-        },
-    )?;
-
-    let w13_scale = staging.upload_nd_via_pinned::<f32, _>(ctx, &[n_full as i64], DType::F32, n_full, |dst| {
-        store.with_tensor(&format!("{prefix}.w1.weight_scale"), |m, b| {
-            let s1 = decode_f32_slice(m, b)?;
-            dst[..n_half].copy_from_slice(&s1[..n_half]);
+        })?;
+        let (q3, s3) = store.with_tensor(&format!("{prefix}.w3.weight"), |_wm, wb| {
+            store.with_tensor(&format!("{prefix}.w3.scale"), |sm, sb| {
+                Ok(dequant_fp8_e8m0_to_w8a8(wb, sb, k, sm.shape[1], n_half / sm.shape[0], k / sm.shape[1], 0, n_half))
+            })
+        })?;
+        let w13_nz = staging.upload_to_nz_via_pinned::<i8, _>(
+            ctx,
+            &[k as i64, n_full as i64],
+            DType::I8,
+            DType::I8,
+            k * n_full,
+            |dst| {
+                transpose_2d_par_strided(&q1, n_half, k, k, dst, n_full, 0);
+                transpose_2d_par_strided(&q3, n_half, k, k, dst, n_full, n_half);
+                Ok(())
+            },
+        )?;
+        let w13_scale = staging.upload_nd_via_pinned::<f32, _>(ctx, &[n_full as i64], DType::F32, n_full, |dst| {
+            dst[..n_half].copy_from_slice(&s1);
+            dst[n_half..].copy_from_slice(&s3);
             Ok(())
         })?;
-        store.with_tensor(&format!("{prefix}.w3.weight_scale"), |m, b| {
-            let s3 = decode_f32_slice(m, b)?;
-            dst[n_half..].copy_from_slice(&s3[..n_half]);
-            Ok(())
-        })
-    })?;
+        (w13_nz, w13_scale)
+    } else {
+        let w13_nz = staging.upload_to_nz_via_pinned::<i8, _>(
+            ctx,
+            &[k as i64, n_full as i64],
+            DType::I8,
+            DType::I8,
+            k * n_full,
+            |dst| {
+                store.with_tensor(&format!("{prefix}.w1.weight"), |_meta, bytes| {
+                    let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
+                    transpose_2d_par_strided(src, n_half, k, k, dst, n_full, 0);
+                    Ok(())
+                })?;
+                store.with_tensor(&format!("{prefix}.w3.weight"), |_meta, bytes| {
+                    let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, n_half * k) };
+                    transpose_2d_par_strided(src, n_half, k, k, dst, n_full, n_half);
+                    Ok(())
+                })
+            },
+        )?;
+        let w13_scale = staging.upload_nd_via_pinned::<f32, _>(ctx, &[n_full as i64], DType::F32, n_full, |dst| {
+            store.with_tensor(&format!("{prefix}.w1.weight_scale"), |m, b| {
+                let s1 = decode_f32_slice(m, b)?;
+                dst[..n_half].copy_from_slice(&s1[..n_half]);
+                Ok(())
+            })?;
+            store.with_tensor(&format!("{prefix}.w3.weight_scale"), |m, b| {
+                let s3 = decode_f32_slice(m, b)?;
+                dst[n_half..].copy_from_slice(&s3[..n_half]);
+                Ok(())
+            })
+        })?;
+        (w13_nz, w13_scale)
+    };
 
     let w2 = load_w8a8_linear(store, &format!("{prefix}.w2"), ctx, staging, None)?;
 
@@ -910,8 +1334,9 @@ fn load_w8a8_shared_experts(
     })
 }
 
-/// Reusable per-rank ALL-PINNED host scratch buffer shared across BOTH 40-layer W4A8 routed
-/// experts AND 3-layer BF16 DSpark routed experts (one allocation + one free, 100% async DMA!).
+/// Reusable per-rank ALL-PINNED host scratch buffer shared across BOTH 40-layer routed experts
+/// (`1017-w4a8` W4A8 or `1214` W4A16Group32) AND 3-layer BF16 DSpark routed experts
+/// (one allocation + one free, 100% async DMA!).
 struct RoutedHostScratch {
     device_id: i32,
     w13_raw: PinnedBuf<u8>,
@@ -920,6 +1345,8 @@ struct RoutedHostScratch {
     w2_raw: PinnedBuf<u8>,
     w2_scale: PinnedBuf<i64>,
     w2_bias: PinnedBuf<f32>,
+    w13_scale_g32: Option<PinnedBuf<u16>>,
+    w2_scale_g32: Option<PinnedBuf<u16>>,
     done_ev: AclrtEvent,
     in_flight: bool,
 }
@@ -932,22 +1359,35 @@ impl RoutedHostScratch {
         inter_size: usize,
         min_w13_bytes: usize,
         min_w2_bytes: usize,
+        is_w4a16: bool,
     ) -> Result<Self> {
         let n13_packed = inter_size;
         let n13_full = 2 * inter_size;
         let n2_packed = hidden_size / 2;
         let w13_bytes = (n_local * hidden_size * n13_packed).max(min_w13_bytes);
         let w2_bytes = (n_local * inter_size * n2_packed).max(min_w2_bytes);
+        let (w13_sc_len, w2_sc_len, w13_scale_g32, w2_scale_g32) = if is_w4a16 {
+            (
+                1,
+                1,
+                Some(PinnedBuf::alloc_uninit(n_local * (hidden_size / 32) * n13_full)?),
+                Some(PinnedBuf::alloc_uninit(n_local * (inter_size / 32) * hidden_size)?),
+            )
+        } else {
+            (n_local * n13_full, n_local * hidden_size, None, None)
+        };
         let mut done_ev: AclrtEvent = ptr::null_mut();
         check_acl(unsafe { aclrtCreateEvent(&mut done_ev) }, "aclrtCreateEvent(routed)")?;
         Ok(Self {
             device_id,
             w13_raw: PinnedBuf::alloc_uninit(w13_bytes)?,
-            w13_scale: PinnedBuf::alloc_uninit(n_local * n13_full)?,
-            w13_bias: PinnedBuf::alloc_uninit(n_local * n13_full)?,
+            w13_scale: PinnedBuf::alloc_uninit(w13_sc_len)?,
+            w13_bias: PinnedBuf::alloc_uninit(w13_sc_len)?,
             w2_raw: PinnedBuf::alloc_uninit(w2_bytes)?,
-            w2_scale: PinnedBuf::alloc_uninit(n_local * hidden_size)?,
-            w2_bias: PinnedBuf::alloc_uninit(n_local * hidden_size)?,
+            w2_scale: PinnedBuf::alloc_uninit(w2_sc_len)?,
+            w2_bias: PinnedBuf::alloc_uninit(w2_sc_len)?,
+            w13_scale_g32,
+            w2_scale_g32,
             done_ev,
             in_flight: false,
         })
@@ -963,6 +1403,18 @@ impl RoutedHostScratch {
     fn w2_i8(&self, n_elems: usize) -> &[i8] {
         assert!(n_elems <= self.w2_raw.len());
         unsafe { std::slice::from_raw_parts(self.w2_raw.as_slice().as_ptr() as *const i8, n_elems) }
+    }
+
+    #[inline]
+    fn w13_i32(&self, n_elems: usize) -> &[i32] {
+        assert!(n_elems * 4 <= self.w13_raw.len());
+        unsafe { std::slice::from_raw_parts(self.w13_raw.as_slice().as_ptr() as *const i32, n_elems) }
+    }
+
+    #[inline]
+    fn w2_i32(&self, n_elems: usize) -> &[i32] {
+        assert!(n_elems * 4 <= self.w2_raw.len());
+        unsafe { std::slice::from_raw_parts(self.w2_raw.as_slice().as_ptr() as *const i32, n_elems) }
     }
 
     #[inline]
@@ -1182,6 +1634,174 @@ fn load_w4a8_routed_experts(
     })
 }
 
+/// Load `n_local` native `1214` MXFP4 (`E2M1` + `F8_E8M0` group-32) routed experts for one layer onto one NPU,
+/// repacking in parallel on CPU directly into pinned MSE-optimal Group-32 `INT4Pack` (`I32` ND) + `BF16` scales
+/// for `aclnnGroupedMatmulV5` (zero `FormatCast`, 100% async ping-pong DMA!).
+#[allow(clippy::too_many_arguments)]
+fn load_w4a16_g32_routed_experts(
+    store: &SafeTensorsStore,
+    shards: &std::collections::HashMap<String, std::sync::Arc<MmapShard>>,
+    layer_prefix: &str,
+    e_start: usize,
+    n_local: usize,
+    hidden_size: usize,
+    inter_size: usize,
+    ctx: &mut DeviceCtx,
+    scratch: &mut RoutedHostScratch,
+) -> Result<W4A16GroupExperts> {
+    use rayon::prelude::*;
+
+    let n13_full = 2 * inter_size;
+    let n13_words = n13_full / 8;
+    let n13_half_words = inter_size / 8;
+    let n2_words = hidden_size / 8;
+    let g13 = hidden_size / 32;
+    let g2 = inter_size / 32;
+
+    let w13_w_stride = hidden_size * n13_words;
+    let w13_s_stride = g13 * n13_full;
+    let w2_w_stride = inter_size * n2_words;
+    let w2_s_stride = g2 * hidden_size;
+
+    let get_tensor = |name: &str| -> Result<(&TensorMeta, &[u8])> {
+        let fname = store.shard_file_of(name)?;
+        let sh = shards
+            .get(fname)
+            .ok_or_else(|| anyhow::anyhow!("Shard '{fname}' missing from snapshot"))?;
+        sh.get_bytes(name)
+    };
+
+    scratch.sync_if_needed()?;
+
+    let w13_total_words = n_local * w13_w_stride;
+    let w2_total_words = n_local * w2_w_stride;
+    let w13_total_scales = n_local * w13_s_stride;
+    let w2_total_scales = n_local * w2_s_stride;
+    let w13_words_slice = unsafe {
+        std::slice::from_raw_parts_mut(scratch.w13_raw.as_mut_slice().as_mut_ptr() as *mut i32, w13_total_words)
+    };
+    let w2_words_slice = unsafe {
+        std::slice::from_raw_parts_mut(scratch.w2_raw.as_mut_slice().as_mut_ptr() as *mut i32, w2_total_words)
+    };
+    let w13_scale_slice = &mut scratch
+        .w13_scale_g32
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("RoutedHostScratch missing w13_scale_g32"))?
+        .as_mut_slice()[..w13_total_scales];
+    let w2_scale_slice = &mut scratch
+        .w2_scale_g32
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("RoutedHostScratch missing w2_scale_g32"))?
+        .as_mut_slice()[..w2_total_scales];
+
+    w13_words_slice
+        .par_chunks_exact_mut(w13_w_stride)
+        .zip(w13_scale_slice.par_chunks_exact_mut(w13_s_stride))
+        .zip(w2_words_slice.par_chunks_exact_mut(w2_w_stride))
+        .zip(w2_scale_slice.par_chunks_exact_mut(w2_s_stride))
+        .enumerate()
+        .try_for_each(|(local_e, (((dst_w13, dst_s13), dst_w2), dst_s2))| -> Result<()> {
+            let e = e_start + local_e;
+            let base = format!("{layer_prefix}.ffn.experts.{e}");
+
+            let (m1, b1) = get_tensor(&format!("{base}.w1.weight"))?;
+            let (ms1, bs1) = get_tensor(&format!("{base}.w1.scale"))?;
+            if m1.dtype != "I8" || m1.shape != [inter_size, hidden_size / 2] || ms1.shape != [inter_size, g13] {
+                bail!("{base}.w1 unexpected: {} {:?} scale={:?}", m1.dtype, m1.shape, ms1.shape);
+            }
+            repack_mxfp4_to_int4_g32_transposed(
+                b1,
+                bs1,
+                inter_size,
+                hidden_size,
+                dst_w13,
+                n13_words,
+                0,
+                dst_s13,
+                n13_full,
+                0,
+            );
+
+            let (m3, b3) = get_tensor(&format!("{base}.w3.weight"))?;
+            let (ms3, bs3) = get_tensor(&format!("{base}.w3.scale"))?;
+            if m3.dtype != "I8" || m3.shape != [inter_size, hidden_size / 2] || ms3.shape != [inter_size, g13] {
+                bail!("{base}.w3 unexpected: {} {:?} scale={:?}", m3.dtype, m3.shape, ms3.shape);
+            }
+            repack_mxfp4_to_int4_g32_transposed(
+                b3,
+                bs3,
+                inter_size,
+                hidden_size,
+                dst_w13,
+                n13_words,
+                n13_half_words,
+                dst_s13,
+                n13_full,
+                inter_size,
+            );
+
+            let (m2, b2) = get_tensor(&format!("{base}.w2.weight"))?;
+            let (ms2, bs2) = get_tensor(&format!("{base}.w2.scale"))?;
+            if m2.dtype != "I8" || m2.shape != [hidden_size, inter_size / 2] || ms2.shape != [hidden_size, g2] {
+                bail!("{base}.w2 unexpected: {} {:?} scale={:?}", m2.dtype, m2.shape, ms2.shape);
+            }
+            repack_mxfp4_to_int4_g32_transposed(
+                b2,
+                bs2,
+                hidden_size,
+                inter_size,
+                dst_w2,
+                n2_words,
+                0,
+                dst_s2,
+                hidden_size,
+                0,
+            );
+            Ok(())
+        })?;
+
+    let w13_packed = Tensor::empty(
+        ctx.device_id,
+        &[n_local as i64, hidden_size as i64, n13_words as i64],
+        DType::I32,
+    )?;
+    w13_packed.buf.copy_from_host_async(scratch.w13_i32(w13_total_words), ctx.stream)?;
+    let w13_scale = Tensor::empty(
+        ctx.device_id,
+        &[n_local as i64, g13 as i64, n13_full as i64],
+        DType::BF16,
+    )?;
+    w13_scale.buf.copy_from_host_async(
+        &scratch.w13_scale_g32.as_ref().unwrap().as_slice()[..w13_total_scales],
+        ctx.stream,
+    )?;
+
+    let w2_packed = Tensor::empty(
+        ctx.device_id,
+        &[n_local as i64, inter_size as i64, n2_words as i64],
+        DType::I32,
+    )?;
+    w2_packed.buf.copy_from_host_async(scratch.w2_i32(w2_total_words), ctx.stream)?;
+    let w2_scale = Tensor::empty(
+        ctx.device_id,
+        &[n_local as i64, g2 as i64, hidden_size as i64],
+        DType::BF16,
+    )?;
+    w2_scale.buf.copy_from_host_async(
+        &scratch.w2_scale_g32.as_ref().unwrap().as_slice()[..w2_total_scales],
+        ctx.stream,
+    )?;
+
+    scratch.mark_in_flight(ctx)?;
+
+    Ok(W4A16GroupExperts {
+        w13_packed,
+        w13_scale,
+        w2_packed,
+        w2_scale,
+    })
+}
+
 fn load_mhc(store: &SafeTensorsStore, prefix: &str, ctx: &DeviceCtx, staging: &mut StagingUploader) -> Result<MhcWeights> {
     Ok(MhcWeights {
         fn_w: load_f32_tensor(store, &format!("{prefix}_fn"), ctx, staging)?,
@@ -1227,6 +1847,33 @@ fn load_wo_a(
                         let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
                         transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
                     }
+                } else if meta.dtype == "F8_E4M3" {
+                    let s_name = scale_name_for_weight(name);
+                    let n_full = meta.shape[0];
+                    store.with_tensor(&s_name, |s_meta, s_bytes| {
+                        let br = n_full / s_meta.shape[0];
+                        let bc = k_group / s_meta.shape[1];
+                        for g in 0..n_local_groups {
+                            let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
+                            dequant_fp8_e8m0_to_bf16_transposed(
+                                bytes,
+                                s_bytes,
+                                n_full,
+                                k_group,
+                                s_meta.shape[1],
+                                br,
+                                bc,
+                                row_start + g * o_lora_rank,
+                                o_lora_rank,
+                                0,
+                                k_group,
+                                dst_g,
+                                o_lora_rank,
+                                0,
+                            );
+                        }
+                        Ok(())
+                    })?;
                 } else {
                     let full = decode_bf16_slice(meta, bytes)?;
                     for g in 0..n_local_groups {
@@ -1283,9 +1930,10 @@ fn load_dspark(
     store: &SafeTensorsStore,
     shards: &std::collections::HashMap<String, std::sync::Arc<crate::safetensors::MmapShard>>,
     cfg: &ModelConfig,
-    global_rank: usize,
+    dspark_ep_rank: usize,
     tp_rank: usize,
     tp_size: usize,
+    dspark_ep_size: usize,
     vocab_start: usize,
     vocab_len: usize,
     ctx: &mut DeviceCtx,
@@ -1293,7 +1941,11 @@ fn load_dspark(
     routed_scratches: &mut [RoutedHostScratch; 2],
 ) -> Result<DsparkWeights> {
     let tc = &cfg.text_config;
-    let embed = load_bf16_1d(store, "mtp.0.embed.weight", ctx, staging)?;
+    let embed = if store.contains("mtp.0.embed.weight") {
+        Some(load_bf16_1d(store, "mtp.0.embed.weight", ctx, staging)?)
+    } else {
+        None
+    };
     let main_proj_nz = load_bf16_linear_nz(store, "mtp.0.main_proj.weight", ctx, staging, None, None)?;
     let main_norm = load_bf16_1d(store, "mtp.0.main_norm.weight", ctx, staging)?;
 
@@ -1307,10 +1959,32 @@ fn load_dspark(
         tc.hidden_size * n_ctx_wkv,
         |dst| {
             for stage in 0..tc.num_nextn_predict_layers {
-                store.with_tensor(&format!("mtp.{stage}.attn.wkv.weight"), |m, b| {
+                let w_name = format!("mtp.{stage}.attn.wkv.weight");
+                store.with_tensor(&w_name, |m, b| {
                     if m.dtype == "BF16" {
                         let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.head_dim * tc.hidden_size) };
                         transpose_2d_par_strided(src, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
+                    } else if m.dtype == "F8_E4M3" {
+                        let s_name = scale_name_for_weight(&w_name);
+                        store.with_tensor(&s_name, |sm, sb| {
+                            dequant_fp8_e8m0_to_bf16_transposed(
+                                b,
+                                sb,
+                                tc.head_dim,
+                                tc.hidden_size,
+                                sm.shape[1],
+                                tc.head_dim / sm.shape[0],
+                                tc.hidden_size / sm.shape[1],
+                                0,
+                                tc.head_dim,
+                                0,
+                                tc.hidden_size,
+                                dst,
+                                n_ctx_wkv,
+                                stage * tc.head_dim,
+                            );
+                            Ok(())
+                        })?;
                     } else {
                         let v = decode_bf16_slice(m, b)?;
                         transpose_2d_par_strided(&v, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
@@ -1327,8 +2001,8 @@ fn load_dspark(
     let q_out_per_tp = (tc.num_attention_heads * tc.head_dim) / tp_size;
     let wo_b_k_per_tp = (tc.o_groups * tc.o_lora_rank) / tp_size;
 
-    let n_local_experts = tc.dspark_n_routed_experts / 8; // 128 / 8 = 16
-    let e_start = global_rank * n_local_experts;
+    let n_local_experts = tc.dspark_n_routed_experts / dspark_ep_size; // e.g. 128 / 8 = 16 (EP8), 128 / 16 = 8 (EP16)
+    let e_start = dspark_ep_rank * n_local_experts;
     let n13_dspark = 2 * tc.moe_intermediate_size;
     let dspark_w13_elems = n_local_experts * tc.hidden_size * n13_dspark;
     let dspark_w2_elems = n_local_experts * tc.moe_intermediate_size * tc.hidden_size;
@@ -1390,20 +2064,64 @@ fn load_dspark(
             DType::BF16,
             tc.hidden_size * n13,
             |dst| {
-                store.with_tensor(&format!("{p}.ffn.shared_experts.w1.weight"), |m, b| {
+                let w1_name = format!("{p}.ffn.shared_experts.w1.weight");
+                store.with_tensor(&w1_name, |m, b| {
                     if m.dtype == "BF16" {
                         let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
                         transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
+                    } else if m.dtype == "F8_E4M3" {
+                        let s_name = scale_name_for_weight(&w1_name);
+                        store.with_tensor(&s_name, |sm, sb| {
+                            dequant_fp8_e8m0_to_bf16_transposed(
+                                b,
+                                sb,
+                                tc.moe_intermediate_size,
+                                tc.hidden_size,
+                                sm.shape[1],
+                                tc.moe_intermediate_size / sm.shape[0],
+                                tc.hidden_size / sm.shape[1],
+                                0,
+                                tc.moe_intermediate_size,
+                                0,
+                                tc.hidden_size,
+                                dst,
+                                n13,
+                                0,
+                            );
+                            Ok(())
+                        })?;
                     } else {
                         let v = decode_bf16_slice(m, b)?;
                         transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
                     }
                     Ok(())
                 })?;
-                store.with_tensor(&format!("{p}.ffn.shared_experts.w3.weight"), |m, b| {
+                let w3_name = format!("{p}.ffn.shared_experts.w3.weight");
+                store.with_tensor(&w3_name, |m, b| {
                     if m.dtype == "BF16" {
                         let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
                         transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
+                    } else if m.dtype == "F8_E4M3" {
+                        let s_name = scale_name_for_weight(&w3_name);
+                        store.with_tensor(&s_name, |sm, sb| {
+                            dequant_fp8_e8m0_to_bf16_transposed(
+                                b,
+                                sb,
+                                tc.moe_intermediate_size,
+                                tc.hidden_size,
+                                sm.shape[1],
+                                tc.moe_intermediate_size / sm.shape[0],
+                                tc.hidden_size / sm.shape[1],
+                                0,
+                                tc.moe_intermediate_size,
+                                0,
+                                tc.hidden_size,
+                                dst,
+                                n13,
+                                tc.moe_intermediate_size,
+                            );
+                            Ok(())
+                        })?;
                     } else {
                         let v = decode_bf16_slice(m, b)?;
                         transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
@@ -1421,72 +2139,93 @@ fn load_dspark(
             None,
         )?;
 
-        // BF16 routed experts (16 local experts) — REUSES ping-pong `routed_scratches` PinnedBuf (zero extra alloc/free!)
+        // DSpark routed experts (16 local experts):
+        // - Native `1214` (`I8` MXFP4 + `.scale`): keep compact Group-32 W4A16 (`aclnnGroupedMatmulV5`), saving 2.27 GiB/card HBM!
+        // - `1017-w4a8` (`BF16`): BF16 NZ via ping-pong `routed_scratches` PinnedBuf.
         let scratch = &mut routed_scratches[stage & 1];
-        scratch.sync_if_needed()?;
-        {
-            use rayon::prelude::*;
-            let w13_stride = tc.hidden_size * n13;
-            let w2_stride = tc.moe_intermediate_size * tc.hidden_size;
-            let w13_buf = unsafe {
-                std::slice::from_raw_parts_mut(scratch.w13_raw.as_mut_slice().as_mut_ptr() as *mut u16, dspark_w13_elems)
-            };
-            let w2_buf = unsafe {
-                std::slice::from_raw_parts_mut(scratch.w2_raw.as_mut_slice().as_mut_ptr() as *mut u16, dspark_w2_elems)
-            };
-            w13_buf
-                .par_chunks_exact_mut(w13_stride)
-                .zip(w2_buf.par_chunks_exact_mut(w2_stride))
-                .enumerate()
-                .try_for_each(|(le, (dst_w13, dst_w2))| -> Result<()> {
-                    let e = e_start + le;
-                    let ep = format!("{p}.ffn.experts.{e}");
-                    let fetch = |name: &str| -> Result<(&TensorMeta, &[u8])> {
-                        let fname = store.shard_file_of(name)?;
-                        shards.get(fname).ok_or_else(|| anyhow::anyhow!("missing shard {fname}"))?.get_bytes(name)
-                    };
-                    let (m1, b1) = fetch(&format!("{ep}.w1.weight"))?;
-                    if m1.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b1.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
-                        transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
-                    } else {
-                        let v = decode_bf16_slice(m1, b1)?;
-                        transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
-                    }
-                    let (m3, b3) = fetch(&format!("{ep}.w3.weight"))?;
-                    if m3.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b3.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
-                        transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
-                    } else {
-                        let v = decode_bf16_slice(m3, b3)?;
-                        transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
-                    }
-                    let (m2, b2) = fetch(&format!("{ep}.w2.weight"))?;
-                    if m2.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b2.as_ptr() as *const u16, tc.hidden_size * tc.moe_intermediate_size) };
-                        transpose_2d_into(src, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
-                    } else {
-                        let v = decode_bf16_slice(m2, b2)?;
-                        transpose_2d_into(&v, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
-                    }
-                    Ok(())
-                })?;
-        }
-        let experts_w13_nz = staging.upload_to_nz_pinned(
-            ctx,
-            &[n_local_experts as i64, tc.hidden_size as i64, n13 as i64],
-            DType::BF16,
-            DType::BF16,
-            scratch.w13_u16(dspark_w13_elems),
-        )?;
-        let experts_w2_nz = staging.upload_to_nz_pinned(
-            ctx,
-            &[n_local_experts as i64, tc.moe_intermediate_size as i64, tc.hidden_size as i64],
-            DType::BF16,
-            DType::BF16,
-            scratch.w2_u16(dspark_w2_elems),
-        )?;
-        scratch.mark_in_flight(ctx)?;
+        let is_mxfp4_dspark = store.contains(&format!("{p}.ffn.experts.{e_start}.w1.scale"));
+        let routed_experts = if is_mxfp4_dspark {
+            DsparkRoutedExperts::W4A16Group32(load_w4a16_g32_routed_experts(
+                store,
+                shards,
+                &p,
+                e_start,
+                n_local_experts,
+                tc.hidden_size,
+                tc.moe_intermediate_size,
+                ctx,
+                scratch,
+            )?)
+        } else {
+            scratch.sync_if_needed()?;
+            {
+                use rayon::prelude::*;
+                let w13_stride = tc.hidden_size * n13;
+                let w2_stride = tc.moe_intermediate_size * tc.hidden_size;
+                let w13_buf = unsafe {
+                    std::slice::from_raw_parts_mut(scratch.w13_raw.as_mut_slice().as_mut_ptr() as *mut u16, dspark_w13_elems)
+                };
+                let w2_buf = unsafe {
+                    std::slice::from_raw_parts_mut(scratch.w2_raw.as_mut_slice().as_mut_ptr() as *mut u16, dspark_w2_elems)
+                };
+                w13_buf
+                    .par_chunks_exact_mut(w13_stride)
+                    .zip(w2_buf.par_chunks_exact_mut(w2_stride))
+                    .enumerate()
+                    .try_for_each(|(le, (dst_w13, dst_w2))| -> Result<()> {
+                        let e = e_start + le;
+                        let ep = format!("{p}.ffn.experts.{e}");
+                        let fetch = |name: &str| -> Result<(&TensorMeta, &[u8])> {
+                            let fname = store.shard_file_of(name)?;
+                            shards.get(fname).ok_or_else(|| anyhow::anyhow!("missing shard {fname}"))?.get_bytes(name)
+                        };
+                        let (m1, b1) = fetch(&format!("{ep}.w1.weight"))?;
+                        if m1.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b1.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                            transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
+                        } else {
+                            let v = decode_bf16_slice(m1, b1)?;
+                            transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, 0);
+                        }
+                        let (m3, b3) = fetch(&format!("{ep}.w3.weight"))?;
+                        if m3.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b3.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                            transpose_2d_strided_into(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
+                        } else {
+                            let v = decode_bf16_slice(m3, b3)?;
+                            transpose_2d_strided_into(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst_w13, n13, tc.moe_intermediate_size);
+                        }
+                        let (m2, b2) = fetch(&format!("{ep}.w2.weight"))?;
+                        if m2.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b2.as_ptr() as *const u16, tc.hidden_size * tc.moe_intermediate_size) };
+                            transpose_2d_into(src, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
+                        } else {
+                            let v = decode_bf16_slice(m2, b2)?;
+                            transpose_2d_into(&v, tc.hidden_size, tc.moe_intermediate_size, dst_w2);
+                        }
+                        Ok(())
+                    })?;
+            }
+            let experts_w13_nz = staging.upload_to_nz_pinned(
+                ctx,
+                &[n_local_experts as i64, tc.hidden_size as i64, n13 as i64],
+                DType::BF16,
+                DType::BF16,
+                scratch.w13_u16(dspark_w13_elems),
+            )?;
+            let experts_w2_nz = staging.upload_to_nz_pinned(
+                ctx,
+                &[n_local_experts as i64, tc.moe_intermediate_size as i64, tc.hidden_size as i64],
+                DType::BF16,
+                DType::BF16,
+                scratch.w2_u16(dspark_w2_elems),
+            )?;
+            scratch.mark_in_flight(ctx)?;
+            DsparkRoutedExperts::Bf16Nz {
+                w13_nz: experts_w13_nz,
+                w2_nz: experts_w2_nz,
+            }
+        };
 
         layers.push(DsparkLayerWeights {
             hc_attn,
@@ -1506,21 +2245,24 @@ fn load_dspark(
             gate_bias,
             shared_w13_nz,
             shared_w2_nz,
-            experts_w13_nz,
-            experts_w2_nz,
+            routed_experts,
         });
     }
 
     let last = tc.num_nextn_predict_layers - 1;
     let norm = load_bf16_1d(store, &format!("mtp.{last}.norm.weight"), ctx, staging)?;
-    let head_nz = load_bf16_linear_nz(
-        store,
-        &format!("mtp.{last}.head.weight"),
-        ctx,
-        staging,
-        Some((vocab_start, vocab_len)),
-        None,
-    )?;
+    let head_nz = if store.contains(&format!("mtp.{last}.head.weight")) {
+        Some(load_bf16_linear_nz(
+            store,
+            &format!("mtp.{last}.head.weight"),
+            ctx,
+            staging,
+            Some((vocab_start, vocab_len)),
+            None,
+        )?)
+    } else {
+        None
+    };
     let markov_embed = load_bf16_1d(store, &format!("mtp.{last}.markov_head.embed.weight"), ctx, staging)?;
     let markov_head_nz = load_bf16_linear_nz(
         store,
@@ -1559,13 +2301,13 @@ fn load_dspark(
     })
 }
 
-/// Load all weights for one NPU rank (`global_rank` in `0..8`) into its HBM.
-/// Designed to run across 8 parallel OS threads (16 MiB stack each), sharing one zero-copy `SafeTensorsStore`.
+/// Load all weights for one NPU rank (`global_rank` in `0..plan.world_size()`) into its HBM.
+/// Designed to run across `plan.local_npus` parallel OS threads (16 MiB stack each), sharing one zero-copy `SafeTensorsStore`.
 pub fn load_rank_weights(
     store: &SafeTensorsStore,
     cfg: &ModelConfig,
     engram_tables: &EngramTables,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     global_rank: usize,
     load_mtp: bool,
     ctx: &mut DeviceCtx,
@@ -1633,13 +2375,20 @@ pub fn load_rank_weights(
     let q_out_per_tp = (tc.num_attention_heads * tc.head_dim) / tp_size;
     let wo_b_k_per_tp = (tc.o_groups * tc.o_lora_rank) / tp_size;
 
-    let n_local_experts = tc.n_routed_experts / 8; // 384 / 8 = 48
-    let e_start = global_rank * n_local_experts;
+    let ep_size = mode.ep_size();
+    let ep_rank = mode.ep_rank_of(global_rank);
+    let n_local_experts = tc.n_routed_experts / ep_size;
+    let e_start = ep_rank * n_local_experts;
+    let dspark_ep_size = mode.dspark_ep_size();
+    let dspark_ep_rank = mode.dspark_ep_rank_of(global_rank);
 
-    // Ping-pong all-pinned routed host scratches shared across BOTH 40L W4A8 + 3L DSpark BF16!
+    // Detect routed expert checkpoint format: `1017-w4a8` (`weight_scale`) vs native `1214` (`scale` MXFP4)
+    let is_w4a16_routed = !store.contains(&format!("layers.0.ffn.experts.{e_start}.w1.weight_scale"));
+
+    // Ping-pong all-pinned routed host scratches shared across BOTH 40L routed + 3L DSpark BF16!
     let shards_snap = store.snapshot_shards();
-    let (min_w13_bytes, min_w2_bytes) = if load_mtp {
-        let ds_local = tc.dspark_n_routed_experts / 8;
+    let (min_w13_bytes, min_w2_bytes) = if load_mtp && !is_w4a16_routed {
+        let ds_local = tc.dspark_n_routed_experts / dspark_ep_size;
         (
             ds_local * tc.hidden_size * (2 * tc.moe_intermediate_size) * 2,
             ds_local * tc.moe_intermediate_size * tc.hidden_size * 2,
@@ -1649,8 +2398,8 @@ pub fn load_rank_weights(
     };
     let t_rs = std::time::Instant::now();
     let mut routed_scratches = [
-        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes)?,
-        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes)?,
+        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes, is_w4a16_routed)?,
+        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes, is_w4a16_routed)?,
     ];
     if prof {
         eprintln!("[LOAD-PROF r0] 2x RoutedHostScratch::new: {:.2}s", t_rs.elapsed().as_secs_f64());
@@ -1755,23 +2504,84 @@ pub fn load_rank_weights(
             None
         };
 
-        let engram = if role.engram_slot.is_some() {
+        let engram = if let Some(slot) = role.engram_slot {
             let ep = format!("{p}.engram");
-            let wkv_nz = load_bf16_linear_nz(store, &format!("{ep}.wkv.weight"), ctx, &mut staging, None, None)?;
-            let qk_weight_f32 = staging.upload_nd_via_pinned::<f32, _>(
-                ctx,
-                &[tc.hc_mult as i64, tc.hidden_size as i64],
-                DType::F32,
-                tc.hc_mult * tc.hidden_size,
-                |dst| {
-                    let qw = store.with_tensor(&format!("{ep}.q_weight"), |m, b| decode_f32_slice(m, b))?;
-                    let kw = store.with_tensor(&format!("{ep}.k_weight"), |m, b| decode_f32_slice(m, b))?;
-                    for (o, (&a, &b)) in dst.iter_mut().zip(qw.iter().zip(kw.iter())) {
-                        *o = a * b;
-                    }
-                    Ok(())
-                },
-            )?;
+            let wkv_name = format!("{ep}.wkv.weight");
+            let eng_shard = engram_tables.shard(slot);
+            let (wkv_nz, qk_weight_f32) = if eng_shard.tensors.contains_key(&wkv_name) {
+                // Native `1214`: read directly from already-mmapped `engram_tables.shard(slot)` (avoids 2nd 94.5 GiB mmap!)
+                let (m_wkv, b_wkv) = eng_shard.get_bytes(&wkv_name)?;
+                let (n_full, k_full) = (m_wkv.shape[0], m_wkv.shape[1]);
+                let wkv_nz = staging.upload_to_nz_via_pinned::<u16, _>(
+                    ctx,
+                    &[k_full as i64, n_full as i64],
+                    DType::BF16,
+                    DType::BF16,
+                    n_full * k_full,
+                    |dst| {
+                        if m_wkv.dtype == "F8_E4M3" {
+                            let (ms, bs) = eng_shard.get_bytes(&format!("{ep}.wkv.scale"))?;
+                            dequant_fp8_e8m0_to_bf16_transposed(
+                                b_wkv,
+                                bs,
+                                n_full,
+                                k_full,
+                                ms.shape[1],
+                                n_full / ms.shape[0],
+                                k_full / ms.shape[1],
+                                0,
+                                n_full,
+                                0,
+                                k_full,
+                                dst,
+                                n_full,
+                                0,
+                            );
+                        } else if m_wkv.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b_wkv.as_ptr() as *const u16, n_full * k_full) };
+                            transpose_2d_par_strided(src, n_full, k_full, k_full, dst, n_full, 0);
+                        } else {
+                            let v = decode_bf16_slice(m_wkv, b_wkv)?;
+                            transpose_2d_par_strided(&v, n_full, k_full, k_full, dst, n_full, 0);
+                        }
+                        Ok(())
+                    },
+                )?;
+                let qk_weight_f32 = staging.upload_nd_via_pinned::<f32, _>(
+                    ctx,
+                    &[tc.hc_mult as i64, tc.hidden_size as i64],
+                    DType::F32,
+                    tc.hc_mult * tc.hidden_size,
+                    |dst| {
+                        let (mq, bq) = eng_shard.get_bytes(&format!("{ep}.q_weight"))?;
+                        let (mk, bk) = eng_shard.get_bytes(&format!("{ep}.k_weight"))?;
+                        let qw = decode_f32_slice(mq, bq)?;
+                        let kw = decode_f32_slice(mk, bk)?;
+                        for (o, (&a, &b)) in dst.iter_mut().zip(qw.iter().zip(kw.iter())) {
+                            *o = a * b;
+                        }
+                        Ok(())
+                    },
+                )?;
+                (wkv_nz, qk_weight_f32)
+            } else {
+                let wkv_nz = load_bf16_linear_nz(store, &wkv_name, ctx, &mut staging, None, None)?;
+                let qk_weight_f32 = staging.upload_nd_via_pinned::<f32, _>(
+                    ctx,
+                    &[tc.hc_mult as i64, tc.hidden_size as i64],
+                    DType::F32,
+                    tc.hc_mult * tc.hidden_size,
+                    |dst| {
+                        let qw = store.with_tensor(&format!("{ep}.q_weight"), |m, b| decode_f32_slice(m, b))?;
+                        let kw = store.with_tensor(&format!("{ep}.k_weight"), |m, b| decode_f32_slice(m, b))?;
+                        for (o, (&a, &b)) in dst.iter_mut().zip(qw.iter().zip(kw.iter())) {
+                            *o = a * b;
+                        }
+                        Ok(())
+                    },
+                )?;
+                (wkv_nz, qk_weight_f32)
+            };
             Some(EngramLayerWeights {
                 wkv_nz,
                 qk_weight_f32,
@@ -1785,19 +2595,38 @@ pub fn load_rank_weights(
         let shared_experts = load_w8a8_shared_experts(store, &format!("{p}.ffn.shared_experts"), ctx, &mut staging)?;
         t_non_routed += t_l0.elapsed().as_secs_f64();
         let t_r0 = std::time::Instant::now();
-        let routed_experts = load_w4a8_routed_experts(
-            store,
-            &shards_snap,
-            i,
-            e_start,
-            n_local_experts,
-            tc.hidden_size,
-            tc.moe_intermediate_size,
-            ctx,
-            &mut staging,
-            &mut routed_scratches[i & 1],
-        )
-        .with_context(|| format!("rank {global_rank} layer {i} routed_experts"))?;
+        let routed_experts = if is_w4a16_routed {
+            RoutedExpertsWeights::W4A16Group32(
+                load_w4a16_g32_routed_experts(
+                    store,
+                    &shards_snap,
+                    &p,
+                    e_start,
+                    n_local_experts,
+                    tc.hidden_size,
+                    tc.moe_intermediate_size,
+                    ctx,
+                    &mut routed_scratches[i & 1],
+                )
+                .with_context(|| format!("rank {global_rank} layer {i} routed_experts(w4a16_g32)"))?,
+            )
+        } else {
+            RoutedExpertsWeights::W4A8(
+                load_w4a8_routed_experts(
+                    store,
+                    &shards_snap,
+                    i,
+                    e_start,
+                    n_local_experts,
+                    tc.hidden_size,
+                    tc.moe_intermediate_size,
+                    ctx,
+                    &mut staging,
+                    &mut routed_scratches[i & 1],
+                )
+                .with_context(|| format!("rank {global_rank} layer {i} routed_experts(w4a8)"))?,
+            )
+        };
         t_routed += t_r0.elapsed().as_secs_f64();
         if prof && (i == 0 || i == 1 || i == 2 || i == 14) {
             eprintln!(
@@ -1849,9 +2678,10 @@ pub fn load_rank_weights(
             store,
             &shards_snap,
             cfg,
-            global_rank,
+            dspark_ep_rank,
             tp_rank,
             tp_size,
+            dspark_ep_size,
             vocab_shard_start,
             vocab_shard_len,
             ctx,
@@ -1892,7 +2722,131 @@ pub fn load_rank_weights(
         vocab_shard_len,
         quarot_t,
         quarot_uniform: engram_tables.quarot_uniform,
+        quarot_is_identity: engram_tables.quarot_is_identity,
         layers,
         dspark,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fp8_e8m0_block32_dequant_transposed() {
+        // 32x64 matrix with two E8M0 scale blocks along K (scale=2^0=1.0 and scale=2^-2=0.25)
+        let n = 32usize;
+        let k = 64usize;
+        let fp8 = fp8_e4m3_lut();
+        let mut w = vec![0u8; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                // Avoid NaN 0x7F/0xFF; mix positive & negative finite FP8_E4M3 bytes
+                let b = ((r * 7 + c * 3) & 0x7E) as u8 | if (r + c) & 1 == 1 { 0x80 } else { 0 };
+                w[r * k + c] = b;
+            }
+        }
+        let s = [127u8, 125u8]; // [1, 2] -> 1.0, 0.25
+        let mut dst = vec![0u16; k * n];
+        dequant_fp8_e8m0_to_bf16_transposed(&w, &s, n, k, 2, 32, 32, 0, n, 0, k, &mut dst, n, 0);
+        for r in 0..n {
+            for c in 0..k {
+                let sc = if c < 32 { 1.0f32 } else { 0.25f32 };
+                let exp = bf16::from_f32(fp8[w[r * k + c] as usize] * sc).to_bits();
+                assert_eq!(dst[c * n + r], exp, "mismatch at ({r},{c})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_mxfp4_bf16_and_g32_int4_packer_accuracy() {
+        // 16 rows x 64 cols (2 groups of 32 along K)
+        let n = 16usize;
+        let k = 64usize;
+        let mut w = vec![0u8; n * (k / 2)];
+        let mut s = vec![0u8; n * (k / 32)];
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_u8 = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        };
+        for b in &mut w {
+            *b = next_u8();
+        }
+        for (i, sb) in s.iter_mut().enumerate() {
+            // Test wide E8M0 exponent range including tiny scales (2^-20) that would underflow FP16!
+            *sb = if i % 2 == 0 { 121 } else { 107 };
+        }
+
+        // 1. Exact BF16 dequant check
+        let mut bf16_t = vec![0u16; k * n];
+        dequant_mxfp4_to_bf16_transposed(&w, &s, n, k, &mut bf16_t, n, 0);
+        let e8m0 = e8m0_lut();
+        let mut ref_vals = vec![0.0f32; k * n];
+        for r in 0..n {
+            for g in 0..(k / 32) {
+                let sc = e8m0[s[r * (k / 32) + g] as usize];
+                for j in 0..16usize {
+                    let b = w[r * (k / 2) + g * 16 + j];
+                    let v0 = FP4_E2M1_TABLE[(b & 0x0F) as usize] * sc;
+                    let v1 = FP4_E2M1_TABLE[((b >> 4) & 0x0F) as usize] * sc;
+                    let k0 = g * 32 + 2 * j;
+                    let k1 = k0 + 1;
+                    ref_vals[k0 * n + r] = v0;
+                    ref_vals[k1 * n + r] = v1;
+                    assert_eq!(bf16_t[k0 * n + r], bf16::from_f32(v0).to_bits());
+                    assert_eq!(bf16_t[k1 * n + r], bf16::from_f32(v1).to_bits());
+                }
+            }
+        }
+
+        // 2. MSE-optimal Group-32 INT4 packer check (unpack LSB-first signed INT4 * BF16 scale)
+        let mut packed = vec![0i32; k * (n / 8)];
+        let mut scales = vec![0u16; (k / 32) * n];
+        repack_mxfp4_to_int4_g32_transposed(&w, &s, n, k, &mut packed, n / 8, 0, &mut scales, n, 0);
+
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut nq = 0.0f64;
+        for kk in 0..k {
+            let g = kk / 32;
+            for r in 0..n {
+                let word = packed[kk * (n / 8) + (r / 8)] as u32;
+                let nib = ((word >> ((r % 8) * 4)) & 0x0F) as i32;
+                let q_signed = if nib >= 8 { nib - 16 } else { nib };
+                assert!((-7..=7).contains(&q_signed));
+                let sc = bf16::from_bits(scales[g * n + r]).to_f32();
+                let recon = (q_signed as f32) * sc;
+                let rv = ref_vals[kk * n + r] as f64;
+                let qv = recon as f64;
+                dot += rv * qv;
+                nr += rv * rv;
+                nq += qv * qv;
+            }
+        }
+        let cos = dot / (nr.sqrt() * nq.sqrt());
+        assert!(cos > 0.996, "expected G32 INT4 cosine > 0.996 on uniform MXFP4, got {cos}");
+
+        // 3. Exact (zero-error) recovery whenever group magnitudes <= 3.0 (cs = 0.5 represents {0,0.5,1,1.5,2,3} exactly!)
+        let mut w_small = w.clone();
+        for b in &mut w_small {
+            let lo = (*b & 0x0F).min(5) | (*b & 0x08);
+            let hi = (((*b >> 4) & 0x07).min(5)) | (((*b >> 4) & 0x08));
+            *b = (lo & 0x0F) | ((hi & 0x0F) << 4);
+        }
+        repack_mxfp4_to_int4_g32_transposed(&w_small, &s, n, k, &mut packed, n / 8, 0, &mut scales, n, 0);
+        for kk in 0..k {
+            let g = kk / 32;
+            for r in 0..n {
+                let b = w_small[r * (k / 2) + kk / 2];
+                let nib_in = if kk % 2 == 0 { b & 0x0F } else { (b >> 4) & 0x0F };
+                let exp = FP4_E2M1_TABLE[nib_in as usize] * e8m0[s[r * (k / 32) + g] as usize];
+                let word = packed[kk * (n / 8) + (r / 8)] as u32;
+                let nib = ((word >> ((r % 8) * 4)) & 0x0F) as i32;
+                let q_signed = if nib >= 8 { nib - 16 } else { nib };
+                let got = (q_signed as f32) * bf16::from_bits(scales[g * n + r]).to_f32();
+                assert!((got - exp).abs() <= exp.abs() * 1e-2 + 1e-12, "exact<=3 mismatch: got={got} exp={exp}");
+            }
+        }
+    }
 }

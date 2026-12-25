@@ -1,0 +1,17 @@
+operator:
+  name: MxFp4GemvFused
+  category: Contraction
+  difficulty: L4
+  description: 直读 HBM 的 OCP MXFP4 融合 GEMV + ClampedReLU2 / Alpha 累加算子 (T <= 8)
+  formula: "y = x @ dequant_mxfp4(w_u8, scale_u8).T; mode==1: clamped_relu2(y, param); mode==2: out += alpha * y"
+  shape_support: "x: [T, K], w_u8: [N, K/2], scale_u8: [N, K/32], out: [T, N], 1 <= T <= 8, K % 32 == 0"
+  inputs:
+  - {name: x_bf16, shape: "[T, K]", dtype: [bfloat16]}
+  - {name: w_u8, shape: "[N, K/2]", dtype: [uint8]}
+  - {name: scale_u8, shape: "[N, K/32]", dtype: [uint8]}
+  - {name: alpha_f32, shape: "[T]", dtype: [float32], optional: true}
+  outputs:
+  - {name: out_bf16, shape: "[T, N]", dtype: [bfloat16]}
+  attrs:
+  - {name: mode, type: int, default: 0, description: "0=plain, 1=clamped_relu2, 2=alpha_accum"}
+  - {name: param, type: float, default: 16.0, description: "clamped_relu2 clamp_scale"}

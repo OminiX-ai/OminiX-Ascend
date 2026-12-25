@@ -1,0 +1,48 @@
+[package]
+name = "mistral5-ascend"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Mistral 5 Flash (NemoChonk-Flash-422B-A24B) inference engine for Huawei Ascend 8x/16x 910B (direct CANN 9.3 ACLNN + HCCL + AscendC AIV, zero Python)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ominix-aiv-kernels = { path = "../../ominix-aiv-kernels/rust" }
+libc = "0.2"
+half = { version = "2", features = ["bytemuck", "num-traits"] }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1.10"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+regex = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+async-stream = "0.3"
+uuid = { version = "1", features = ["v4"] }
+clap = { version = "4", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+lmkdn = { path = "../../LMKDN" }
+
+[[bin]]
+name = "mistral5-kernel-smoke"
+path = "src/bin/kernel_smoke.rs"
+
+[[bin]]
+name = "mistral5-parity-check"
+path = "src/bin/parity_check.rs"
+
+[[bin]]
+name = "mistral5-e2e-smoke"
+path = "src/bin/e2e_smoke.rs"
+
+[[bin]]
+name = "mistral5-ascend-serve"
+path = "src/bin/mistral5_ascend_serve.rs"
+
+[[bin]]
+name = "mistral5-bench"
+path = "src/bin/bench_client.rs"

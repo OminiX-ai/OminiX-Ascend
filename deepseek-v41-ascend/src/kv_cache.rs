@@ -1,6 +1,9 @@
 use crate::cann::{DType, DeviceCtx, Tensor};
 use crate::config::TextConfig;
+use crate::kdn_bridge::AscendChunkBlocks;
 use anyhow::{bail, Result};
+use lmkdn::addressing::{ChunkId, KvDirectoryEntry};
+use lmkdn::dsv41::DSV41_DEFAULT_BLOCK_TOKENS;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -140,6 +143,16 @@ struct PinnedPrefix {
     seq: u64,
 }
 
+#[derive(Clone, Debug)]
+struct KdnResidentEntry {
+    chunk_id: ChunkId,
+    apc_hash: u64,
+    blocks: AscendChunkBlocks,
+    prefix_tokens: usize,
+    wire_bytes: u64,
+    last_hit_unix_ms: u64,
+}
+
 pub struct PrefixBlockManager {
     pub block_size: usize, // 128
     pub total_blocks: usize,
@@ -151,6 +164,10 @@ pub struct PrefixBlockManager {
     free_c2_count: usize,
     /// Content hash of a 256-token APC chunk -> `(swa_b0, swa_b1, c2_b)`
     apc_map: HashMap<u64, (i32, i32, i32)>,
+    /// Canonical `LMKDN` `ChunkId` -> resident physical block triple & directory metadata
+    kdn_map: HashMap<ChunkId, KdnResidentEntry>,
+    /// Reverse lookup from `apc_map` hash -> canonical `ChunkId` (for coherent eviction)
+    apc_to_kdn: HashMap<u64, ChunkId>,
     /// Active OASP KV-pinned prefixes (`ctx_id` -> pinned block tables + TTL)
     pins: HashMap<String, PinnedPrefix>,
     /// FIFO pin insertion/renewal queue `(ctx_id, seq)` for fast oldest-first eviction/expiry
@@ -187,6 +204,8 @@ impl PrefixBlockManager {
             c2_free,
             free_c2_count: usable,
             apc_map: HashMap::new(),
+            kdn_map: HashMap::new(),
+            apc_to_kdn: HashMap::new(),
             pins: HashMap::new(),
             pin_order: VecDeque::new(),
             pin_seq: 0,
@@ -416,6 +435,9 @@ impl PrefixBlockManager {
                 self.c2_blocks[c2 as usize].hash = None;
             }
         }
+        if let Some(cid) = self.apc_to_kdn.remove(&h) {
+            self.kdn_map.remove(&cid);
+        }
     }
 
     pub fn alloc_swa_block(&mut self) -> Result<i32> {
@@ -509,6 +531,277 @@ impl PrefixBlockManager {
             self.c2_blocks[c2 as usize].hash = Some(hash);
             self.apc_map.insert(hash, (b0, b1, c2));
         }
+    }
+
+    /// Seal a 256-token APC chunk and also index it under its canonical `LMKDN` `ChunkId`
+    /// so it is immediately discoverable via `/v1/oasp/kv/directory` and `/v1/oasp/kv/export`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_256_chunk_with_kdn(
+        &mut self,
+        b0: i32,
+        b1: i32,
+        c2: i32,
+        hash: u64,
+        chunk_id: ChunkId,
+        prefix_tokens: usize,
+        now_ms: u64,
+    ) {
+        self.seal_256_chunk(b0, b1, c2, hash);
+        if let Some(&(sb0, sb1, sc2)) = self.apc_map.get(&hash) {
+            let entry = KdnResidentEntry {
+                chunk_id,
+                apc_hash: hash,
+                blocks: AscendChunkBlocks {
+                    swa_b0: sb0,
+                    swa_b1: sb1,
+                    c2_b: sc2,
+                },
+                prefix_tokens,
+                // Approximate canonical ElideSwaTailLossless wire footprint (~890 B/tok)
+                wire_bytes: (DSV41_DEFAULT_BLOCK_TOKENS * 890) as u64,
+                last_hit_unix_ms: now_ms,
+            };
+            self.apc_to_kdn.insert(hash, chunk_id);
+            self.kdn_map.insert(chunk_id, entry);
+        }
+    }
+
+    /// Read-only resolution of contiguous resident 256-token APC blocks for `prompt_tokens`
+    /// (zero state mutation, zero metric inflation).
+    pub fn resolve_prefix_blocks(
+        &self,
+        prompt_tokens: &[i32],
+    ) -> Vec<(usize, u64, AscendChunkBlocks)> {
+        let max_chunks = prompt_tokens.len() / 256;
+        let mut parent = 0u64;
+        let mut out = Vec::with_capacity(max_chunks);
+        for c in 0..max_chunks {
+            let chunk = &prompt_tokens[c * 256..(c + 1) * 256];
+            let h = Self::hash_256(parent, chunk);
+            if let Some(&(b0, b1, c2)) = self.apc_map.get(&h) {
+                out.push((
+                    c,
+                    h,
+                    AscendChunkBlocks {
+                        swa_b0: b0,
+                        swa_b1: b1,
+                        c2_b: c2,
+                    },
+                ));
+                parent = h;
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Look up resident physical KV blocks for a canonical `LMKDN` `ChunkId`.
+    pub fn lookup_kdn_chunk(&self, chunk_id: &ChunkId) -> Option<(AscendChunkBlocks, usize)> {
+        self.kdn_map
+            .get(chunk_id)
+            .map(|e| (e.blocks, e.prefix_tokens))
+    }
+
+    /// Allocate (or reuse if already cached) physical `(swa_b0, swa_b1, c2_b)` blocks for an
+    /// incoming `LMKDN001` chunk, seal it into BOTH `apc_map` (so subsequent requests get an
+    /// immediate prefix hit when `apc_hash` matches `hash_256`) and `kdn_map`, and leave its
+    /// active `ref_count == 0` in the warm APC pool.
+    ///
+    /// Returns `(blocks, newly_allocated)` where `newly_allocated == false` indicates dedup hit.
+    pub fn allocate_and_seal_kdn_chunk(
+        &mut self,
+        chunk_id: ChunkId,
+        apc_hash: Option<u64>,
+        prefix_tokens: usize,
+        wire_bytes: u64,
+        now_ms: u64,
+    ) -> Result<(AscendChunkBlocks, bool)> {
+        if let Some(existing) = self.kdn_map.get_mut(&chunk_id) {
+            existing.last_hit_unix_ms = now_ms;
+            if wire_bytes > 0 {
+                existing.wire_bytes = wire_bytes;
+            }
+            return Ok((existing.blocks, false));
+        }
+        let hash = apc_hash.unwrap_or_else(|| chunk_id.fast_u64() ^ 0x4b44_4e31_0000_0001u64);
+        if let Some(&(b0, b1, c2)) = self.apc_map.get(&hash) {
+            let blocks = AscendChunkBlocks {
+                swa_b0: b0,
+                swa_b1: b1,
+                c2_b: c2,
+            };
+            self.apc_to_kdn.insert(hash, chunk_id);
+            self.kdn_map.insert(
+                chunk_id,
+                KdnResidentEntry {
+                    chunk_id,
+                    apc_hash: hash,
+                    blocks,
+                    prefix_tokens,
+                    wire_bytes,
+                    last_hit_unix_ms: now_ms,
+                },
+            );
+            return Ok((blocks, false));
+        }
+
+        let b0 = loop {
+            match self.alloc_swa_block() {
+                Ok(b) => break b,
+                Err(e) => {
+                    if !self.evict_oldest_pin() {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let b1 = loop {
+            match self.alloc_swa_block() {
+                Ok(b) => break b,
+                Err(e) => {
+                    if !self.evict_oldest_pin() {
+                        self.free_sequence_blocks(&[b0], &[]);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        let c2 = loop {
+            match self.alloc_c2_block() {
+                Ok(b) => break b,
+                Err(e) => {
+                    if !self.evict_oldest_pin() {
+                        self.free_sequence_blocks(&[b0, b1], &[]);
+                        return Err(e);
+                    }
+                }
+            }
+        };
+
+        self.seal_256_chunk(b0, b1, c2, hash);
+        let blocks = AscendChunkBlocks {
+            swa_b0: b0,
+            swa_b1: b1,
+            c2_b: c2,
+        };
+        self.apc_to_kdn.insert(hash, chunk_id);
+        self.kdn_map.insert(
+            chunk_id,
+            KdnResidentEntry {
+                chunk_id,
+                apc_hash: hash,
+                blocks,
+                prefix_tokens,
+                wire_bytes,
+                last_hit_unix_ms: now_ms,
+            },
+        );
+        // Release active ref_count back to 0 so blocks sit warm in APC (and may be pinned next).
+        self.free_sequence_blocks(&[b0, b1], &[c2]);
+        Ok((blocks, true))
+    }
+
+    /// Pin an explicit list of imported `AscendChunkBlocks` under `ctx_id` for `ttl`, respecting
+    /// the 75% usable-block pin cap. Returns number of SWA blocks pinned.
+    pub fn pin_kdn_blocks(
+        &mut self,
+        ctx_id: String,
+        blocks: &[AscendChunkBlocks],
+        ttl: Duration,
+        now: Instant,
+    ) -> usize {
+        self.expire_pins(now);
+        self.unpin_ctx(&ctx_id);
+        if blocks.is_empty() {
+            return 0;
+        }
+        let max_pinned_swa = (self.usable_blocks() * 3) / 4;
+        let mut swa_out = Vec::with_capacity(blocks.len() * 2);
+        let mut c2_out = Vec::with_capacity(blocks.len());
+        for &blk in blocks {
+            if blk.swa_b0 <= 0
+                || blk.swa_b1 <= 0
+                || blk.c2_b <= 0
+                || (blk.swa_b0 as usize) >= self.total_blocks
+                || (blk.swa_b1 as usize) >= self.total_blocks
+                || (blk.c2_b as usize) >= self.total_blocks
+            {
+                continue;
+            }
+            let new_pin_swa = usize::from(self.swa_blocks[blk.swa_b0 as usize].pin_ref_count == 0)
+                + usize::from(self.swa_blocks[blk.swa_b1 as usize].pin_ref_count == 0);
+            if self.pinned_swa_blocks + new_pin_swa > max_pinned_swa {
+                break;
+            }
+            for &b in &[blk.swa_b0, blk.swa_b1] {
+                let m = &mut self.swa_blocks[b as usize];
+                if m.ref_count == 0 {
+                    self.free_swa_count = self.free_swa_count.saturating_sub(1);
+                }
+                if m.pin_ref_count == 0 {
+                    self.pinned_swa_blocks += 1;
+                }
+                m.ref_count += 1;
+                m.pin_ref_count += 1;
+            }
+            {
+                let mc = &mut self.c2_blocks[blk.c2_b as usize];
+                if mc.ref_count == 0 {
+                    self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                }
+                mc.ref_count += 1;
+                mc.pin_ref_count += 1;
+            }
+            swa_out.push(blk.swa_b0);
+            swa_out.push(blk.swa_b1);
+            c2_out.push(blk.c2_b);
+        }
+        if swa_out.is_empty() {
+            return 0;
+        }
+        let pinned_swa = swa_out.len();
+        self.pin_seq = self.pin_seq.wrapping_add(1);
+        let seq = self.pin_seq;
+        self.pins.insert(
+            ctx_id.clone(),
+            PinnedPrefix {
+                swa_blocks: swa_out,
+                c2_blocks: c2_out,
+                expires_at: now + ttl,
+                seq,
+            },
+        );
+        self.pin_order.push_back((ctx_id, seq));
+        pinned_swa
+    }
+
+    /// Snapshot live resident canonical `LMKDN` chunks for `GET /v1/oasp/kv/directory`.
+    pub fn directory_entries(&self, model_id: &str, profile_id: &str) -> Vec<KvDirectoryEntry> {
+        let mut out: Vec<KvDirectoryEntry> = self
+            .kdn_map
+            .values()
+            .filter(|e| self.apc_map.contains_key(&e.apc_hash))
+            .map(|e| {
+                let pinned = self
+                    .swa_blocks
+                    .get(e.blocks.swa_b0 as usize)
+                    .map(|m| m.pin_ref_count > 0)
+                    .unwrap_or(false);
+                KvDirectoryEntry {
+                    chunk_id: e.chunk_id,
+                    model_id: model_id.to_string(),
+                    profile_id: profile_id.to_string(),
+                    prefix_tokens: e.prefix_tokens,
+                    wire_bytes: e.wire_bytes,
+                    tier: "hbm".to_string(),
+                    pinned,
+                    last_hit_unix_ms: e.last_hit_unix_ms,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.prefix_tokens.cmp(&b.prefix_tokens).then(a.chunk_id.cmp(&b.chunk_id)));
+        out
     }
 
     pub fn free_sequence_blocks(&mut self, swa_table: &[i32], c2_table: &[i32]) {
@@ -648,5 +941,56 @@ mod tests {
         mgr.free_sequence_blocks(&churn, &[]);
         assert_eq!(mgr.free_swa_blocks(), 12);
         assert_eq!(mgr.free_c2_blocks(), 12);
+    }
+
+    #[test]
+    fn kdn_import_hydrates_apc_and_directory_with_coherent_eviction() {
+        use lmkdn::addressing::PrefixChainHasher;
+        use lmkdn::dsv41::DSV41_PROFILE_ID;
+
+        let mut mgr = PrefixBlockManager::new(7); // 6 usable blocks
+        let hasher = PrefixChainHasher::new("dsv41", DSV41_PROFILE_ID, 256).unwrap();
+        let toks: Vec<i32> = (100..620).collect(); // 520 tokens -> 2 full 256-token chunks
+        let cids = hasher.hash_all_full_blocks(&toks);
+        assert_eq!(cids.len(), 2);
+
+        let h0 = PrefixBlockManager::hash_256(0, &toks[0..256]);
+        let h1 = PrefixBlockManager::hash_256(h0, &toks[256..512]);
+        let (blk0, fresh0) = mgr
+            .allocate_and_seal_kdn_chunk(cids[0], Some(h0), 256, 200_000, 1000)
+            .unwrap();
+        let (blk1, fresh1) = mgr
+            .allocate_and_seal_kdn_chunk(cids[1], Some(h1), 512, 200_000, 1001)
+            .unwrap();
+        assert!(fresh0 && fresh1);
+
+        // Deduplicated re-import returns exact same blocks
+        let (blk0_dup, fresh0_dup) = mgr
+            .allocate_and_seal_kdn_chunk(cids[0], Some(h0), 256, 200_000, 1002)
+            .unwrap();
+        assert_eq!(blk0_dup, blk0);
+        assert!(!fresh0_dup);
+
+        // Directory advertises both chunks
+        let dir = mgr.directory_entries("dsv41", DSV41_PROFILE_ID);
+        assert_eq!(dir.len(), 2);
+        assert_eq!(dir[0].chunk_id, cids[0]);
+        assert_eq!(dir[1].chunk_id, cids[1]);
+
+        // Live match_prefix hits BOTH imported chunks immediately!
+        let (swa, c2, matched, _) = mgr.match_prefix(&toks);
+        assert_eq!(matched, 512);
+        assert_eq!(swa, vec![blk0.swa_b0, blk0.swa_b1, blk1.swa_b0, blk1.swa_b1]);
+        assert_eq!(c2, vec![blk0.c2_b, blk1.c2_b]);
+        mgr.free_sequence_blocks(&swa, &c2);
+
+        // Exhaust all 6 SWA blocks -> evicts APC AND cleans kdn_map directory coherently!
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            held.push(mgr.alloc_swa_block().unwrap());
+        }
+        assert!(mgr.directory_entries("dsv41", DSV41_PROFILE_ID).is_empty());
+        assert!(mgr.lookup_kdn_chunk(&cids[0]).is_none());
+        mgr.free_sequence_blocks(&held, &[]);
     }
 }

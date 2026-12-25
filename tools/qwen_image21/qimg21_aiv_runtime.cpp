@@ -1,6 +1,9 @@
 #include "qimg21_aiv_runtime.h"
 #include "qimg21_aiv_kernels_elf.h"
 #include "../qwen_tts/cp_cann_symbols.h"
+#ifdef OMINIX_HAS_SHARED_AIV
+#include "ominix_aiv.h"
+#endif
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -86,7 +89,13 @@ bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
     }
 
     ready_ = true;
+#ifdef OMINIX_HAS_SHARED_AIV
+    shared_aiv_ = ominix_aiv_get_device_handle(dev_id, nullptr);
+    fprintf(stderr, "[qimg21_aiv] Loaded 12 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
+            QIMG21_AIV_ELF_LEN, shared_aiv_ ? "ACTIVE: 6 ops routed" : "fallback");
+#else
     fprintf(stderr, "[qimg21_aiv] Loaded 12 dav-c220-vec AIV kernels (%zu bytes ELF)\n", QIMG21_AIV_ELF_LEN);
+#endif
     return true;
 }
 
@@ -132,7 +141,15 @@ bool Qimg21AivRuntime::launch_swiglu_quant_i8_f16(
     aclrtStream stream,
     void *gate_up_f16, void *y_f16_out, void *y_i8_out, void *y_sc_f32_out,
     int32_t T, int32_t inter, int64_t flags) const {
-    if (!ready_ || !fn_swiglu_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_swiglu_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            gate_up_f16, y_f16_out, y_i8_out, y_sc_f32_out, T, inter, flags) == 0;
+    }
+#endif
+    if (!fn_swiglu_) return false;
     struct Args {
         void *gate_up_f16, *y_f16_out, *y_i8_out, *y_sc_f32_out;
         int64_t T64, inter64, flags;
@@ -183,7 +200,15 @@ bool Qimg21AivRuntime::launch_rmsnorm_quant_i8_f16(
     void *x_f16, void *res_f16, void *gamma_f32,
     void *out_f16, void *out_i8, void *out_sc_f32,
     int32_t T, int32_t D, float eps, int64_t flags) const {
-    if (!ready_ || !fn_rmsnorm_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_rmsnorm_quant_i8_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            x_f16, res_f16, gamma_f32, out_f16, out_i8, out_sc_f32, T, D, eps, flags) == 0;
+    }
+#endif
+    if (!fn_rmsnorm_) return false;
     struct Args {
         void *x_f16, *res_f16, *gamma_f32, *out_f16, *out_i8, *out_sc_f32;
         int64_t T64, D64;
@@ -199,7 +224,15 @@ bool Qimg21AivRuntime::launch_euler_step_f16(
     aclrtStream stream, void *lat_f32, void *pred_f16, void *lat_f16_out,
     int64_t N, float dt)
 {
-    if (!ready_ || !fn_euler_step_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_euler_step_f16(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            lat_f32, pred_f16, lat_f16_out, N, dt) == 0;
+    }
+#endif
+    if (!fn_euler_step_) return false;
     struct Args {
         void *lat_f32, *pred_f16, *lat_f16_out;
         int64_t N64;
@@ -229,7 +262,15 @@ bool Qimg21AivRuntime::launch_ulysses_unpack_qkv_i8(
     aclrtStream stream,
     void *rx_i8, void *q_bnsd_f16, void *k_bnsd_f16, void *v_bnsd_f16,
     int32_t W, int32_t SL, int32_t S_cur, int32_t kv_off, int32_t S_kv_tot, int32_t HL) const {
-    if (!ready_ || !fn_ul_qkv_unpack_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_unpack_qkv_i8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            rx_i8, q_bnsd_f16, k_bnsd_f16, v_bnsd_f16, W, SL, S_cur, kv_off, S_kv_tot, HL) == 0;
+    }
+#endif
+    if (!fn_ul_qkv_unpack_) return false;
     struct Args {
         void *rx, *q, *k, *v;
         int64_t W64, SL64, S_cur64, kv_off64, S_kv_tot64, HL64;
@@ -243,7 +284,15 @@ bool Qimg21AivRuntime::launch_ulysses_pack_out_i8(
     aclrtStream stream,
     void *o_bnsd_f16, void *o_tx_i8,
     int32_t W, int32_t SL, int32_t S_cur, int32_t HL) const {
-    if (!ready_ || !fn_ul_out_pack_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_pack_out_i8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            o_bnsd_f16, o_tx_i8, W, SL, S_cur, HL) == 0;
+    }
+#endif
+    if (!fn_ul_out_pack_) return false;
     struct Args {
         void *o, *tx;
         int64_t W64, SL64, S_cur64, HL64;
@@ -257,7 +306,15 @@ bool Qimg21AivRuntime::launch_ulysses_unpack_out_i8_q8(
     aclrtStream stream,
     void *o_rx_i8, void *out_f16, void *out_i8, void *out_sc_f32,
     int32_t W, int32_t SL, int32_t HL, int64_t flags) const {
-    if (!ready_ || !fn_ul_out_unpack_) return false;
+    if (!ready_) return false;
+#ifdef OMINIX_HAS_SHARED_AIV
+    if (shared_aiv_) {
+        return ominix_aiv_ulysses_unpack_out_i8_q8(
+            static_cast<const ominix_aiv_handle_t*>(shared_aiv_), stream,
+            o_rx_i8, out_f16, out_i8, out_sc_f32, W, SL, HL, flags) == 0;
+    }
+#endif
+    if (!fn_ul_out_unpack_) return false;
     struct Args {
         void *rx, *of16, *oi8, *osc;
         int64_t W64, SL64, HL64, fl;

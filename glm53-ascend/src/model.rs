@@ -1,9 +1,11 @@
 //! Full 78-layer GLM-5.3 (`GlmMoeDsaForCausalLM`) + Layer 78 Recursive MTP Engine
-//! for 8× Huawei Ascend 910B1 (`CANN 9.3.0`, zero Python, zero `llama.cpp`).
+//! for single-node 8× and multi-node 2×8× (RoCE HCCL) Huawei Ascend 910B1 (`CANN 9.3.0`, zero Python, zero `llama.cpp`).
 //!
 //! Features:
-//! - Dual parallelism modes: `Perf` (`DP1/TP8/EP8`, zero EP AllGather, 2 HCCL AllReduce/layer)
-//!   and `Throughput` (`DP2/TP4/EP8`, ZeroSync EP8 AllGather + ReduceScatter across 2 DP batches).
+//! - Four parallelism modes:
+//!   - Single-node 8×910B1: `Perf` (`DP1/TP8/EP8`) & `Throughput` (`DP2/TP4/EP8`).
+//!   - Multi-node 2×8×910B1 RoCE HCCL: `ClusterPerf` (`DP1/TP16/EP16`, >350K KV pool)
+//!     & `ClusterThroughput` (`DP2/TP8/EP16`, intra-node HCCS TP8 per DP replica + cross-node RoCE EP16).
 //! - Lossless Group-128 W4A16 routed experts (`aclnnGroupedMatmulV5`) + W8A8 `FRACTAL_NZ` dense/attention/shared.
 //! - Absorbed MLA (`H=64, D_nope=512, D_rope=64`) with `aclnnSparseFlashAttention(attentionMode=2)`
 //!   and 21-layer IndexShare DSA (`aclnnQuantLightningIndexerV3`, zero QLI overhead when `S <= 2048`).
@@ -11,15 +13,17 @@
 //! - `aux_stream` compute/memory overlap for KV+Indexer K scatter AND TP-sharded shared experts.
 
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
-use crate::config::{Glm53Config, ParallelMode};
+use crate::cluster::{ClusterMaster, ClusterStepCmd, ClusterStepResp, ClusterWorker, ModelFingerprint};
+use crate::config::{ClusterConfig, Glm53Config, ParallelMode};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
 use crate::rope::RopeTables;
 use crate::safetensors::SafeTensorsStore;
 use crate::weights::{LayerFfnWeights, LayerWeights, RankWeights, W8A8Linear};
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -46,8 +50,18 @@ pub fn pick_bt_cols_bucket(cols: usize) -> usize {
     ((cols + 127) / 128) * 128
 }
 
+#[inline]
+fn pad_dp_tokens(max_t_dp: usize, mode: ParallelMode) -> usize {
+    let align = if mode.uses_ep_allgather() {
+        mode.tp_size()
+    } else {
+        4
+    };
+    ((max_t_dp + align - 1) / align) * align
+}
+
 /// One sequence's input slice for a batched Prefill call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrefillSeqInput {
     pub token_ids: Vec<i32>,
     pub start_pos: usize,
@@ -61,7 +75,7 @@ pub struct PrefillSeqInput {
     pub next_token_hint: Option<i32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrefillSeqOutput {
     pub greedy_token: i32,
     pub greedy_logit: f32,
@@ -72,7 +86,7 @@ pub struct PrefillSeqOutput {
 }
 
 /// One sequence's decode/verify input (`q_len = 1` for K=0, `q_len = 1 + K` for MTP verify).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecodeSeqInput {
     pub token_ids: Vec<i32>, // length == q_len
     pub start_pos: usize,    // position of token_ids[0]
@@ -80,7 +94,7 @@ pub struct DecodeSeqInput {
     pub want_logits: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecodeSeqOutput {
     /// Greedy token per query position (`len == q_len`)
     pub greedy_tokens: Vec<i32>,
@@ -108,7 +122,7 @@ pub struct MtpDraftOutput {
     pub draft_tokens: Vec<i32>, // 1 drafted next token per sequence (for the last query pos of each seq)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MtpConfig {
     /// Offset of MTP RoPE/KV position relative to target hidden state position (`0` or `1`).
     pub pos_offset: usize,
@@ -248,7 +262,7 @@ enum WorkerCmd {
     Shutdown,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MtpSeqSpec {
     /// Index of this sequence in the immediately preceding `Prefill` or `DecodeStep` batch
     pub prev_batch_idx: usize,
@@ -921,7 +935,7 @@ fn run_layer_ffn_and_exit(
             })?;
 
             match mode {
-                ParallelMode::Perf => {
+                ParallelMode::Perf | ParallelMode::ClusterPerf => {
                     // 1. Ultra-fast FP16 FRACTAL_NZ Router (2-3.7x faster vs F32 ND, cos=1.0000000) + K8 exact FP32 sigmoid
                     let t_rt = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut router_logits = ctx.arena_alloc(&[t, e_total], DType::F16)?;
@@ -1016,10 +1030,12 @@ fn run_layer_ffn_and_exit(
                         p.moe_comm_shared_ms += ts.elapsed().as_secs_f64() * 1e3;
                     }
                 }
-                ParallelMode::Throughput => {
-                    let t_pad = t_dp_pad.max(4) as i64;
-                    let t_sp = t_pad / 4;
-                    let t_ep = t_sp * 8;
+                ParallelMode::Throughput | ParallelMode::ClusterThroughput => {
+                    let tp_sz = mode.tp_size() as i64;
+                    let ep_sz = mode.ep_size() as i64;
+                    let t_pad = t_dp_pad.max(mode.tp_size()) as i64;
+                    let t_sp = t_pad / tp_sz;
+                    let t_ep = t_sp * ep_sz;
                     let sp_start = (tp_rank as i64) * t_sp;
                     let x_sp = if t == t_pad {
                         x_ffn.slice_dim0(sp_start, t_sp)
@@ -1259,13 +1275,13 @@ impl RankWorker {
         let tp_size = self.mode.tp_size();
         let topk = self.cfg.index_topk;
 
-        // Compute max total tokens across DP groups so Throughput EP8 padding matches across all 8 ranks!
+        // Compute max total tokens across DP groups so EP AllGather/ReduceScatter padding matches across all ranks!
         let max_t_dp: usize = dp_batches
             .iter()
             .map(|seqs| seqs.iter().map(|s| s.token_ids.len()).sum::<usize>().max(1))
             .max()
             .unwrap_or(1);
-        let t_dp_pad = ((max_t_dp + 3) / 4) * 4;
+        let t_dp_pad = pad_dp_tokens(max_t_dp, self.mode);
 
         // Handle idle DP replica cleanly in Throughput mode (1 dummy token at block 0!)
         let is_idle = b == 0;
@@ -1515,7 +1531,7 @@ impl RankWorker {
                         })
                         .max()
                         .unwrap_or(1);
-                    let m_t_pad = ((m_max_t_dp + 3) / 4) * 4;
+                    let m_t_pad = pad_dp_tokens(m_max_t_dp, self.mode);
                     if m_toks.is_empty() {
                         m_toks.push(0);
                         m_pos.push(0);
@@ -1705,7 +1721,7 @@ impl RankWorker {
         let v_local = self.weights.vocab_shard_len as i64;
         let tp_size = self.mode.tp_size() as i64;
         let topk = self.cfg.index_topk as i64;
-        let t_dp_pad = (((b_cap * q_len) + 3) / 4) * 4;
+        let t_dp_pad = pad_dp_tokens(b_cap * q_len, self.mode);
 
         let local_ids_d = Tensor::zeros(&self.ctx, &[t_cap], DType::I32)?;
         let cos32_d = Tensor::zeros(&self.ctx, &[t_cap, 32], DType::F32)?;
@@ -2157,7 +2173,7 @@ impl RankWorker {
         self.ctx.arena_reset_to(0);
         self.ctx.reset_eager_pinned();
         let h = self.cfg.hidden_size as i64;
-        let t_dp_pad = ((t_cap + 3) / 4) * 4;
+        let t_dp_pad = pad_dp_tokens(t_cap, self.mode);
         let t_tot_step = Instant::now();
 
         let cu_q_sfa_h: Vec<i32> = (0..b_cap).map(|i| ((i + 1) * q_len) as i32).collect();
@@ -2326,7 +2342,7 @@ impl RankWorker {
         let tp_size = self.mode.tp_size() as i64;
         let topk = self.cfg.index_topk as i64;
         let eps = self.cfg.rms_norm_eps as f32;
-        let t_dp_pad = (((b_cap * q_len) + 3) / 4) * 4;
+        let t_dp_pad = pad_dp_tokens(b_cap * q_len, self.mode);
         let max_kv_cap = bt_cols * (KV_BLOCK_SIZE as i64);
 
         let local_ids_d = Tensor::zeros(&self.ctx, &[t_cap], DType::I32)?;
@@ -2764,7 +2780,7 @@ impl RankWorker {
             } else {
                 dp_seqs.iter().map(|v| v.len().max(1)).max().unwrap_or(1)
             };
-            let t_dp_pad = ((max_t_dp + 3) / 4) * 4;
+            let t_dp_pad = pad_dp_tokens(max_t_dp, self.mode);
             let is_idle = b == 0;
 
             let mut toks = Vec::new();
@@ -2985,28 +3001,46 @@ impl RankWorker {
 }
 
 // =============================================================================
-// Top-Level 8-Card Glm53Engine
+// Top-Level Glm53Engine (Single-Node 8× & Multi-Node 2×8× RoCE HCCL)
 // =============================================================================
 
 pub struct Glm53Engine {
     pub cfg: Glm53Config,
     pub mode: ParallelMode,
+    pub cluster: ClusterConfig,
     pub num_kv_blocks: usize,
     pub mtp_enabled: bool,
     _acl_rt: AclRuntime,
     cmd_txs: Vec<mpsc::Sender<WorkerCmd>>,
     workers: Vec<JoinHandle<()>>,
+    cluster_master: Option<Mutex<ClusterMaster>>,
+    cluster_worker: Option<Mutex<ClusterWorker>>,
 }
 
 impl Glm53Engine {
     pub fn load(model_dir: &str, mode: ParallelMode, load_mtp: bool) -> Result<Self> {
+        Self::load_with_cluster(model_dir, mode, load_mtp, ClusterConfig::single_node())
+    }
+
+    pub fn load_with_cluster(
+        model_dir: &str,
+        mode: ParallelMode,
+        load_mtp: bool,
+        cluster: ClusterConfig,
+    ) -> Result<Self> {
         let t_start = Instant::now();
+        cluster.validate_for_mode(mode)?;
         let cfg = Glm53Config::from_model_dir(model_dir)?;
+        cfg.validate_sharding(mode)?;
         let store = Arc::new(SafeTensorsStore::open(model_dir)?);
         let acl_rt = AclRuntime::init()?;
         let ndev = AclRuntime::device_count()? as usize;
-        if ndev < 8 {
-            bail!("GLM-5.3 full 753B requires 8 Ascend 910B1 NPUs, detected {ndev}");
+        let local_world = mode.local_world_size();
+        if ndev < local_world {
+            bail!(
+                "GLM-5.3 ({}) requires {local_world} local Ascend 910B1 NPUs per node, detected {ndev}",
+                mode.name()
+            );
         }
 
         let disable_graph = std::env::var("GLM53_DISABLE_GRAPH").map(|v| v == "1").unwrap_or(false);
@@ -3015,86 +3049,146 @@ impl Glm53Engine {
             .map(|v| v == "1")
             .unwrap_or(false);
 
-        // Initialize HCCL communicators cleanly via single-process HcclCommInitAll:
-        // - Perf (DP1/TP8/EP8): single shared 8-card HCCL communicator (saves ~250 MiB HBM/card!)
-        // - Throughput (DP2/TP4/EP8): 8-card EP communicator + two 4-card TP communicators ([0..4], [4..8])
-        tracing::info!("Initializing HCCL communicators ({mode:?}) across 8x Ascend 910B1...");
-        let ep_comms: Vec<Arc<HcclHandle>> = HcclHandle::init_all(&[0, 1, 2, 3, 4, 5, 6, 7])?
-            .into_iter()
-            .map(Arc::new)
-            .collect();
-        let tp_comms: Vec<Arc<HcclHandle>> = if mode.dp_size() == 1 {
-            ep_comms.clone()
-        } else {
-            let mut v: Vec<Arc<HcclHandle>> = HcclHandle::init_all(&[0, 1, 2, 3])?
+        let local_devs = [0i32, 1, 2, 3, 4, 5, 6, 7];
+        let mut cluster_master: Option<ClusterMaster> = None;
+        let mut cluster_worker: Option<ClusterWorker> = None;
+
+        // Initialize HCCL communicators:
+        // - Single-node Perf (DP1/TP8/EP8): single shared 8-card HCCS communicator
+        // - Single-node Throughput (DP2/TP4/EP8): 8-card EP + two 4-card TP communicators ([0..4], [4..8])
+        // - Multi-node ClusterPerf (DP1/TP16/EP16): single shared 16-card RoCE HCCL communicator via HcclCommInitRootInfo
+        // - Multi-node ClusterThroughput (DP2/TP8/EP16): 16-card RoCE EP communicator + intra-node 8-card HCCS TP8 per node!
+        let (ep_comms, tp_comms): (Vec<Arc<HcclHandle>>, Vec<Arc<HcclHandle>>) = if !mode.is_multinode() {
+            tracing::info!("Initializing single-node HCCL communicators ({mode:?}) across 8x Ascend 910B1...");
+            let ep: Vec<Arc<HcclHandle>> = HcclHandle::init_all(&local_devs)?
                 .into_iter()
                 .map(Arc::new)
                 .collect();
-            v.extend(
-                HcclHandle::init_all(&[4, 5, 6, 7])?
+            let tp = if mode.dp_size() == 1 {
+                ep.clone()
+            } else {
+                let mut v: Vec<Arc<HcclHandle>> = HcclHandle::init_all(&[0, 1, 2, 3])?
                     .into_iter()
-                    .map(Arc::new),
+                    .map(Arc::new)
+                    .collect();
+                v.extend(
+                    HcclHandle::init_all(&[4, 5, 6, 7])?
+                        .into_iter()
+                        .map(Arc::new),
+                );
+                v
+            };
+            (ep, tp)
+        } else {
+            let model_fp = ModelFingerprint::from_cfg(&cfg, load_mtp);
+            let rank_offset = mode.global_rank(cluster.node_rank, 0);
+            let ep_root_info = if cluster.is_master() {
+                let info = HcclHandle::get_root_info_on_device(0)?;
+                let master = ClusterMaster::accept_and_bootstrap(&cluster, mode, &model_fp, &info)?;
+                cluster_master = Some(master);
+                info
+            } else {
+                let (worker, info) = ClusterWorker::connect_and_bootstrap(&cluster, mode, &model_fp)?;
+                cluster_worker = Some(worker);
+                info
+            };
+
+            tracing::info!(
+                "Node {}/{} initializing {}-rank RoCE HCCL EP communicator (global ranks {}..{})...",
+                cluster.node_rank,
+                cluster.nnodes,
+                mode.world_size(),
+                rank_offset,
+                rank_offset + local_world
             );
-            v
+            let ep: Vec<Arc<HcclHandle>> = HcclHandle::init_root_info_parallel(
+                &local_devs,
+                mode.world_size(),
+                rank_offset,
+                &ep_root_info,
+            )?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+
+            let tp = if mode.tp_is_intranode() {
+                tracing::info!(
+                    "Node {}/{} initializing intra-node HCCS TP{} communicator for DP replica {}...",
+                    cluster.node_rank,
+                    cluster.nnodes,
+                    mode.tp_size(),
+                    mode.dp_rank(rank_offset)
+                );
+                HcclHandle::init_all(&local_devs)?
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect()
+            } else {
+                ep.clone()
+            };
+            (ep, tp)
         };
 
-        let mut cmd_txs = Vec::with_capacity(8);
-        let mut cmd_rxs = Vec::with_capacity(8);
-        for _ in 0..8 {
+        let mut cmd_txs = Vec::with_capacity(local_world);
+        let mut cmd_rxs = Vec::with_capacity(local_world);
+        let mut phase2_txs = Vec::with_capacity(local_world);
+        let mut phase2_rxs = Vec::with_capacity(local_world);
+        for _ in 0..local_world {
             let (tx, rx) = mpsc::channel::<WorkerCmd>();
             cmd_txs.push(tx);
             cmd_rxs.push(rx);
+            let (p2_tx, p2_rx) = mpsc::channel::<Result<(usize, bool)>>();
+            phase2_txs.push(p2_tx);
+            phase2_rxs.push(p2_rx);
         }
 
+        let (phase1_tx, phase1_rx) = mpsc::channel::<Result<(usize, usize, bool)>>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(usize, usize, bool)>>();
-        let barrier = Arc::new(Barrier::new(8));
-        let min_free_hbm = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-        let mut workers = Vec::with_capacity(8);
+        let mut workers = Vec::with_capacity(local_world);
 
-        for global_rank in 0..8usize {
+        let eager_arena_bytes = 960 * 1024 * 1024usize;
+        let graph_arena_bytes = 256 * 1024 * 1024usize;
+        let driver_headroom = match mode {
+            ParallelMode::Perf => 1408 * 1024 * 1024usize,
+            ParallelMode::ClusterPerf => 1664 * 1024 * 1024usize,
+            ParallelMode::Throughput => 2176 * 1024 * 1024usize,
+            ParallelMode::ClusterThroughput => 2432 * 1024 * 1024usize,
+        };
+        let reserve_bytes = eager_arena_bytes + graph_arena_bytes + driver_headroom;
+        let node_rank = cluster.node_rank;
+
+        for local_rank in 0..local_world {
+            let global_rank = mode.global_rank(node_rank, local_rank);
             let rx = cmd_rxs.remove(0);
+            let p2_rx = phase2_rxs.remove(0);
             let cfg_c = cfg.clone();
             let store_c = Arc::clone(&store);
-            let ep_comm = Arc::clone(&ep_comms[global_rank]);
-            let tp_comm = Arc::clone(&tp_comms[global_rank]);
+            let ep_comm = Arc::clone(&ep_comms[local_rank]);
+            let tp_comm = Arc::clone(&tp_comms[local_rank]);
             let dp_rank = mode.dp_rank(global_rank);
             let tp_rank = mode.tp_rank(global_rank);
+            let phase1_tx_c = phase1_tx.clone();
             let init_tx_c = init_tx.clone();
-            let bar_c = Arc::clone(&barrier);
-            let min_free_c = Arc::clone(&min_free_hbm);
 
             let handle = std::thread::Builder::new()
-                .name(format!("glm53-npu-{global_rank}"))
+                .name(format!("glm53-n{node_rank}-npu{local_rank}-r{global_rank}"))
                 .spawn(move || {
                     let res = (|| -> Result<RankWorker> {
-                        let mut ctx = DeviceCtx::new(global_rank as i32, 256 * 1024 * 1024)?;
+                        let mut ctx = DeviceCtx::new(local_rank as i32, 256 * 1024 * 1024)?;
 
                         let weights = RankWeights::load(&store_c, &cfg_c, mode, global_rank, load_mtp, &mut ctx)?;
                         let has_mtp = weights.mtp.is_some();
 
-                        // Synchronize free HBM across all 8 cards to pick uniform KV block count!
+                        // Phase 1: measure local free HBM on this card and report to coordinator for
+                        // cluster-wide uniform KV block count agreement before allocating KV pool!
                         let (free_b, _total_b) = ctx.mem_info()?;
-                        min_free_c.fetch_min(free_b, std::sync::atomic::Ordering::AcqRel);
-                        bar_c.wait();
-                        let cluster_free = min_free_c.load(std::sync::atomic::Ordering::Acquire);
+                        let _ = phase1_tx_c.send(Ok((local_rank, free_b, has_mtp)));
 
-                        // Reserve arena + driver/HCCL/AclGraph headroom:
-                        // Throughput mode holds 2 HCCL comms (EP8 + TP4) and 4 collective ops (AllReduce/AllGather/ReduceScatter),
-                        // requiring ~2.1 GiB driver headroom for multi-bucket AclGraph capture + 960 MiB eager arena for T=1024 EP8!
-                        let eager_arena_bytes = 960 * 1024 * 1024usize;
-                        let graph_arena_bytes = 256 * 1024 * 1024usize;
-                        let driver_headroom = if mode == ParallelMode::Throughput {
-                            2176 * 1024 * 1024usize
-                        } else {
-                            1408 * 1024 * 1024usize
-                        };
-                        let reserve_bytes = eager_arena_bytes + graph_arena_bytes + driver_headroom;
-                        let num_blocks = std::env::var("GLM53_KV_BLOCKS")
-                            .ok()
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or_else(|| KvCachePool::recommend_blocks(&cfg_c, cluster_free, reserve_bytes, has_mtp));
+                        let (num_blocks, agreed_mtp) = p2_rx
+                            .recv()
+                            .map_err(|_| anyhow::anyhow!("Phase 2 KV plan channel closed on rank {global_rank}"))??;
 
-                        let kv = KvCachePool::allocate(&ctx, &cfg_c, num_blocks, has_mtp)?;
+                        let kv = KvCachePool::allocate(&ctx, &cfg_c, num_blocks, agreed_mtp)?;
                         ctx.init_arena(eager_arena_bytes)?;
                         ctx.init_graph_arena(graph_arena_bytes)?;
 
@@ -3115,21 +3209,22 @@ impl Glm53Engine {
                             ctx.arena_reset_to(0);
                         }
 
-                        if global_rank == 0 {
+                        if local_rank == 0 {
                             let (f2, t2) = ctx.mem_info()?;
                             tracing::info!(
-                                "Rank 0 ready: KV blocks={} ({} tokens/DP), HBM free={:.2}/{:.2} GiB, graph={}, mtp={}",
+                                "Node {node_rank} (global rank {global_rank}) ready: KV blocks={} ({} tokens/DP), HBM free={:.2}/{:.2} GiB, graph={}, mtp={}",
                                 num_blocks,
                                 num_blocks * KV_BLOCK_SIZE,
                                 f2 as f64 / (1024.0 * 1024.0 * 1024.0),
                                 t2 as f64 / (1024.0 * 1024.0 * 1024.0),
                                 !disable_graph,
-                                has_mtp
+                                agreed_mtp
                             );
                         }
 
-                        let pin_vals = PinnedBuf::alloc_zeroed(8 * 512)?;
-                        let pin_idxs = PinnedBuf::alloc_zeroed(8 * 512)?;
+                        let pin_cap = mode.tp_size().max(8) * 512;
+                        let pin_vals = PinnedBuf::alloc_zeroed(pin_cap)?;
+                        let pin_idxs = PinnedBuf::alloc_zeroed(pin_cap)?;
 
                         Ok(RankWorker {
                             cfg: cfg_c,
@@ -3157,10 +3252,11 @@ impl Glm53Engine {
 
                     let mut worker = match res {
                         Ok(w) => {
-                            let _ = init_tx_c.send(Ok((global_rank, w.kv.num_blocks, w.weights.mtp.is_some())));
+                            let _ = init_tx_c.send(Ok((global_rank, w.kv.num_blocks, w.kv.mtp_kv_nope.is_some())));
                             w
                         }
                         Err(e) => {
+                            let _ = phase1_tx_c.send(Err(anyhow::anyhow!("{e:#}")));
                             let _ = init_tx_c.send(Err(e));
                             return;
                         }
@@ -3230,27 +3326,319 @@ impl Glm53Engine {
             workers.push(handle);
         }
 
-        let mut num_kv_blocks = 0usize;
-        let mut mtp_enabled = false;
-        for _ in 0..8 {
+        // Collect Phase 1 memory reports from all 8 local NPUs
+        let mut local_min_free = usize::MAX;
+        let mut local_all_mtp = true;
+        for _ in 0..local_world {
+            let (_lr, free_b, has_mtp) = phase1_rx.recv()??;
+            local_min_free = local_min_free.min(free_b);
+            local_all_mtp &= has_mtp;
+        }
+
+        let local_recommended = KvCachePool::recommend_blocks(&cfg, local_min_free, reserve_bytes, local_all_mtp);
+        let env_kv_override = std::env::var("GLM53_KV_BLOCKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+
+        // Negotiate cluster-wide uniform (num_kv_blocks, mtp_enabled) before Phase 2 KV allocation
+        let kv_plan: Result<(usize, bool)> = if let Some(ref mut master) = cluster_master {
+            master.negotiate_kv_plan(local_recommended, local_all_mtp, env_kv_override)
+        } else if let Some(ref mut worker) = cluster_worker {
+            worker.report_and_receive_kv_plan(local_min_free, local_recommended, local_all_mtp)
+        } else {
+            Ok((env_kv_override.unwrap_or(local_recommended), local_all_mtp))
+        };
+
+        let (agreed_blocks, agreed_mtp) = match kv_plan {
+            Ok(p) => {
+                for tx in &phase2_txs {
+                    let _ = tx.send(Ok(p));
+                }
+                p
+            }
+            Err(e) => {
+                for tx in &phase2_txs {
+                    let _ = tx.send(Err(anyhow::anyhow!("{e:#}")));
+                }
+                return Err(e);
+            }
+        };
+
+        let mut num_kv_blocks = agreed_blocks;
+        let mut mtp_enabled = agreed_mtp;
+        for _ in 0..local_world {
             let (_rank, nb, hm) = init_rx.recv()??;
             num_kv_blocks = nb;
             mtp_enabled = hm;
         }
         tracing::info!(
-            "GLM-5.3 8x910B1 Engine initialized ({mode:?}, kv_blocks={num_kv_blocks}, mtp={mtp_enabled}) in {:.2}s",
+            "GLM-5.3 Engine node {}/{} initialized ({}, world={}, kv_blocks={}, mtp={}) in {:.2}s",
+            cluster.node_rank,
+            cluster.nnodes,
+            mode.name(),
+            mode.world_size(),
+            num_kv_blocks,
+            mtp_enabled,
             t_start.elapsed().as_secs_f64()
         );
 
         Ok(Self {
             cfg,
             mode,
+            cluster,
             num_kv_blocks,
             mtp_enabled,
             _acl_rt: acl_rt,
             cmd_txs,
             workers,
+            cluster_master: cluster_master.map(Mutex::new),
+            cluster_worker: cluster_worker.map(Mutex::new),
         })
+    }
+
+    fn prefill_local(
+        &self,
+        dp_batches: Vec<Vec<PrefillSeqInput>>,
+        save_hidden_for_mtp: bool,
+    ) -> Result<Vec<(usize, Vec<PrefillSeqOutput>)>> {
+        let local_world = self.mode.local_world_size();
+        let leaders = self.mode.local_dp_leaders(self.cluster.node_rank);
+        let mut rxs: Vec<(Option<usize>, mpsc::Receiver<Result<Vec<Vec<PrefillSeqOutput>>>>)> =
+            Vec::with_capacity(leaders.len().max(1));
+        for lr in 0..local_world {
+            let leader_dp = leaders.iter().find(|&&(l, _)| l == lr).map(|&(_, dp)| dp);
+            let need_reply = leader_dp.is_some() || (leaders.is_empty() && lr == 0);
+            let reply = if need_reply {
+                let (tx, rx) = mpsc::channel();
+                rxs.push((leader_dp, rx));
+                Some(tx)
+            } else {
+                None
+            };
+            self.cmd_txs[lr].send(WorkerCmd::Prefill {
+                dp_batches: dp_batches.clone(),
+                save_hidden_for_mtp,
+                reply,
+            })?;
+        }
+        let mut out = Vec::with_capacity(leaders.len());
+        for (dp_opt, rx) in rxs {
+            let mut v = rx.recv()??;
+            if let Some(dp_rank) = dp_opt {
+                out.push((dp_rank, v.pop().unwrap_or_default()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode_step_local(
+        &self,
+        dp_batches: Vec<Vec<DecodeSeqInput>>,
+        q_len: usize,
+        save_hidden_for_mtp: bool,
+    ) -> Result<Vec<(usize, Vec<DecodeSeqOutput>)>> {
+        let local_world = self.mode.local_world_size();
+        let leaders = self.mode.local_dp_leaders(self.cluster.node_rank);
+        let mut rxs: Vec<(Option<usize>, mpsc::Receiver<Result<Vec<Vec<DecodeSeqOutput>>>>)> =
+            Vec::with_capacity(leaders.len().max(1));
+        for lr in 0..local_world {
+            let leader_dp = leaders.iter().find(|&&(l, _)| l == lr).map(|&(_, dp)| dp);
+            let need_reply = leader_dp.is_some() || (leaders.is_empty() && lr == 0);
+            let reply = if need_reply {
+                let (tx, rx) = mpsc::channel();
+                rxs.push((leader_dp, rx));
+                Some(tx)
+            } else {
+                None
+            };
+            self.cmd_txs[lr].send(WorkerCmd::DecodeStep {
+                dp_batches: dp_batches.clone(),
+                q_len,
+                save_hidden_for_mtp,
+                reply,
+            })?;
+        }
+        let mut out = Vec::with_capacity(leaders.len());
+        for (dp_opt, rx) in rxs {
+            let mut v = rx.recv()??;
+            if let Some(dp_rank) = dp_opt {
+                out.push((dp_rank, v.pop().unwrap_or_default()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn mtp_sync_and_draft_local(
+        &self,
+        dp_seqs: Vec<Vec<MtpSeqSpec>>,
+        k_draft: usize,
+    ) -> Result<Vec<(usize, Vec<Vec<i32>>)>> {
+        let local_world = self.mode.local_world_size();
+        let leaders = self.mode.local_dp_leaders(self.cluster.node_rank);
+        let mut rxs: Vec<(Option<usize>, mpsc::Receiver<Result<Vec<Vec<Vec<i32>>>>>)> =
+            Vec::with_capacity(leaders.len().max(1));
+        for lr in 0..local_world {
+            let leader_dp = leaders.iter().find(|&&(l, _)| l == lr).map(|&(_, dp)| dp);
+            let need_reply = leader_dp.is_some() || (leaders.is_empty() && lr == 0);
+            let reply = if need_reply {
+                let (tx, rx) = mpsc::channel();
+                rxs.push((leader_dp, rx));
+                Some(tx)
+            } else {
+                None
+            };
+            self.cmd_txs[lr].send(WorkerCmd::MtpSyncAndDraft {
+                dp_seqs: dp_seqs.clone(),
+                k_draft,
+                reply,
+            })?;
+        }
+        let mut out = Vec::with_capacity(leaders.len());
+        for (dp_opt, rx) in rxs {
+            let mut v = rx.recv()??;
+            if let Some(dp_rank) = dp_opt {
+                out.push((dp_rank, v.pop().unwrap_or_default()));
+            }
+        }
+        Ok(out)
+    }
+
+    fn profile_decode_local(&self, dp_batches: Vec<Vec<DecodeSeqInput>>, q_len: usize) -> Result<StepProfile> {
+        let (tx0, rx0) = mpsc::channel();
+        for lr in 0..self.mode.local_world_size() {
+            self.cmd_txs[lr].send(WorkerCmd::ProfileDecode {
+                dp_batches: dp_batches.clone(),
+                q_len,
+                reply: if lr == 0 { Some(tx0.clone()) } else { None },
+            })?;
+        }
+        rx0.recv()?
+    }
+
+    fn set_mtp_config_local(&self, cfg: MtpConfig) -> Result<()> {
+        let local_world = self.mode.local_world_size();
+        let mut rxs = Vec::with_capacity(local_world);
+        for lr in 0..local_world {
+            let (tx, rx) = mpsc::channel();
+            rxs.push(rx);
+            self.cmd_txs[lr].send(WorkerCmd::SetMtpConfig { cfg, reply: Some(tx) })?;
+        }
+        for rx in rxs {
+            rx.recv()??;
+        }
+        Ok(())
+    }
+
+    fn set_disable_graph_local(&self, disable: bool) -> Result<()> {
+        let local_world = self.mode.local_world_size();
+        let mut rxs = Vec::with_capacity(local_world);
+        for lr in 0..local_world {
+            let (tx, rx) = mpsc::channel();
+            rxs.push(rx);
+            self.cmd_txs[lr].send(WorkerCmd::SetDisableGraph { disable, reply: Some(tx) })?;
+        }
+        for rx in rxs {
+            rx.recv()??;
+        }
+        Ok(())
+    }
+
+    fn probe_moe_amax_local(&self, dp_batches: Vec<Vec<DecodeSeqInput>>, q_len: usize) -> Result<MoeAmaxStats> {
+        let (tx0, rx0) = mpsc::channel();
+        for lr in 0..self.mode.local_world_size() {
+            self.cmd_txs[lr].send(WorkerCmd::ProbeMoeAmax {
+                dp_batches: dp_batches.clone(),
+                q_len,
+                reply: if lr == 0 { Some(tx0.clone()) } else { None },
+            })?;
+        }
+        rx0.recv()?
+    }
+
+    /// Run the lockstep worker loop on non-master cluster nodes (`node_rank > 0`) until master shuts down.
+    pub fn serve_cluster_worker(&self) -> Result<()> {
+        let worker_mtx = self
+            .cluster_worker
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("serve_cluster_worker called on non-worker node"))?;
+        let mut worker = worker_mtx.lock().unwrap();
+        tracing::info!(
+            "Cluster worker node {} entering lockstep serving loop (mode={}, kv_blocks={}, mtp={})",
+            self.cluster.node_rank,
+            self.mode.name(),
+            self.num_kv_blocks,
+            self.mtp_enabled
+        );
+        loop {
+            let cmd = worker.recv_cmd()?;
+            match cmd {
+                ClusterStepCmd::Prefill {
+                    dp_batches,
+                    save_hidden_for_mtp,
+                } => {
+                    let resp = match self.prefill_local(dp_batches, save_hidden_for_mtp) {
+                        Ok(outs) => ClusterStepResp::Prefill(outs),
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::DecodeStep {
+                    dp_batches,
+                    q_len,
+                    save_hidden_for_mtp,
+                } => {
+                    let resp = match self.decode_step_local(dp_batches, q_len, save_hidden_for_mtp) {
+                        Ok(outs) => ClusterStepResp::DecodeStep(outs),
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::MtpSyncAndDraft { dp_seqs, k_draft } => {
+                    let resp = match self.mtp_sync_and_draft_local(dp_seqs, k_draft) {
+                        Ok(outs) => ClusterStepResp::MtpSyncAndDraft(outs),
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::ProfileDecode { dp_batches, q_len } => {
+                    let resp = match self.profile_decode_local(dp_batches, q_len) {
+                        Ok(_) => ClusterStepResp::Ack,
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::SetMtpConfig { cfg } => {
+                    let resp = match self.set_mtp_config_local(cfg) {
+                        Ok(()) => ClusterStepResp::Ack,
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::SetDisableGraph { disable } => {
+                    let resp = match self.set_disable_graph_local(disable) {
+                        Ok(()) => ClusterStepResp::Ack,
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::ProbeMoeAmax { dp_batches, q_len } => {
+                    let resp = match self.probe_moe_amax_local(dp_batches, q_len) {
+                        Ok(_) => ClusterStepResp::Ack,
+                        Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::Shutdown => {
+                    let _ = worker.send_resp(&ClusterStepResp::Ack);
+                    tracing::info!(
+                        "Cluster worker node {} received Shutdown from master",
+                        self.cluster.node_rank
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn prefill(
@@ -3259,30 +3647,32 @@ impl Glm53Engine {
         save_hidden_for_mtp: bool,
     ) -> Result<Vec<Vec<PrefillSeqOutput>>> {
         let dp_size = self.mode.dp_size();
-        let tp_size = self.mode.tp_size();
         assert_eq!(dp_batches.len(), dp_size);
-        let mut rxs = Vec::with_capacity(dp_size);
-        for r in 0..8 {
-            let is_dp_leader = (r % tp_size) == 0;
-            let reply = if is_dp_leader {
-                let (tx, rx) = mpsc::channel();
-                rxs.push(rx);
-                Some(tx)
-            } else {
-                None
-            };
-            self.cmd_txs[r].send(WorkerCmd::Prefill {
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::Prefill {
                 dp_batches: dp_batches.clone(),
                 save_hidden_for_mtp,
-                reply,
             })?;
         }
-        let mut out = Vec::with_capacity(dp_size);
-        for rx in rxs {
-            let mut v = rx.recv()??;
-            out.push(v.pop().unwrap_or_default());
+        let local_outs = self.prefill_local(dp_batches, save_hidden_for_mtp)?;
+        let mut by_dp: Vec<Option<Vec<PrefillSeqOutput>>> = vec![None; dp_size];
+        for (dp_rank, outs) in local_outs {
+            by_dp[dp_rank] = Some(outs);
         }
-        Ok(out)
+        if let Some(ref mut m) = master_guard {
+            for (_node_rank, resp) in m.collect_resps()? {
+                match resp {
+                    ClusterStepResp::Prefill(remote_outs) => {
+                        for (dp_rank, outs) in remote_outs {
+                            by_dp[dp_rank] = Some(outs);
+                        }
+                    }
+                    other => bail!("Unexpected cluster prefill response: {other:?}"),
+                }
+            }
+        }
+        Ok(by_dp.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
 
     pub fn decode_step(
@@ -3292,31 +3682,33 @@ impl Glm53Engine {
         save_hidden_for_mtp: bool,
     ) -> Result<Vec<Vec<DecodeSeqOutput>>> {
         let dp_size = self.mode.dp_size();
-        let tp_size = self.mode.tp_size();
         assert_eq!(dp_batches.len(), dp_size);
-        let mut rxs = Vec::with_capacity(dp_size);
-        for r in 0..8 {
-            let is_dp_leader = (r % tp_size) == 0;
-            let reply = if is_dp_leader {
-                let (tx, rx) = mpsc::channel();
-                rxs.push(rx);
-                Some(tx)
-            } else {
-                None
-            };
-            self.cmd_txs[r].send(WorkerCmd::DecodeStep {
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::DecodeStep {
                 dp_batches: dp_batches.clone(),
                 q_len,
                 save_hidden_for_mtp,
-                reply,
             })?;
         }
-        let mut out = Vec::with_capacity(dp_size);
-        for rx in rxs {
-            let mut v = rx.recv()??;
-            out.push(v.pop().unwrap_or_default());
+        let local_outs = self.decode_step_local(dp_batches, q_len, save_hidden_for_mtp)?;
+        let mut by_dp: Vec<Option<Vec<DecodeSeqOutput>>> = vec![None; dp_size];
+        for (dp_rank, outs) in local_outs {
+            by_dp[dp_rank] = Some(outs);
         }
-        Ok(out)
+        if let Some(ref mut m) = master_guard {
+            for (_node_rank, resp) in m.collect_resps()? {
+                match resp {
+                    ClusterStepResp::DecodeStep(remote_outs) => {
+                        for (dp_rank, outs) in remote_outs {
+                            by_dp[dp_rank] = Some(outs);
+                        }
+                    }
+                    other => bail!("Unexpected cluster decode response: {other:?}"),
+                }
+            }
+        }
+        Ok(by_dp.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
 
     pub fn mtp_sync_and_draft(
@@ -3325,80 +3717,86 @@ impl Glm53Engine {
         k_draft: usize,
     ) -> Result<Vec<Vec<Vec<i32>>>> {
         let dp_size = self.mode.dp_size();
-        let tp_size = self.mode.tp_size();
         assert_eq!(dp_seqs.len(), dp_size);
-        let mut rxs = Vec::with_capacity(dp_size);
-        for r in 0..8 {
-            let is_dp_leader = (r % tp_size) == 0;
-            let reply = if is_dp_leader {
-                let (tx, rx) = mpsc::channel();
-                rxs.push(rx);
-                Some(tx)
-            } else {
-                None
-            };
-            self.cmd_txs[r].send(WorkerCmd::MtpSyncAndDraft {
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::MtpSyncAndDraft {
                 dp_seqs: dp_seqs.clone(),
                 k_draft,
-                reply,
             })?;
         }
-        let mut out = Vec::with_capacity(dp_size);
-        for rx in rxs {
-            let mut v = rx.recv()??;
-            out.push(v.pop().unwrap_or_default());
+        let local_outs = self.mtp_sync_and_draft_local(dp_seqs, k_draft)?;
+        let mut by_dp: Vec<Option<Vec<Vec<i32>>>> = vec![None; dp_size];
+        for (dp_rank, outs) in local_outs {
+            by_dp[dp_rank] = Some(outs);
         }
-        Ok(out)
+        if let Some(ref mut m) = master_guard {
+            for (_node_rank, resp) in m.collect_resps()? {
+                match resp {
+                    ClusterStepResp::MtpSyncAndDraft(remote_outs) => {
+                        for (dp_rank, outs) in remote_outs {
+                            by_dp[dp_rank] = Some(outs);
+                        }
+                    }
+                    other => bail!("Unexpected cluster MTP response: {other:?}"),
+                }
+            }
+        }
+        Ok(by_dp.into_iter().map(|o| o.unwrap_or_default()).collect())
     }
 
     pub fn profile_decode(&self, dp_batches: Vec<Vec<DecodeSeqInput>>, q_len: usize) -> Result<StepProfile> {
-        let (tx0, rx0) = mpsc::channel();
-        for r in 0..8 {
-            self.cmd_txs[r].send(WorkerCmd::ProfileDecode {
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::ProfileDecode {
                 dp_batches: dp_batches.clone(),
                 q_len,
-                reply: if r == 0 { Some(tx0.clone()) } else { None },
             })?;
         }
-        rx0.recv()?
+        let prof = self.profile_decode_local(dp_batches, q_len)?;
+        if let Some(ref mut m) = master_guard {
+            let _ = m.collect_resps()?;
+        }
+        Ok(prof)
     }
 
     pub fn set_mtp_config(&self, cfg: MtpConfig) -> Result<()> {
-        let mut rxs = Vec::with_capacity(8);
-        for r in 0..8 {
-            let (tx, rx) = mpsc::channel();
-            rxs.push(rx);
-            self.cmd_txs[r].send(WorkerCmd::SetMtpConfig { cfg, reply: Some(tx) })?;
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::SetMtpConfig { cfg })?;
         }
-        for rx in rxs {
-            rx.recv()??;
+        self.set_mtp_config_local(cfg)?;
+        if let Some(ref mut m) = master_guard {
+            let _ = m.collect_resps()?;
         }
         Ok(())
     }
 
     pub fn set_disable_graph(&self, disable: bool) -> Result<()> {
-        let mut rxs = Vec::with_capacity(8);
-        for r in 0..8 {
-            let (tx, rx) = mpsc::channel();
-            rxs.push(rx);
-            self.cmd_txs[r].send(WorkerCmd::SetDisableGraph { disable, reply: Some(tx) })?;
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::SetDisableGraph { disable })?;
         }
-        for rx in rxs {
-            rx.recv()??;
+        self.set_disable_graph_local(disable)?;
+        if let Some(ref mut m) = master_guard {
+            let _ = m.collect_resps()?;
         }
         Ok(())
     }
 
     pub fn probe_moe_amax(&self, dp_batches: Vec<Vec<DecodeSeqInput>>, q_len: usize) -> Result<MoeAmaxStats> {
-        let (tx0, rx0) = mpsc::channel();
-        for r in 0..8 {
-            self.cmd_txs[r].send(WorkerCmd::ProbeMoeAmax {
+        let mut master_guard = self.cluster_master.as_ref().map(|m| m.lock().unwrap());
+        if let Some(ref mut m) = master_guard {
+            m.broadcast_cmd(&ClusterStepCmd::ProbeMoeAmax {
                 dp_batches: dp_batches.clone(),
                 q_len,
-                reply: if r == 0 { Some(tx0.clone()) } else { None },
             })?;
         }
-        rx0.recv()?
+        let stats = self.probe_moe_amax_local(dp_batches, q_len)?;
+        if let Some(ref mut m) = master_guard {
+            let _ = m.collect_resps()?;
+        }
+        Ok(stats)
     }
 
     /// Pre-capture critical `B=1` decode & Layer 78 MTP `AclGraph` buckets into scratch block 0
@@ -3446,6 +3844,12 @@ impl Glm53Engine {
 
 impl Drop for Glm53Engine {
     fn drop(&mut self) {
+        if let Some(ref master_mtx) = self.cluster_master {
+            if let Ok(mut m) = master_mtx.lock() {
+                let _ = m.broadcast_cmd(&ClusterStepCmd::Shutdown);
+                let _ = m.collect_resps();
+            }
+        }
         for tx in &self.cmd_txs {
             let _ = tx.send(WorkerCmd::Shutdown);
         }

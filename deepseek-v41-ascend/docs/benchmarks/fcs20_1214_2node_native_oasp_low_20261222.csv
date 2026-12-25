@@ -1,0 +1,21 @@
+task,trial_id,reward,exception,octos_exit,trial_s,agent_s,llm_calls,input_tokens,cache_tokens,cache_hit_pct,output_tokens,octos_error
+yanagiorigami/frontier-cs-11,frontier-cs-11__vxdwsKZ,0.0,AgentTimeoutError,137,1832.17,1800.17,20,946962,925696,97.75,111872,
+yanagiorigami/frontier-cs-113,frontier-cs-113__cKHNXrC,0.0,,1,1254.88,1221.27,12,422781,407296,96.34,85925,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Last command error: Tool 'exec_command' timed out after 120 seconds
+yanagiorigami/frontier-cs-120,frontier-cs-120__mHMfvt7,0.0,AgentTimeoutError,137,1832.81,1800.17,17,877476,864000,98.46,70478,
+yanagiorigami/frontier-cs-14,frontier-cs-14__NryQxrU,0.1723920409388,,0,540.14,500.74,13,355815,346624,97.42,26261,
+yanagiorigami/frontier-cs-145,frontier-cs-145__6aangVX,0.0,,1,1395.05,1361.62,42,2728437,2699008,98.92,104008,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+yanagiorigami/frontier-cs-151,frontier-cs-151__8SCJ7ny,0.5590795542250302,AgentTimeoutError,137,2039.66,1800.12,41,2575378,2539008,98.59,85350,
+yanagiorigami/frontier-cs-158,frontier-cs-158__siqHQcP,0.3330164794207,AgentTimeoutError,137,1848.93,1800.18,37,2787388,2745856,98.51,88362,
+yanagiorigami/frontier-cs-175,frontier-cs-175__odRrWcZ,0.5848571981226667,AgentTimeoutError,137,1844.06,1800.17,36,1704570,1678592,98.48,97835,
+yanagiorigami/frontier-cs-183,frontier-cs-183__CyaHWPQ,0.3142620231736,AgentTimeoutError,137,1841.22,1800.15,26,925761,910848,98.39,97307,
+yanagiorigami/frontier-cs-187,frontier-cs-187__2Yugfcb,0.6001134446341,AgentTimeoutError,137,1841.13,1800.11,29,750487,731392,97.46,29654,
+yanagiorigami/frontier-cs-243,frontier-cs-243__xduysTW,0.0,AgentTimeoutError,137,1834.96,1800.13,2,19360,19200,99.17,8467,
+yanagiorigami/frontier-cs-249,frontier-cs-249__27GJfYJ,0.0,AgentTimeoutError,137,1833.1,1800.13,1,8806,8704,98.84,87,
+yanagiorigami/frontier-cs-25,frontier-cs-25__gGzesn8,0.0,AgentTimeoutError,137,1836.27,1800.18,4,86076,82432,95.77,33079,
+yanagiorigami/frontier-cs-27,frontier-cs-27__6QaEdqt,0.0,AgentTimeoutError,137,1833.55,1800.18,1,8804,8704,98.86,88,
+yanagiorigami/frontier-cs-5,frontier-cs-5__Nk7aPeU,0.0,AgentTimeoutError,137,1832.27,1800.17,1,8804,8704,98.86,88,
+yanagiorigami/frontier-cs-50,frontier-cs-50__hwP5BWi,0.417375,AgentTimeoutError,137,1928.08,1800.07,15,396105,386304,97.53,21859,
+yanagiorigami/frontier-cs-54,frontier-cs-54__qxeDKo4,0.0,AgentTimeoutError,137,1835.06,1800.16,5,97682,83968,85.96,27088,
+yanagiorigami/frontier-cs-6,frontier-cs-6__LvkWPYh,0.0,AgentTimeoutError,137,1830.42,1800.07,1,8805,8704,98.85,88,
+yanagiorigami/frontier-cs-68,frontier-cs-68__5z739Bq,0.0,AgentTimeoutError,137,1833.75,1800.11,1,8806,8704,98.84,87,
+yanagiorigami/frontier-cs-85,frontier-cs-85__4mPD4SB,0.0,AgentTimeoutError,137,1832.74,1800.15,2,19261,17408,90.38,143,

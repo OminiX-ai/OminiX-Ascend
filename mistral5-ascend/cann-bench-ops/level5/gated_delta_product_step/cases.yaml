@@ -1,0 +1,19 @@
+cases:
+- operator: GatedDeltaProductStep
+  case_id: 1
+  input_shape: [[1, 3520], [1, 3860], [5], [5], [5, 64, 128]]
+  dtype: [bfloat16, bfloat16, float32, float32, float32]
+  attrs: {save_snaps: false, lower_bound: -20.0, q_scale: 0.0883883476}
+  note: "Mistral 5 TP8 decode T=1 (H=5)"
+- operator: GatedDeltaProductStep
+  case_id: 2
+  input_shape: [[4, 3520], [4, 3860], [5], [5], [5, 64, 128]]
+  dtype: [bfloat16, bfloat16, float32, float32, float32]
+  attrs: {save_snaps: true, lower_bound: -20.0, q_scale: 0.0883883476}
+  note: "Mistral 5 TP8 Depth-3 MTP verify T=4 with snapshots"
+- operator: GatedDeltaProductStep
+  case_id: 3
+  input_shape: [[128, 3520], [128, 3860], [5], [5], [5, 64, 128]]
+  dtype: [bfloat16, bfloat16, float32, float32, float32]
+  attrs: {save_snaps: false, lower_bound: -20.0, q_scale: 0.0883883476}
+  note: "Mistral 5 TP8 prefill T=128"

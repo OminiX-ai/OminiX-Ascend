@@ -22,6 +22,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--aiv-profile") {
         return run_aiv_profile();
     }
+    if args.iter().any(|a| a == "--cluster-hccl-smoke") {
+        return run_cluster_hccl_smoke();
+    }
     println!("=== Pure-Rust CANN 9.3.0 + 8x Ascend 910B1 Hardware Smoke & Microbenchmark ===");
     let _rt = AclRuntime::init()?;
     let n_dev = AclRuntime::device_count()?;
@@ -1404,5 +1407,251 @@ fn run_aiv_profile() -> Result<()> {
         let kv_fus_ms = t1.elapsed().as_secs_f64() * 1000.0 / 50.0;
         println!("  bc={bc:3} | old_120={kv_ms:5.2}ms vs fused_40={kv_fus_ms:5.2}ms ({:.2}x, {:+.2}ms) | bit_diffs={bit_diffs} max_d={max_d:.5}", kv_ms / kv_fus_ms, kv_fus_ms - kv_ms);
     }
+    Ok(())
+}
+
+/// 2-Node 16× Ascend 910B1 RoCE HCCL Smoke & Microbenchmark!
+/// Run simultaneously on both servers:
+///   Node 0: DSV41_NODE_RANK=0 DSV41_MASTER_ADDR=192.168.23.132:29500 HCCL_IF_IP=192.168.23.132 HCCL_SOCKET_IFNAME=enp67s0f0 dsv41-ascend-smoke --cluster-hccl-smoke
+///   Node 1: DSV41_NODE_RANK=1 DSV41_MASTER_ADDR=192.168.23.132:29500 HCCL_IF_IP=192.168.23.184 HCCL_SOCKET_IFNAME=enp67s0f0 dsv41-ascend-smoke --cluster-hccl-smoke
+fn run_cluster_hccl_smoke() -> Result<()> {
+    use deepseek_v41_ascend::cluster::{ClusterMaster, ClusterWorker, ModelFingerprint};
+    use deepseek_v41_ascend::config::{ClusterConfig, ParallelPlan};
+
+    let mode = ParallelPlan::from_env("cluster-throughput")?;
+    let cluster = ClusterConfig::from_env(mode)?;
+    let local_n = mode.local_world_size();
+    let world_size = mode.world_size();
+    let local_devices: Vec<i32> = (0..local_n as i32).collect();
+    println!(
+        "=== {}-Node {}x Ascend 910B RoCE HCCL Smoke (mode={}, node={}/{}, master={:?}, rank_table={:?}) ===",
+        cluster.nnodes,
+        world_size,
+        mode.name(),
+        cluster.node_rank,
+        cluster.nnodes,
+        cluster.master_addr,
+        cluster.rank_table_file
+    );
+    let _rt = AclRuntime::init()?;
+    let n_dev = AclRuntime::device_count()? as usize;
+    println!("[1/5] aclInit OK — detected {n_dev} local Ascend NPUs");
+    anyhow::ensure!(n_dev >= local_n, "Need {local_n} local NPUs, found {n_dev}");
+
+    let dummy_fp = ModelFingerprint {
+        num_hidden_layers: 40,
+        vocab_size: 129_280,
+        hidden_size: 5_120,
+        n_routed_experts: 384,
+        dspark_n_routed_experts: 128,
+        load_mtp: true,
+        max_seqs: 36,
+    };
+
+    let t0 = Instant::now();
+    let mut _master_hold: Option<ClusterMaster> = None;
+    let mut _worker_hold: Option<ClusterWorker> = None;
+    let rank_offset = mode.global_rank(cluster.node_rank, 0);
+    let ep_comms = if let Some(ref rt_path) = cluster.rank_table_file {
+        let t1 = Instant::now();
+        let comms = HcclHandle::init_cluster_info_parallel(
+            &local_devices,
+            world_size,
+            rank_offset,
+            rt_path,
+        )?;
+        println!(
+            "[2/5] HcclCommInitClusterInfo({world_size}) OK in {:.2}s (local0 global_rank={}, name='{}')",
+            t1.elapsed().as_secs_f64(),
+            comms[0].rank,
+            comms[0].name
+        );
+        let t_ctrl = Instant::now();
+        if cluster.is_master() {
+            let mut master = ClusterMaster::accept_and_bootstrap_roce(
+                &cluster,
+                mode,
+                &dummy_fp,
+                comms[0].comm,
+            )?;
+            let agreed = master.negotiate_kv_plan(4096, None)?;
+            println!(
+                "[3/5] Shared-comm RoCE control plane + KV plan ({agreed} blocks) OK in {:.3}s",
+                t_ctrl.elapsed().as_secs_f64()
+            );
+            _master_hold = Some(master);
+        } else {
+            let mut worker = ClusterWorker::connect_and_bootstrap_roce(
+                &cluster,
+                mode,
+                &dummy_fp,
+                comms[0].comm,
+            )?;
+            let agreed = worker.report_and_receive_kv_plan(60 * 1024 * 1024 * 1024, 4096)?;
+            println!(
+                "[3/5] Shared-comm RoCE control plane + KV plan ({agreed} blocks) OK in {:.3}s",
+                t_ctrl.elapsed().as_secs_f64()
+            );
+            _worker_hold = Some(worker);
+        }
+        comms
+    } else {
+        let root_info = if cluster.is_master() {
+            let info = HcclHandle::get_root_info_on_device(local_devices[0])?;
+            let master = ClusterMaster::accept_and_bootstrap(&cluster, mode, &dummy_fp, &info)?;
+            _master_hold = Some(master);
+            info
+        } else {
+            let (worker, info) = ClusterWorker::connect_and_bootstrap(&cluster, mode, &dummy_fp)?;
+            _worker_hold = Some(worker);
+            info
+        };
+        println!(
+            "[2/5] TCP rendezvous + 4108-byte HcclRootInfo exchanged in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+
+        let t1 = Instant::now();
+        let comms = HcclHandle::init_root_info_parallel(
+            &local_devices,
+            world_size,
+            rank_offset,
+            &root_info,
+        )?;
+        println!(
+            "[3/5] HcclCommInitRootInfo({world_size}) OK in {:.2}s (local0 global_rank={}, name='{}')",
+            t1.elapsed().as_secs_f64(),
+            comms[0].rank,
+            comms[0].name
+        );
+        comms
+    };
+
+    let t2 = Instant::now();
+    let tp8_comms = HcclHandle::init_all(&local_devices)?;
+    println!(
+        "[4/5] Intra-node HCCS TP{local_n} comm OK in {:.2}s (name='{}')",
+        t2.elapsed().as_secs_f64(),
+        tp8_comms[0].name
+    );
+
+    let expected_sum = (world_size * (world_size + 1) / 2) as f32;
+    let barrier = Arc::new(Barrier::new(local_n));
+    let mut handles = Vec::new();
+    for (local_rank, (ep_comm, tp_comm)) in ep_comms.into_iter().zip(tp8_comms.into_iter()).enumerate() {
+        let global_rank = rank_offset + local_rank;
+        let b = Arc::clone(&barrier);
+        handles.push(
+            std::thread::Builder::new()
+                .name(format!("roce-r{global_rank}"))
+                .stack_size(16 * 1024 * 1024)
+                .spawn(move || -> Result<()> {
+                    let ctx = DeviceCtx::new(local_rank as i32, 64 * 1024 * 1024)?;
+
+                    // Verify cross-node AllReduce sum = 1 + 2 + ... + world_size
+                    let count = 32 * 5120usize;
+                    let val = bf16::from_f32((global_rank + 1) as f32);
+                    let send = Tensor::from_slice(local_rank as i32, &[32, 5120], DType::BF16, &vec![val; count])?;
+                    let recv = Tensor::empty(local_rank as i32, &[32, 5120], DType::BF16)?;
+                    b.wait();
+                    ep_comm.all_reduce_sum(send.buf.ptr, recv.buf.ptr, count as u64, DType::BF16, ctx.stream)?;
+                    ctx.sync()?;
+                    let mut out = vec![bf16::ZERO; 4];
+                    recv.buf.copy_to_host(&mut out)?;
+                    assert!(
+                        (out[0].to_f32() - expected_sum).abs() < 1e-1,
+                        "global_rank {global_rank}: expected {expected_sum}, got {}",
+                        out[0].to_f32()
+                    );
+
+                    // Verify intra-node TP AllReduce sum
+                    b.wait();
+                    tp_comm.all_reduce_sum(send.buf.ptr, recv.buf.ptr, count as u64, DType::BF16, ctx.stream)?;
+                    ctx.sync()?;
+                    recv.buf.copy_to_host(&mut out)?;
+                    let expected_local: f32 = ((rank_offset + 1)..=(rank_offset + local_n)).sum::<usize>() as f32;
+                    assert!(
+                        (out[0].to_f32() - expected_local).abs() < 1e-1,
+                        "global_rank {global_rank}: expected intra-node sum {expected_local}, got {}",
+                        out[0].to_f32()
+                    );
+
+                    // Benchmark real DS4F-1214 EP AllGather(10304 B/row) + ReduceScatter(5120 BF16/row)
+                    // across 40 layers for tl in [1, 4, 8, 16, 32]
+                    let ws_i64 = world_size as i64;
+                    for &tl in &[1i64, 4, 8, 16, 32] {
+                        let pack_bytes = 10304i64;
+                        let ag_send = Tensor::zeros(&ctx, &[tl, pack_bytes], DType::I8)?;
+                        let ag_recv = Tensor::zeros(&ctx, &[tl * ws_i64, pack_bytes], DType::I8)?;
+                        let rs_send = Tensor::zeros(&ctx, &[tl * ws_i64, 5120], DType::BF16)?;
+                        let rs_recv = Tensor::zeros(&ctx, &[tl, 5120], DType::BF16)?;
+                        ctx.sync()?;
+
+                        // Warmup
+                        for _ in 0..5 {
+                            ep_comm.all_gather(ag_send.buf.ptr, ag_recv.buf.ptr, (tl * pack_bytes) as u64, DType::I8, ctx.stream)?;
+                            ep_comm.reduce_scatter_sum(rs_send.buf.ptr, rs_recv.buf.ptr, (tl * 5120) as u64, DType::BF16, ctx.stream)?;
+                        }
+                        ctx.sync()?;
+                        b.wait();
+
+                        let iters = 40;
+                        let ts = Instant::now();
+                        for _ in 0..iters {
+                            ep_comm.all_gather(ag_send.buf.ptr, ag_recv.buf.ptr, (tl * pack_bytes) as u64, DType::I8, ctx.stream)?;
+                        }
+                        ctx.sync()?;
+                        let ag_us = ts.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+                        let ts2 = Instant::now();
+                        for _ in 0..iters {
+                            ep_comm.reduce_scatter_sum(rs_send.buf.ptr, rs_recv.buf.ptr, (tl * 5120) as u64, DType::BF16, ctx.stream)?;
+                        }
+                        ctx.sync()?;
+                        let rs_us = ts2.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+                        if global_rank == 0 {
+                            let ag_kb = (tl * ws_i64 * pack_bytes) as f64 / 1024.0;
+                            let rs_kb = (tl * ws_i64 * 5120 * 2) as f64 / 1024.0;
+                            let total_40l_ms = (ag_us + rs_us) * 40.0 / 1000.0;
+                            println!(
+                                "  EP{world_size} tl={tl:2} (t_ep={:3}) | AG({ag_kb:7.1} KB)={ag_us:6.1} us | RS({rs_kb:7.1} KB)={rs_us:6.1} us | 40L EP{world_size} comm={total_40l_ms:5.2} ms",
+                                tl * ws_i64
+                            );
+                        }
+                    }
+
+                    // Benchmark cross-node RoCE AllReduce bandwidth at 64 MiB
+                    let bw_elems = 32 * 1024 * 1024usize; // 64 MiB BF16
+                    let bw_s = Tensor::zeros(&ctx, &[bw_elems as i64], DType::BF16)?;
+                    let bw_r = Tensor::zeros(&ctx, &[bw_elems as i64], DType::BF16)?;
+                    ctx.sync()?;
+                    for _ in 0..3 {
+                        ep_comm.all_reduce_sum(bw_s.buf.ptr, bw_r.buf.ptr, bw_elems as u64, DType::BF16, ctx.stream)?;
+                    }
+                    ctx.sync()?;
+                    b.wait();
+                    let tbw = Instant::now();
+                    for _ in 0..10 {
+                        ep_comm.all_reduce_sum(bw_s.buf.ptr, bw_r.buf.ptr, bw_elems as u64, DType::BF16, ctx.stream)?;
+                    }
+                    ctx.sync()?;
+                    let bw_ms = tbw.elapsed().as_secs_f64() * 1e3 / 10.0;
+                    if global_rank == 0 {
+                        let size_gb = (bw_elems * 2) as f64 / 1e9;
+                        let alg_bw = size_gb / (bw_ms / 1e3);
+                        let bus_bw = alg_bw * 2.0 * ((world_size.saturating_sub(1)) as f64 / (world_size as f64));
+                        println!(
+                            "[5/5] {world_size}-NPU RoCE AllReduce(64 MiB): {bw_ms:.2} ms | algBW={alg_bw:.2} GB/s | busBW={bus_bw:.2} GB/s"
+                        );
+                    }
+                    Ok(())
+                })?,
+        );
+    }
+    for h in handles {
+        h.join().expect("thread panicked")?;
+    }
+    println!("ALL 16-NPU CROSS-NODE RoCE HCCL CHECKS PASSED (node={})!", cluster.node_rank);
     Ok(())
 }

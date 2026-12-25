@@ -199,9 +199,31 @@ extern "C" {
         rank: u32,
         comm: *mut HcclComm,
     ) -> HcclResult;
+    pub fn HcclCommInitClusterInfo(
+        cluster_info: *const c_char,
+        rank: u32,
+        comm: *mut HcclComm,
+    ) -> HcclResult;
     pub fn HcclGetCommName(comm: HcclComm, comm_name: *mut c_char) -> HcclResult;
     pub fn HcclCommDestroy(comm: HcclComm) -> HcclResult;
     pub fn HcclGetErrorString(code: HcclResult) -> *const c_char;
+
+    pub fn HcclSend(
+        send_buf: *mut c_void,
+        count: u64,
+        data_type: i32,
+        dest_rank: u32,
+        comm: HcclComm,
+        stream: AclrtStream,
+    ) -> HcclResult;
+    pub fn HcclRecv(
+        recv_buf: *mut c_void,
+        count: u64,
+        data_type: i32,
+        src_rank: u32,
+        comm: HcclComm,
+        stream: AclrtStream,
+    ) -> HcclResult;
 
     pub fn HcclAllReduce(
         send_buf: *mut c_void,
@@ -443,6 +465,38 @@ extern "C" {
         executor: *mut *mut AclOpExecutor,
     ) -> AclnnStatus;
     pub fn aclnnGroupedMatmulWeightNz(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    // Grouped Matmul V5 (Group-32/128 W4A16 ND for native 1214 MXFP4 -> INT4 experts)
+    pub fn aclnnGroupedMatmulV5GetWorkspaceSize(
+        x: *const AclTensorList,
+        weight: *const AclTensorList,
+        bias_opt: *const AclTensorList,
+        scale_opt: *const AclTensorList,
+        offset_opt: *const AclTensorList,
+        antiquant_scale_opt: *const AclTensorList,
+        antiquant_offset_opt: *const AclTensorList,
+        per_token_scale_opt: *const AclTensorList,
+        group_list_opt: *const AclTensor,
+        act_input_opt: *const AclTensorList,
+        act_quant_scale_opt: *const AclTensorList,
+        act_quant_offset_opt: *const AclTensorList,
+        split_item: i64,
+        group_type: i64,
+        group_list_type: i64,
+        act_type: i64,
+        tuning_config_opt: *mut AclIntArray,
+        out: *mut AclTensorList,
+        act_feature_out_opt: *mut AclTensorList,
+        dyn_quant_scale_out_opt: *mut AclTensorList,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnGroupedMatmulV5(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut AclOpExecutor,
@@ -1152,6 +1206,19 @@ extern "C" {
         executor: *mut *mut AclOpExecutor,
     ) -> AclnnStatus;
     pub fn aclnnSilu(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut AclOpExecutor,
+        stream: AclrtStream,
+    ) -> AclnnStatus;
+
+    pub fn aclnnGeluGetWorkspaceSize(
+        self_t: *const AclTensor,
+        out: *mut AclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut AclOpExecutor,
+    ) -> AclnnStatus;
+    pub fn aclnnGelu(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut AclOpExecutor,

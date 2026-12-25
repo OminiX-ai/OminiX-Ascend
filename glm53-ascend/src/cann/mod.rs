@@ -1,6 +1,7 @@
 pub mod aiv_ops;
 pub mod ffi;
 
+pub use ffi::HcclRootInfo;
 use anyhow::{bail, Result};
 use ffi::*;
 use std::ffi::{c_void, CStr, CString};
@@ -282,6 +283,8 @@ pub struct DeviceCtx {
     pub eager_pinned_off: usize,
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
+    /// Shared unified Ascend C AIV kernels from `ominix-aiv-kernels`.
+    pub shared_aiv: ominix_aiv::AivKernels,
 }
 
 unsafe impl Send for DeviceCtx {}
@@ -326,6 +329,7 @@ impl DeviceCtx {
         )?;
         let empty_bf16_0 = Tensor::empty(device_id, &[0], DType::BF16)?;
         let custom_aiv = CustomAivKernels::load()?;
+        let shared_aiv = ominix_aiv::AivKernels::load().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(Self {
             device_id,
             stream,
@@ -349,6 +353,7 @@ impl DeviceCtx {
             eager_pinned: None,
             eager_pinned_off: 0,
             custom_aiv,
+            shared_aiv,
         })
     }
 
@@ -1332,6 +1337,11 @@ impl HcclHandle {
         Ok(info)
     }
 
+    pub fn get_root_info_on_device(device_id: i32) -> Result<HcclRootInfo> {
+        check_acl(unsafe { aclrtSetDevice(device_id) }, "aclrtSetDevice(get_root_info)")?;
+        Self::get_root_info()
+    }
+
     pub fn init_root_info(world_size: usize, root_info: &HcclRootInfo, rank: usize) -> Result<Self> {
         let mut comm: HcclComm = ptr::null_mut();
         check_hccl(
@@ -1352,6 +1362,40 @@ impl HcclHandle {
             world_size,
             name,
         })
+    }
+
+    /// Initialize cross-node HCCL communicators concurrently across all local devices on this node
+    /// via `HcclCommInitRootInfo` (one OS thread per local NPU so all global ranks join together
+    /// without deadlocking).
+    pub fn init_root_info_parallel(
+        local_devices: &[i32],
+        world_size: usize,
+        rank_offset: usize,
+        root_info: &HcclRootInfo,
+    ) -> Result<Vec<Self>> {
+        let mut handles = Vec::with_capacity(local_devices.len());
+        for (local_idx, &dev_id) in local_devices.iter().enumerate() {
+            let global_rank = rank_offset + local_idx;
+            let info = root_info.clone();
+            let h = std::thread::Builder::new()
+                .name(format!("hccl-init-r{global_rank}"))
+                .spawn(move || -> Result<Self> {
+                    check_acl(
+                        unsafe { aclrtSetDevice(dev_id) },
+                        "aclrtSetDevice(init_root_info_parallel)",
+                    )?;
+                    Self::init_root_info(world_size, &info, global_rank)
+                })?;
+            handles.push((global_rank, h));
+        }
+        let mut out = Vec::with_capacity(local_devices.len());
+        for (global_rank, h) in handles {
+            let comm = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("HCCL init thread panicked for global_rank={global_rank}"))??;
+            out.push(comm);
+        }
+        Ok(out)
     }
 
     pub fn init_all(devices: &[i32]) -> Result<Vec<Self>> {

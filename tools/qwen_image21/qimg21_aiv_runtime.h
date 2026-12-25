@@ -93,6 +93,7 @@ private:
     Qimg21AivRuntime() = default;
     bool ready_ = false;
     bool attempted_ = false;
+    void *shared_aiv_ = nullptr;
     aclrtBinHandle bin_ = nullptr;
     aclrtFuncHandle fn_adaln_ = nullptr;
     aclrtFuncHandle fn_qk_rope_ = nullptr;

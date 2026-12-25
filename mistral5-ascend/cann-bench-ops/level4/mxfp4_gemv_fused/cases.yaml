@@ -1,0 +1,19 @@
+cases:
+- operator: MxFp4GemvFused
+  case_id: 1
+  input_shape: [[1, 1536], [7168, 768], [7168, 48]]
+  dtype: [bfloat16, uint8, uint8]
+  attrs: {mode: 1, param: 16.0}
+  note: "Mistral 5 expert w1 + clamped_relu2 T=1"
+- operator: MxFp4GemvFused
+  case_id: 2
+  input_shape: [[4, 1536], [7168, 768], [7168, 48]]
+  dtype: [bfloat16, uint8, uint8]
+  attrs: {mode: 1, param: 16.0}
+  note: "Mistral 5 expert w1 + clamped_relu2 MTP-3 T=4"
+- operator: MxFp4GemvFused
+  case_id: 3
+  input_shape: [[1, 7168], [1536, 3584], [1536, 224], [1]]
+  dtype: [bfloat16, uint8, uint8, float32]
+  attrs: {mode: 2, param: 0.0}
+  note: "Mistral 5 expert w2 + routed alpha accumulation T=1"

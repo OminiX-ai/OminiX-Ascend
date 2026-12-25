@@ -44,43 +44,32 @@ pub fn glm53_fused_rms_norm_bf16_i8(
     if t <= 0 {
         return Ok(());
     }
-    let (yi8_ptr, ysc_ptr, do_quant) = match y_i8_sc_opt {
-        Some((yi8, ysc)) => (yi8.buf.ptr, ysc.buf.ptr, 1i64),
-        None => (ptr::null_mut(), ptr::null_mut(), 0i64),
+    let (yi8_ptr, ysc_ptr, flags) = match y_i8_sc_opt {
+        Some((yi8, ysc)) => (
+            yi8.buf.ptr,
+            ysc.buf.ptr,
+            ominix_aiv::NORM_BF16_EMIT_BF16
+                | ominix_aiv::NORM_BF16_EMIT_I8
+                | ominix_aiv::NORM_BF16_ROUND_BEFORE_QUANT,
+        ),
+        None => (ptr::null_mut(), ptr::null_mut(), ominix_aiv::NORM_BF16_EMIT_BF16),
     };
-    #[repr(C)]
-    struct Args {
-        x: *mut c_void,
-        gamma: *mut c_void,
-        y_bf16: *mut c_void,
-        y_i8: *mut c_void,
-        y_sc: *mut c_void,
-        t: i64,
-        d: i64,
-        do_quant: i64,
-        eps_bits: u64,
-    }
-    let mut args = Args {
-        x: x_bf16.buf.ptr,
-        gamma: gamma_bf16.buf.ptr,
-        y_bf16: y_bf16_out.buf.ptr,
-        y_i8: yi8_ptr,
-        y_sc: ysc_ptr,
-        t,
-        d,
-        do_quant,
-        eps_bits: eps.to_bits() as u64,
-    };
-    let blocks = (t as u32).clamp(1, 48);
     unsafe {
-        launch_aiv(
-            ctx.custom_aiv.fn_rms_norm_bf16_i8,
-            blocks,
+        ctx.shared_aiv.launch_rmsnorm_quant_i8_bf16(
             ctx.stream,
-            &mut args,
-            "glm53_fused_rms_norm_bf16_i8",
+            x_bf16.buf.ptr,
+            ptr::null_mut(),
+            gamma_bf16.buf.ptr,
+            y_bf16_out.buf.ptr,
+            yi8_ptr,
+            ysc_ptr,
+            t,
+            d,
+            eps,
+            flags,
         )
     }
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Kernel 2: Single-pass residual Add + RMSNorm + optional dynamic INT8 quant (`D <= 6144`).
@@ -490,46 +479,49 @@ pub fn glm53_fused_swiglu(
     if t <= 0 {
         return Ok(());
     }
-    let (y_bf16_ptr, y_i8_ptr, y_sc_ptr, do_quant) = match (y_bf16_opt, y_i8_sc_opt) {
-        (_, Some((yi8, ysc))) => (ptr::null_mut(), yi8.buf.ptr, ysc.buf.ptr, 1i64),
-        (Some(ybf), None) => {
-            let mode = if x_gu_bf16.dtype == DType::F16 && ybf.dtype == DType::F16 {
-                2i64
-            } else {
-                0i64
-            };
-            (ybf.buf.ptr, ptr::null_mut(), ptr::null_mut(), mode)
+    match (y_bf16_opt, y_i8_sc_opt) {
+        (_, Some((yi8, ysc))) => unsafe {
+            ctx.shared_aiv.launch_swiglu_quant_i8_bf16(
+                ctx.stream,
+                x_gu_bf16.buf.ptr,
+                ptr::null_mut(),
+                yi8.buf.ptr,
+                ysc.buf.ptr,
+                t,
+                n,
+                0.0,
+                ominix_aiv::SWIGLU_EMIT_I8 | ominix_aiv::SWIGLU_ROUND_BEFORE_QUANT,
+            )
         }
-        (None, None) => return Ok(()),
-    };
-    #[repr(C)]
-    struct Args {
-        x_gu: *mut c_void,
-        y_bf16: *mut c_void,
-        y_i8: *mut c_void,
-        y_sc: *mut c_void,
-        t: i64,
-        n: i64,
-        do_quant: i64,
-    }
-    let mut args = Args {
-        x_gu: x_gu_bf16.buf.ptr,
-        y_bf16: y_bf16_ptr,
-        y_i8: y_i8_ptr,
-        y_sc: y_sc_ptr,
-        t,
-        n,
-        do_quant,
-    };
-    let blocks = (t as u32).clamp(1, 48);
-    unsafe {
-        launch_aiv(
-            ctx.custom_aiv.fn_swiglu,
-            blocks,
-            ctx.stream,
-            &mut args,
-            "glm53_fused_swiglu",
-        )
+        .map_err(|e| anyhow::anyhow!("{e}")),
+        (Some(ybf), None) if x_gu_bf16.dtype == DType::F16 && ybf.dtype == DType::F16 => unsafe {
+            ctx.shared_aiv.launch_swiglu_quant_i8_f16(
+                ctx.stream,
+                x_gu_bf16.buf.ptr,
+                ybf.buf.ptr,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                t,
+                n,
+                ominix_aiv::SWIGLU_EMIT_FLOAT16,
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("{e}")),
+        (Some(ybf), None) => unsafe {
+            ctx.shared_aiv.launch_swiglu_quant_i8_bf16(
+                ctx.stream,
+                x_gu_bf16.buf.ptr,
+                ybf.buf.ptr,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                t,
+                n,
+                0.0,
+                ominix_aiv::SWIGLU_EMIT_FLOAT16,
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("{e}")),
+        (None, None) => Ok(()),
     }
 }
 

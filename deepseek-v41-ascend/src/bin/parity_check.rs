@@ -1,6 +1,6 @@
 use anyhow::Result;
 use deepseek_v41_ascend::chat::{ChatRequest, Detok, Template, ThinkSplit, Tokens};
-use deepseek_v41_ascend::config::ParallelMode;
+use deepseek_v41_ascend::config::{ClusterConfig, ParallelPlan};
 use deepseek_v41_ascend::dspark::DsparkProposeBatch;
 use deepseek_v41_ascend::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
 use deepseek_v41_ascend::model::{DeepSeekV41Engine, StepBatch};
@@ -92,35 +92,43 @@ fn main() -> Result<()> {
     let mode_str = args.get(2).map(|s| s.as_str()).unwrap_or("perf");
     let arg3 = args.get(3).map(|s| s.as_str());
     let spec_k: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let mode = ParallelMode::from_str_name(mode_str)?;
+    let mode = ParallelPlan::from_str_name(mode_str)?;
+    let cluster = ClusterConfig::from_env(mode)?;
 
     if arg3 == Some("--diag") {
         return run_diag(&model_dir, mode);
     }
     if arg3 == Some("--byte-exact") {
-        return run_byte_exact_suite(&model_dir, mode);
+        return run_byte_exact_suite(&model_dir, mode, cluster);
     }
     if arg3 == Some("--tbo-bench") {
         return run_tbo_bench(&model_dir, mode);
     }
 
     let load_mtp = spec_k > 0;
+    let engine = DeepSeekV41Engine::load_with_cluster(&model_dir, mode, load_mtp, Some(64), 16, cluster.clone())?;
+    if !cluster.is_master() {
+        return engine.serve_cluster_worker();
+    }
+
     let golden_path = resolve_golden_ref_path(arg3)?;
 
     let cases: Vec<GoldenCase> = serde_json::from_str(&std::fs::read_to_string(&golden_path)?)?;
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tokens = Tokens::load(&model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    println!("=== Pure-Rust DeepSeek-V4.1-Flash 8x910B1 Golden Parity Check ===");
+    println!("=== Pure-Rust DeepSeek-V4.1-Flash Ascend 910B1 Golden Parity Check ===");
     println!(
-        "mode={} (DP={} TP={} EP=8) | spec_k={spec_k} | {} golden cases",
+        "mode={} (DP={} TP={} EP={} DSparkEP={}, nnodes={} local_npus={}) | spec_k={spec_k} | {} golden cases",
         mode.name(),
         mode.dp_size(),
         mode.tp_size(),
+        mode.ep_size(),
+        mode.dspark_ep_size(),
+        cluster.nnodes,
+        mode.local_world_size(),
         cases.len()
     );
-
-    let engine = DeepSeekV41Engine::load(&model_dir, mode, load_mtp, Some(64), 16)?;
     if load_mtp {
         engine.warmup_dspark_graphs(&[(1, spec_k)])?;
     }
@@ -192,6 +200,8 @@ fn main() -> Result<()> {
             return_top_logprobs: 5,
             return_full_logits: false,
             is_dummy: false,
+            vision_row_indices: Vec::new(),
+            vision_embeds_bf16: Vec::new(),
         };
         let mut dp_batches = vec![prefill_batch];
         while dp_batches.len() < mode.dp_size() {
@@ -236,6 +246,8 @@ fn main() -> Result<()> {
                     return_top_logprobs: if gen_ids.len() < 8 { 5 } else { 0 },
                     return_full_logits: false,
                     is_dummy: false,
+                    vision_row_indices: Vec::new(),
+                    vision_embeds_bf16: Vec::new(),
                 };
                 let mut dp_b = vec![dec_batch];
                 while dp_b.len() < mode.dp_size() {
@@ -315,6 +327,8 @@ fn main() -> Result<()> {
                     return_top_logprobs: 0,
                     return_full_logits: false,
                     is_dummy: false,
+                    vision_row_indices: Vec::new(),
+                    vision_embeds_bf16: Vec::new(),
                 };
                 let mut dp_b = vec![verify_batch];
                 while dp_b.len() < mode.dp_size() {
@@ -448,7 +462,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_diag(model_dir: &str, mode: ParallelMode) -> Result<()> {
+fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tokens = Tokens::load(model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     let engine = DeepSeekV41Engine::load(model_dir, mode, false, Some(64), 16)?;
@@ -501,6 +515,8 @@ fn run_diag(model_dir: &str, mode: ParallelMode) -> Result<()> {
                 return_top_logprobs: if is_last { 3 } else { 0 },
                 return_full_logits: false,
                 is_dummy: false,
+                vision_row_indices: Vec::new(),
+                vision_embeds_bf16: Vec::new(),
             };
             let mut dp_b = vec![batch];
             while dp_b.len() < mode.dp_size() { dp_b.push(StepBatch::dummy()); }
@@ -535,6 +551,8 @@ fn run_diag(model_dir: &str, mode: ParallelMode) -> Result<()> {
                 return_top_logprobs: 0,
                 return_full_logits: false,
                 is_dummy: false,
+                vision_row_indices: Vec::new(),
+                vision_embeds_bf16: Vec::new(),
             };
             let mut dp_b = vec![dec];
             while dp_b.len() < mode.dp_size() { dp_b.push(StepBatch::dummy()); }
@@ -621,7 +639,7 @@ fn run_single_greedy(
     engine: &DeepSeekV41Engine,
     blk_mgr: &mut PrefixBlockManager,
     tokens: &Tokens,
-    mode: ParallelMode,
+    mode: ParallelPlan,
     prompt_ids: &[i32],
     max_tokens: usize,
     spec_k: usize,
@@ -662,6 +680,8 @@ fn run_single_greedy(
         return_top_logprobs: 5,
         return_full_logits: false,
         is_dummy: false,
+        vision_row_indices: Vec::new(),
+        vision_embeds_bf16: Vec::new(),
     };
     let mut dp_b = vec![prefill_batch];
     while dp_b.len() < mode.dp_size() {
@@ -702,6 +722,8 @@ fn run_single_greedy(
                 return_top_logprobs: if gen_ids.len() < 8 { 5 } else { 0 },
                 return_full_logits: false,
                 is_dummy: false,
+                vision_row_indices: Vec::new(),
+                vision_embeds_bf16: Vec::new(),
             };
             let mut dp_d = vec![dec_batch];
             while dp_d.len() < mode.dp_size() {
@@ -777,6 +799,8 @@ fn run_single_greedy(
                 return_top_logprobs: 0,
                 return_full_logits: false,
                 is_dummy: false,
+                vision_row_indices: Vec::new(),
+                vision_embeds_bf16: Vec::new(),
             };
             let mut dp_v = vec![verify_batch];
             while dp_v.len() < mode.dp_size() {
@@ -849,14 +873,19 @@ fn run_single_greedy(
     Ok((gen_ids, lp_bits, dec_tps, avg_acc))
 }
 
-fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
+fn run_byte_exact_suite(model_dir: &str, mode: ParallelPlan, cluster: ClusterConfig) -> Result<()> {
+    let engine = DeepSeekV41Engine::load_with_cluster(model_dir, mode, true, Some(64), 16, cluster.clone())?;
+    if !cluster.is_master() {
+        return engine.serve_cluster_worker();
+    }
+
     let golden_path = resolve_golden_ref_path(None)?;
     let cases: Vec<GoldenCase> =
         serde_json::from_str(&std::fs::read_to_string(&golden_path)?)?;
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tokens = Tokens::load(model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    println!("=== ADR-0002 Byte-Identical Verification Suite ({}) ===", mode.name());
+    println!("=== ADR-0002 Byte-Identical Verification Suite ({}, nnodes={}) ===", mode.name(), cluster.nnodes);
     println!(
         "HCCL_DETERMINISTIC={:?} | DSV41_ACL_DET={:?} | DSV41_EARLY_START={:?}",
         std::env::var("HCCL_DETERMINISTIC").ok(),
@@ -864,7 +893,6 @@ fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
         std::env::var("DSV41_EARLY_START").ok()
     );
 
-    let engine = DeepSeekV41Engine::load(model_dir, mode, true, Some(64), 16)?;
     engine.warmup_decode_graphs(&[1])?;
     engine.warmup_dspark_graphs(&[(1, 5)])?;
     let mut blk_mgr = PrefixBlockManager::new(engine.num_kv_blocks);
@@ -1014,15 +1042,16 @@ fn run_byte_exact_suite(model_dir: &str, mode: ParallelMode) -> Result<()> {
 
 /// Measure exact `AclGraph` step latency + bit-exact `R1 == R2` determinism & logit fingerprint
 /// across batch sizes `(b_cap, q_len)` to verify TBO Ping-Pong speedup & bit-exact parity!
-fn run_tbo_bench(model_dir: &str, mode: ParallelMode) -> Result<()> {
+fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
     let tbo_on = std::env::var("DSV41_ENABLE_TBO").unwrap_or_default();
     let tbo_min = std::env::var("DSV41_TBO_MIN_B").unwrap_or_else(|_| "16".to_string());
     println!("=== TBO Ping-Pong Hardware Bench & Bit-Exact Verification ===");
     println!(
-        "mode={} (DP={} TP={} EP=8) | DSV41_ENABLE_TBO={:?} | DSV41_TBO_MIN_B={}",
+        "mode={} (DP={} TP={} EP={}) | DSV41_ENABLE_TBO={:?} | DSV41_TBO_MIN_B={}",
         mode.name(),
         mode.dp_size(),
         mode.tp_size(),
+        mode.ep_size(),
         tbo_on,
         tbo_min
     );
@@ -1082,6 +1111,8 @@ fn run_tbo_bench(model_dir: &str, mode: ParallelMode) -> Result<()> {
                 return_top_logprobs: ret_lp,
                 return_full_logits: false,
                 is_dummy: false,
+                vision_row_indices: Vec::new(),
+                vision_embeds_bf16: Vec::new(),
             }
         };
 
