@@ -8,11 +8,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include "../qwen_tts/cp_cann_symbols.h"
 #include <string>
 #include <vector>
 
 struct qwen_asr_ctx {
     std::unique_ptr<AsrTextDecoderCannEngine> engine;
+    int device_id = 0;
+    std::mutex mu;
 };
 
 namespace {
@@ -63,6 +67,7 @@ qwen_asr_ctx_t* qwen_asr_load(const qwen_asr_load_params_t* params) {
     cfg.warmup_on_init  = (params->warmup_on_init != 0);
 
     auto ctx = std::make_unique<qwen_asr_ctx>();
+    ctx->device_id = cfg.device_id;
     ctx->engine = std::make_unique<AsrTextDecoderCannEngine>();
     if (!ctx->engine->init(cfg)) {
         return nullptr;
@@ -82,6 +87,10 @@ int qwen_asr_transcribe_pcm(
     if (!ctx || !ctx->engine || !samples_16k || num_samples == 0 || !text_out) {
         return -1;
     }
+    std::lock_guard<std::mutex> guard(ctx->mu);
+#ifdef QWEN_TTS_HAS_CP_CANN
+    if (g_cann.aclrtSetDevice) { g_cann.aclrtSetDevice(ctx->device_id); }
+#endif
     *text_out = nullptr;
     std::vector<float> audio(samples_16k, samples_16k + num_samples);
     std::string text;
@@ -99,6 +108,10 @@ int qwen_asr_transcribe_file(
     if (!ctx || !ctx->engine || !audio_path || !text_out) {
         return -1;
     }
+    std::lock_guard<std::mutex> guard(ctx->mu);
+#ifdef QWEN_TTS_HAS_CP_CANN
+    if (g_cann.aclrtSetDevice) { g_cann.aclrtSetDevice(ctx->device_id); }
+#endif
     *text_out = nullptr;
     std::string text;
     if (!ctx->engine->transcribe_file(audio_path, text)) {
@@ -118,6 +131,10 @@ int qwen_asr_transcribe_batch_pcm(
         batch_size <= 0 || !texts_out) {
         return -1;
     }
+    std::lock_guard<std::mutex> guard(ctx->mu);
+#ifdef QWEN_TTS_HAS_CP_CANN
+    if (g_cann.aclrtSetDevice) { g_cann.aclrtSetDevice(ctx->device_id); }
+#endif
     std::vector<std::vector<float>> audios(static_cast<size_t>(batch_size));
     for (int i = 0; i < batch_size; ++i) {
         texts_out[i] = nullptr;

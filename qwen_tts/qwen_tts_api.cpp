@@ -12,6 +12,9 @@
 #include "speech_tokenizer_encoder.h"
 #include "speech_tokenizer_decoder.h"
 #include "bpe_tokenizer.h"
+#ifdef QWEN_TTS_HAS_CP_CANN
+#include "cp_cann_symbols.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +78,33 @@ qwen_tts_ctx_t* qwen_tts_load(
     ctx->load_cp_override     = cp_override     ? cp_override     : "";
     ctx->load_n_gpu_layers    = n_gpu_layers;
     ctx->load_n_threads       = n_threads;
+
+    // Fast single-instance path for high-level synthesize() callers (e.g. OminiX-API / multimodal co-hosting):
+    // avoids loading duplicate primitive Talker+Vocoder (~5 GiB HBM saved!)
+    const char* synth_only_env = std::getenv("QWEN_TTS_API_SYNTH_ONLY");
+    if (synth_only_env && synth_only_env[0] == '1') {
+        auto synth = std::make_unique<QwenTTS>();
+        QwenTTSParams load_params;
+        load_params.model_dir     = ctx->load_model_dir;
+        load_params.tokenizer_dir = ctx->load_tokenizer_dir;
+        load_params.talker_model  = ctx->load_talker_override;
+        load_params.cp_model      = ctx->load_cp_override;
+        load_params.n_threads     = ctx->load_n_threads;
+        load_params.n_gpu_layers  = ctx->load_n_gpu_layers;
+        load_params.cp_cann       = true;
+        load_params.native_talker = true;
+        if (!synth->load(load_params)) {
+            fprintf(stderr, "[qwen_tts_api] synth-only QwenTTS::load failed\n");
+            delete ctx;
+            return nullptr;
+        }
+        ctx->synth = std::move(synth);
+        ctx->hidden_size = 2048;
+        ctx->vocab_size  = 3072;
+        ctx->has_speaker_encoder = true;
+        ctx->has_tokenizer_encoder = true;
+        return ctx;
+    }
 
     // Load BPE tokenizer
     if (!ctx->bpe_tokenizer.load(tdir + "vocab.json", tdir + "merges.txt")) {
@@ -410,6 +440,9 @@ int qwen_tts_synthesize(
     if (!in->text || !in->mode) return -1;
 
     std::lock_guard<std::mutex> guard(ctx->synth_mu);
+#ifdef QWEN_TTS_HAS_CP_CANN
+    if (g_cann.aclrtSetDevice) { g_cann.aclrtSetDevice(0); }
+#endif
 
     // Lazy-init the QwenTTS wrapper on first call. Reuses the same model dir,
     // tokenizer dir, and GGUF overrides passed to qwen_tts_load(). This
@@ -496,6 +529,9 @@ int qwen_tts_synthesize_stream(
     }
 
     std::lock_guard<std::mutex> guard(ctx->synth_mu);
+#ifdef QWEN_TTS_HAS_CP_CANN
+    if (g_cann.aclrtSetDevice) { g_cann.aclrtSetDevice(0); }
+#endif
 
     if (!ctx->synth) {
         auto synth = std::make_unique<QwenTTS>();
