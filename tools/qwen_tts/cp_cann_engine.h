@@ -714,6 +714,9 @@ private:
     std::vector<V2LayerWeights> v2_layers_;
     std::vector<qwen_cann::W8A8Weight> v2_lm_heads_; // 15 × [cp_hidden, vocab]
     std::vector<void *> v2_codec_embs_f16_dev_;      // 15 × F16 [vocab, talker_hidden]
+    std::vector<void *> v2_proj_codec_embs_f16_dev_; // 15 × F16 [vocab, cp_hidden] precomputed proj(emb)+bias!
+    std::vector<float>  v2_proj_w_f32_host_;         // [cp_hidden, talker_hidden]
+    std::vector<float>  v2_proj_b_f32_host_;         // [cp_hidden]
 
     // Fixed device buffers for single-graph 15-group execution.
     // v2_in_pair_f16_dev_ holds [pos0_talker_hidden, pos1_g0_emb] contiguously
@@ -778,6 +781,7 @@ private:
     bool ensure_v2_batch_buffers_(int need_b);
     void run_v2_cp_prefill2_dev_f16_();
     void run_v2_cp_step_dev_f16_(void *in_talker_f16_dev, int pos);
+    void run_v2_cp_aiv_step_(void *in_f16_dev, int pos, bool already_projected, int lm_head_g);
     void run_v2_all_groups_ops_(int top_k, float inv_temp, bool greedy);
     bool ensure_v2_frame_graph_(int top_k, float inv_temp, bool greedy);
     void run_v2_cp_batch_prefill2_(int B);

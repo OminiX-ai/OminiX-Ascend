@@ -385,6 +385,14 @@ bool load_once() {
                      g_cann.aclnnAddmmWeightNzGetWorkspaceSize);
     resolve_optional(h_op, "aclnnAddmmWeightNz",
                      g_cann.aclnnAddmmWeightNz);
+    resolve_optional(h_op, "aclnnTanhGetWorkspaceSize", g_cann.aclnnTanhGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnTanh", g_cann.aclnnTanh);
+    resolve_optional(h_op, "aclnnConstantPadNdGetWorkspaceSize", g_cann.aclnnConstantPadNdGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnConstantPadNd", g_cann.aclnnConstantPadNd);
+    resolve_optional(h_op, "aclnnPermuteGetWorkspaceSize", g_cann.aclnnPermuteGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnPermute", g_cann.aclnnPermute);
+    resolve_optional(h_op, "aclnnSliceGetWorkspaceSize", g_cann.aclnnSliceGetWorkspaceSize);
+    resolve_optional(h_op, "aclnnSlice", g_cann.aclnnSlice);
 
     if (!ok) {
         // Wipe partial state so is_ready() reports false.

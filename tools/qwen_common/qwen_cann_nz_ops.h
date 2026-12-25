@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <thread>
 
 namespace qwen_cann {
 
@@ -70,6 +71,7 @@ inline bool ensure_workspace(void *&ws, size_t &ws_cap, uint64_t needed) {
 // ----------------------------------------------------------------------------
 struct W8A8Weight {
     void      *w_dev      = nullptr;
+    void      *w_rm_dev   = nullptr;  // Row-major [N, K] INT8 for 48-core AIV GEMV
     void      *scale_dev  = nullptr;
     aclTensor *w_t        = nullptr;
     aclTensor *scale_t    = nullptr;
@@ -81,6 +83,7 @@ struct W8A8Weight {
         destroy_tensor(w_t);
         destroy_tensor(scale_t);
         free_dev_ptr(w_dev);
+        free_dev_ptr(w_rm_dev);
         free_dev_ptr(scale_dev);
         K = N = 0;
         is_nz = false;
@@ -98,6 +101,7 @@ struct W8A8Weight {
         if (this != &o) {
             release();
             w_dev = o.w_dev; o.w_dev = nullptr;
+            w_rm_dev = o.w_rm_dev; o.w_rm_dev = nullptr;
             scale_dev = o.scale_dev; o.scale_dev = nullptr;
             w_t = o.w_t; o.w_t = nullptr;
             scale_t = o.scale_t; o.scale_t = nullptr;
@@ -112,21 +116,62 @@ struct W8A8Weight {
     // FRACTAL_NZ_C0_32 and frees the temporary ND buffer immediately.
     bool upload_from_i8_kn(aclrtStream stream, void *&ws, size_t &ws_cap,
                            const int8_t *w_kn, const float *scale_n,
-                           int64_t k_dim, int64_t n_dim, bool want_nz = true) {
+                           int64_t k_dim, int64_t n_dim, bool want_nz = true,
+                           bool also_rm = false) {
         release();
         K = k_dim;
         N = n_dim;
 
         const size_t w_bytes = static_cast<size_t>(K) * static_cast<size_t>(N);
+        const int64_t n_pad  = (N + 15) & ~15LL;
+        const size_t s_alloc = static_cast<size_t>(n_pad) * sizeof(float);
         const size_t s_bytes = static_cast<size_t>(N) * sizeof(float);
 
-        if (g_cann.aclrtMalloc(&scale_dev, s_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        if (g_cann.aclrtMalloc(&scale_dev, s_alloc, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
             return false;
         }
-        if (g_cann.aclrtMemcpy(scale_dev, s_bytes, scale_n, s_bytes,
+        std::vector<float> s_padded(static_cast<size_t>(n_pad), 0.0f);
+        std::memcpy(s_padded.data(), scale_n, s_bytes);
+        if (g_cann.aclrtMemcpy(scale_dev, s_alloc, s_padded.data(), s_alloc,
                                ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
             release();
             return false;
+        }
+        if (also_rm && (K & 1023) == 0 && (N & 15) == 0) {
+            // Cache-blocked multi-threaded transpose [K, N] -> [N, K] (<5ms/matrix!)
+            std::vector<int8_t> w_rm(w_bytes);
+            const int n_thr = (w_bytes >= (4ULL << 20)) ? 16 : 1;
+            auto worker = [&](int tid) {
+                const int64_t kb0 = (K * tid) / n_thr;
+                const int64_t kb1 = (K * (tid + 1)) / n_thr;
+                constexpr int64_t BLK = 64;
+                for (int64_t k0 = kb0; k0 < kb1; k0 += BLK) {
+                    const int64_t k1 = std::min(k0 + BLK, kb1);
+                    for (int64_t n0 = 0; n0 < N; n0 += BLK) {
+                        const int64_t n1 = std::min(n0 + BLK, N);
+                        for (int64_t k = k0; k < k1; ++k) {
+                            const int8_t *src = w_kn + k * N;
+                            for (int64_t n = n0; n < n1; ++n) {
+                                w_rm[static_cast<size_t>(n) * static_cast<size_t>(K) + static_cast<size_t>(k)] = src[n];
+                            }
+                        }
+                    }
+                }
+            };
+            if (n_thr == 1) {
+                worker(0);
+            } else {
+                std::vector<std::thread> ts;
+                ts.reserve(n_thr);
+                for (int t = 0; t < n_thr; ++t) ts.emplace_back(worker, t);
+                for (auto &th : ts) th.join();
+            }
+            if (g_cann.aclrtMalloc(&w_rm_dev, w_bytes, ACL_MEM_MALLOC_HUGE_FIRST) == ACL_SUCCESS) {
+                if (g_cann.aclrtMemcpy(w_rm_dev, w_bytes, w_rm.data(), w_bytes,
+                                       ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+                    free_dev_ptr(w_rm_dev);
+                }
+            }
         }
         scale_t = create_nd_tensor(scale_dev, ACL_FLOAT, {N});
         if (!scale_t) {
@@ -210,12 +255,12 @@ struct W8A8Weight {
     // Convenience: quantize host row-major F32 [N, K] -> W8A8 NZ/ND [K, N].
     bool upload_from_f32_nk(aclrtStream stream, void *&ws, size_t &ws_cap,
                             const float *src_nk, int64_t n_dim, int64_t k_dim,
-                            bool want_nz = true) {
+                            bool want_nz = true, bool also_rm = false) {
         std::vector<int8_t> w_i8;
         std::vector<float>  sc;
         qwen_quant::quantize_f32_nk_to_i8_kn(src_nk, n_dim, k_dim, w_i8, sc);
         return upload_from_i8_kn(stream, ws, ws_cap, w_i8.data(), sc.data(),
-                                 k_dim, n_dim, want_nz);
+                                 k_dim, n_dim, want_nz, also_rm);
     }
 };
 

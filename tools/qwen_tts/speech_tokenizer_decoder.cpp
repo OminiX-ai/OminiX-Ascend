@@ -1,4 +1,7 @@
 #include "speech_tokenizer_decoder.h"
+#if defined(QWEN_TTS_HAS_CP_CANN)
+#include "speech_tokenizer_decoder_cann.h"
+#endif
 #include "ggml.h"
 #include <chrono>
 #include <cmath>
@@ -696,9 +699,30 @@ bool SpeechTokenizerDecoder::load(const std::string &model_path,
     return true;
 }
 
+SpeechTokenizerDecoder::SpeechTokenizerDecoder() = default;
+SpeechTokenizerDecoder::~SpeechTokenizerDecoder() = default;
+
 bool SpeechTokenizerDecoder::load(const std::string &model_path,
                                    const ContextParams &npu_params,
                                    const ContextParams &cpu_params) {
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    if (getenv("VOC_CANN_DISABLE") == nullptr) {
+        int dev_id = 0;
+        if (npu_params.device_name.rfind("CANN", 0) == 0 && npu_params.device_name.size() > 4) {
+            dev_id = std::atoi(npu_params.device_name.c_str() + 4);
+        }
+        auto nat = std::make_unique<SpeechTokenizerDecoderCann>();
+        if (nat->load(model_path, dev_id)) {
+            cann_native_ = std::move(nat);
+            config_.output_sample_rate = 24000;
+            config_.decode_upsample_rate = 1920;
+            config_.num_quantizers = 16;
+            split_mode_ = true;
+            printf("[decoder] Native CANN 9.3 AclGraph Vocoder active on CANN%d (skipped ggml vocoder load!)\n", dev_id);
+            return true;
+        }
+    }
+#endif
     // Primary: CANN (fast, but fails for >99 total frames due to CANN buffer limit)
     session_ = std::make_unique<InferenceSession<SpeechTokenizerDecoderModel>>(
         model_path, npu_params);
@@ -724,6 +748,14 @@ bool SpeechTokenizerDecoder::decode(
 
     int n_q = (int)codes.size();
     int T = (int)codes[0].size();
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    if (cann_native_ && cann_native_->is_ready() && T <= 256) {
+        if (cann_native_->decode(codes, audio)) {
+            printf("[decoder] decoded %d frames -> %zu samples (CANN93-Native)\n", T, audio.size());
+            return true;
+        }
+    }
+#endif
 
     if (n_q != config_.num_quantizers) {
         printf("[decoder] expected %d quantizers, got %d\n",
@@ -821,6 +853,14 @@ bool SpeechTokenizerDecoder::forward_chunk(
         return false;
     }
 
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    if (prefer_cann && cann_native_ && cann_native_->is_ready()) {
+        if (cann_native_->decode(chunk_codes, chunk_audio)) {
+            if (used_cann_out) *used_cann_out = true;
+            return true;
+        }
+    }
+#endif
     // Try CANN first (fast path) if preferred and session exists.
     if (prefer_cann && session_) {
         if (decode_single_chunk(chunk_codes, chunk_audio, /*use_cann=*/true)) {

@@ -35,6 +35,7 @@ if(QWEN_TTS_CP_CANN)
         cp_cann_symbols.cpp
         talker_cann_engine.cpp
         talker_cann_engine_v2.cpp
+        speech_tokenizer_decoder_cann.cpp
         ../qwen_common/ascend_kernels/qwen_aiv_runtime.cpp
     )
     message(STATUS "qwen_tts: CP CANN engine ENABLED (+ native Talker + CANN 9.3 AIV V2 from ${QWEN_CANN_HOME})")
@@ -163,6 +164,7 @@ if(QWEN_TTS_CP_CANN)
     list(APPEND API_SRC_FILES
         cp_cann_engine.cpp
         cp_cann_engine_v2.cpp
+        speech_tokenizer_decoder_cann.cpp
         cp_cann_symbols.cpp
         talker_cann_engine.cpp
         talker_cann_engine_v2.cpp

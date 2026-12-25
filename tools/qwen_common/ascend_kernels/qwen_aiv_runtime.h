@@ -48,6 +48,15 @@ constexpr int64_t TTS_EMB_FLAG_ADD_CP     = 1LL << 2;
 constexpr int64_t TTS_EMB_FLAG_ADD_TRAIL  = 1LL << 3;
 constexpr int64_t TTS_EMB_FLAG_USE_DEV_G0 = 1LL << 4;
 
+// Kernel 11: qwen_fused_norm_gemv_i8_f16
+constexpr int64_t GEMV_FLAG_ADD_RESIDUAL = 1LL << 0;
+constexpr int64_t GEMV_FLAG_RMSNORM      = 1LL << 1;
+constexpr int64_t GEMV_FLAG_SWIGLU       = 1LL << 2;
+constexpr int64_t GEMV_FLAG_ARGMAX       = 1LL << 3;
+constexpr int64_t GEMV_FLAG_EMIT_NORM    = 1LL << 4;
+constexpr int64_t GEMV_FLAG_OUT_F32      = 1LL << 5;
+
+
 class QwenAivRuntime {
 public:
     QwenAivRuntime() = default;
@@ -185,6 +194,73 @@ public:
         void *g0_emb_out_f16, void *next_talker_out_f16,
         int32_t D, int32_t g0_id_scalar, int64_t flags) const;
 
+
+    // ------------------------------------------------------------------------
+    // Kernel 11: 48-Core Overflow-Proof Fold-Add INT8 GEMV (1,556 GB/s HBM2E!)
+    // ------------------------------------------------------------------------
+    bool launch_norm_gemv_i8_f16(
+        aclrtStream stream,
+        void *x_f16, void *residual_f16, void *res_out_f16, void *gamma_f32, void *norm_out_f16,
+        void *w_i8, void *w_scale_f32, void *y_out,
+        int32_t N, int32_t K, float eps, int64_t flags) const;
+
+    // ------------------------------------------------------------------------
+    // Kernel 12: Multi-Core Fused QK-Norm + NEOX RoPE + KV-Write + FlashDecode
+    // ------------------------------------------------------------------------
+    bool launch_qk_rope_flashdecode_f16(
+        aclrtStream stream,
+        void *qkv_f16, void *q_norm_w_f32, void *k_norm_w_f32,
+        void *rope_cos_f16, void *rope_sin_f16, void *pos_i32_dev,
+        void *k_cache_f16, void *v_cache_f16, void *attn_out_f16,
+        int32_t B, int32_t n_heads, int32_t n_kv, int32_t head_dim,
+        int64_t kv_stride_slots, float eps, float fa_scale) const;
+
+    // ------------------------------------------------------------------------
+    // Kernel 13: Finalize 48-core Partial ArgMax + Embed + pos/slot++
+    // ------------------------------------------------------------------------
+    bool launch_argmax48_embed_f16(
+        aclrtStream stream,
+        void *partial_argmax_u32, void *tok_embd_f16,
+        void *tok_id_i32_out, void *next_emb_f16,
+        void *pos_i32_dev, void *slot_i32_dev,
+        int32_t num_parts, int32_t D, int64_t flags) const;
+
+    // ------------------------------------------------------------------------
+    // Kernel 14: CP Sample + Precomputed Projected Emb + Talker Accum
+    // ------------------------------------------------------------------------
+    bool launch_cp_sample_proj_accum_f16(
+        aclrtStream stream,
+        void *logits_f16, void *codec_emb_f16, void *proj_codec_emb_f16,
+        void *step_seed_u64_dev, void *group_tokens_i32,
+        void *cp_next_res_f16, void *talker_accum_f16,
+        int32_t V, int32_t D_talker, int32_t D_cp,
+        int32_t group_idx, int32_t top_k, float inv_temp, int64_t flags) const;
+
+    // ------------------------------------------------------------------------
+    // Kernel 15: 48-Core Fused SnakeBeta (F32) for Native Vocoder
+    // ------------------------------------------------------------------------
+    bool launch_norm_gemm_b_i8_f16(
+        aclrtStream stream,
+        void *x_f16, void *residual_f16, void *res_out_f16, void *gamma_f32, void *norm_out_f16,
+        void *w_i8, void *w_scale_f32, void *y_out,
+        int32_t B, int32_t N, int32_t K, float eps, int64_t flags) const;
+
+    bool launch_norm_gemv_i4_f16(
+        aclrtStream stream,
+        void *x_f16, void *residual_f16, void *res_out_f16, void *gamma_f32, void *norm_out_f16,
+        void *w_i4_u8, void *w_scale_f32, void *y_out,
+        int32_t N, int32_t K, float eps, int64_t flags) const;
+
+    bool launch_enc_pack_pos_f16(
+        aclrtStream stream,
+        void *conv_out_f16, void *pos_emb_f16, void *map_i32, void *out_f16,
+        int32_t T, int32_t D) const;
+
+    bool launch_snake_beta_f32(
+        aclrtStream stream,
+        void *x_f32, void *a_f32, void *inv_b_f32, void *y_f32,
+        int32_t C, int32_t T) const;
+
 private:
     bool ready_ = false;
     void *bin_handle_ = nullptr;
@@ -198,6 +274,14 @@ private:
     void *fn_cp_attn_block_i8_ = nullptr;
     void *fn_flash_decode_gqa_f16_ = nullptr;
     void *fn_tts_next_emb_f16_ = nullptr;
+    void *fn_norm_gemv_i8_f16_ = nullptr;
+    void *fn_qk_rope_flashdecode_f16_ = nullptr;
+    void *fn_argmax48_embed_f16_ = nullptr;
+    void *fn_cp_sample_proj_accum_f16_ = nullptr;
+    void *fn_snake_beta_f32_ = nullptr;
+    void *fn_norm_gemv_i4_f16_ = nullptr;
+    aclrtFuncHandle fn_norm_gemm_b_i8_f16_ = nullptr;
+    aclrtFuncHandle fn_enc_pack_pos_f16_   = nullptr;
 };
 
 } // namespace qwen_aiv

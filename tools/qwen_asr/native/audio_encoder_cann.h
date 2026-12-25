@@ -15,6 +15,7 @@
 #include <aclnn/acl_meta.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../../qwen_common/qwen_cann_nz_ops.h"
@@ -73,6 +74,7 @@ private:
         void *ln2_b_f16 = nullptr;      // [d_model] F16
         qwen_cann::W8A8Weight fc1_w8a8; // [d_model, ffn_dim] I8 NZ
         void *fc1_b_f16 = nullptr;      // [ffn_dim] F16
+        aclTensor *fc1_b_t = nullptr;
         qwen_cann::W8A8Weight fc2_w8a8; // [ffn_dim, d_model] I8 NZ
         void *fc2_b_f16 = nullptr;      // [d_model] F16
         aclTensor *fc2_b_t = nullptr;
@@ -104,6 +106,8 @@ private:
 
     // Sinusoidal positional embeddings [max_source_positions, d_model] F16
     std::vector<float> pos_emb_host_;
+    void  *pos_emb_f16_dev_ = nullptr;
+    void  *enc_map_i32_dev_ = nullptr; size_t enc_map_cap_ = 0;
 
     // 24 Transformer layers
     std::vector<EncoderLayer> layers_;
@@ -112,6 +116,7 @@ private:
     void *ln_post_w_f16_ = nullptr, *ln_post_b_f16_ = nullptr;
     qwen_cann::W8A8Weight proj1_w8a8_; // [d_model, d_model] I8 NZ
     void *proj1_b_f16_ = nullptr;
+    aclTensor *proj1_b_t_ = nullptr;
     qwen_cann::W8A8Weight proj2_w8a8_; // [d_model, output_dim] I8 NZ
     void *proj2_b_f16_ = nullptr;
     aclTensor *proj2_b_t_ = nullptr;
@@ -138,6 +143,9 @@ private:
     void  *pse_mask_dev_   = nullptr; size_t pse_mask_cap_ = 0;
 
     aclScalar *one_scalar_f16_ = nullptr;
+    std::unordered_map<uint64_t, aclmdlRI> tf_graphs_;
+    std::unordered_map<uint64_t, aclmdlRI> conv_graphs_;
+    void invalidate_tf_graphs_();
 
     void release();
     bool ensure_buf_(void *&ptr, size_t &cap, size_t need);
@@ -146,7 +154,11 @@ private:
     bool run_conv2d_stack_(const std::vector<float> &padded_mel,
                            int batch_size, int mel_h, int mel_w,
                            std::vector<float> &conv_out_host);
-    bool run_transformer_on_device_(const std::vector<uint16_t> &hidden_f16_host,
+    bool run_conv2d_stack_f16_(const std::vector<float> &padded_mel, int batch_size, int mel_h, int mel_w, std::vector<uint16_t> *conv_out_f16_host);
+    bool run_conv2d_stack_from_f16_(const uint16_t *in_f16_host, int batch_size, int mel_h, int mel_w, std::vector<uint16_t> *conv_out_f16_host);
+    std::vector<uint16_t> conv_in_f16_host_buf_;
+    std::vector<int32_t>  enc_map_host_buf_;
+    bool run_transformer_on_device_(const std::vector<uint16_t> *hidden_f16_host,
                                     int batch_size, int seq_len,
                                     const std::vector<int> *valid_lens = nullptr);
 };

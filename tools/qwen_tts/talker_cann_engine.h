@@ -24,6 +24,7 @@
 #include <acl/acl.h>
 #include <aclnn/acl_meta.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <cstdint>
 
@@ -258,6 +259,33 @@ public:
     // ---- Batched Single-Step Decode & Batched Prefill (B = 1..16) ---------
     bool init_batch_kv(int max_batch, int max_seq_per_slot = 512);
     void copy_kv_to_batch_slot(int batch_idx, int seq_len);
+    bool copy_batch_slot_to_single_kv(int slot, int seq_len);
+    bool compact_batch_kv_slots(int old_b, const int *keep_src, int new_b, const int32_t *new_positions);
+
+    // Single-graph fused B=1 ASR decode:
+    // 28L AIV K11+K12 + fused FinalRMSNorm/lm_head(K11 ARGMAX) + K13(ArgMax48+Embed->cur_dev_+pos++)
+    bool forward_decode_asr_fused_b1(int &pos, bool upload_pos,
+                                     void *lm_w_rm_i8, void *lm_sc_f32,
+                                     void *tok_embd_f16, int vocab_size,
+                                     int32_t *tok_id_out,
+        const qwen_cann::W8A8Weight *lm_head_w8a8 = nullptr,
+        void *logits_f16_dev = nullptr);
+    bool forward_decode_asr_fused_b1_k(int &pos, bool upload_pos, int K,
+                                       void *lm_w_rm_i8, void *lm_sc_f32,
+                                       void *tok_embd_f16, int vocab_size,
+                                       int32_t *tok_ids_out,
+        const qwen_cann::W8A8Weight *lm_head_w8a8 = nullptr,
+        void *logits_f16_dev = nullptr);
+    void compute_prefill_final_norm_at(int row_idx);
+
+    // Single-graph fused B>=2 ASR decode:
+    // 28L Cube W8A8 NZ + K12 FlashDecode + fused FinalRMSNormQuant + lm_head + ArgMax+Embed->in_embeds_f16_dev
+    bool forward_decode_batch_asr_fused(int batch_size, const int32_t *positions,
+                                        void *in_embeds_f16_dev,
+                                        const qwen_cann::W8A8Weight &lm_head_w8a8,
+                                        void *tok_embd_f16_dev, int vocab_size,
+                                        void *logits_f16_dev, void *tok_id_i32_dev,
+                                        int32_t *tok_ids_host);
     void forward_prefill_batch_from_dev_f16(int batch_size, int seq_pad,
                                             const int32_t *valid_lens,
                                             const void *embeds_f16_dev,
@@ -278,6 +306,10 @@ public:
                                      const float *codec_emb_f32,
                                      int codec_vocab);
     bool has_tts_npu_head() const { return tts_npu_head_ready_; }
+    bool init_tts_text_proj(const float *fc1_w_nk, const float *fc1_b,
+                            const float *fc2_w_nk, const float *fc2_b);
+    bool has_tts_text_proj() const { return tp_ready_; }
+    bool project_text_embeddings_batch(const float *in_f32, float *out_f32, int n_tok);
     void upload_tts_trailing_text(const float *trailing_f32, int n_steps,
                                   const float *tts_pad_f32);
     // Run on-NPU W8A8 FRACTAL_NZ codec_head on `hidden_f16_dev` -> host F32 logits
@@ -451,7 +483,22 @@ private:
     // halves duplicated so NEOX-mode RotaryPositionEmbedding maps to the
     // HuggingFace/MLX rotate_half formula.
     void *rope_cos_dev_ = nullptr;  // F16
-    void *rope_sin_dev_ = nullptr;  // F16
+    void *rope_sin_dev_ = nullptr;
+    void *rope_cos_icl_dev_  = nullptr;
+    void *rope_sin_icl_dev_  = nullptr;
+    void *rope_cos_xvec_dev_ = nullptr;
+    void *rope_sin_xvec_dev_ = nullptr;
+    float rope_cache_speed_  = -1.0f;
+    // NPU batched text_proj MLP (fc1 [D,D] -> SiLU -> fc2 [D,D]) — 0.2ms vs 33ms CPU!
+    void *tp_fc1_wt_dev_ = nullptr;
+    void *tp_fc1_b_dev_  = nullptr;
+    void *tp_fc2_wt_dev_ = nullptr;
+    void *tp_fc2_b_dev_  = nullptr;
+    void *tp_in_dev_     = nullptr;
+    void *tp_h1_dev_     = nullptr;
+    void *tp_h2_dev_     = nullptr;
+    int   tp_buf_cap_    = 0;
+    bool  tp_ready_      = false;  // F16
 
     // RmsNorm rstd scratch: sized for the largest case (prefill QK-norm over
     // MAX_PREFILL rows × n_heads heads).
@@ -725,6 +772,9 @@ private:
     aclmdlRI single_decode_graphs_[NUM_DECODE_BUCKETS] = {};
     aclmdlRI single_decode_graphs_f32_[NUM_DECODE_BUCKETS] = {};
     aclmdlRI single_decode_graphs_tts_[NUM_DECODE_BUCKETS] = {};
+    static constexpr int MAX_V2_PREFILL_GRAPH_SEQ = 32;
+    aclmdlRI v2_prefill_graphs_[MAX_V2_PREFILL_GRAPH_SEQ + 1][2] = {};
+    std::unordered_map<int, aclmdlRI> v2_prefill_p9_graphs_;
     bool     use_flash_decode_aiv_ = false;
 
     // On-NPU TTS codec_head (W8A8 NZ) + codec_emb (F16) + trailing_text (F16)
@@ -766,6 +816,14 @@ private:
     static constexpr int NUM_BATCH_BUCKETS = 2; // KV view buckets: {256, batch_max_seq_}
     aclmdlRI batch_decode_graphs_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
     aclmdlRI batch_decode_graphs_tts_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
+    aclmdlRI batch_decode_graphs_asr_[MAX_BATCH_GRAPHS] = {};
+    void    *batch_asr_in_ptr_[MAX_BATCH_GRAPHS] = {};
+    void    *batch_asr_lm_ptr_[MAX_BATCH_GRAPHS] = {};
+    aclmdlRI asr_b1_fused_graph_ = nullptr;
+    void    *asr_b1_lm_w_ptr_    = nullptr;
+    void    *asr_b1_emb_ptr_     = nullptr;
+    void    *asr_partial_u32_dev_ = nullptr;
+    void    *asr_tok_id_dev_      = nullptr;
     void    *batch_graph_in_ptr_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS]  = {};
     void    *batch_graph_out_ptr_[MAX_BATCH_GRAPHS][NUM_BATCH_BUCKETS] = {};
 
@@ -782,6 +840,11 @@ private:
     void  *bp_pos_i32_dev_     = nullptr; size_t bp_pos_cap_    = 0;
     void  *bp_slot_i32_dev_    = nullptr; size_t bp_slot_cap_   = 0;
     void  *bp_causal_mask_dev_ = nullptr; size_t bp_mask_cap_   = 0;
+    void *bp_bool_mask_dev_ = nullptr;
+    int bp_cached_b_ = 0;
+    int bp_cached_s_ = 0;
+    std::unordered_map<uint64_t, aclmdlRI> bp_graphs_;
+    void   invalidate_bp_graphs_();
     bool   ensure_bp_buf_(void *&ptr, size_t &cap, size_t need);
 
     // Internal helpers implemented in talker_cann_engine_v2.cpp.

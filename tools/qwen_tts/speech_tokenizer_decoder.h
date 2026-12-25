@@ -168,10 +168,12 @@ private:
 };
 
 // High-level Speech Tokenizer Decoder interface
+class SpeechTokenizerDecoderCann;
+
 class SpeechTokenizerDecoder {
 public:
-    SpeechTokenizerDecoder() = default;
-    ~SpeechTokenizerDecoder() = default;
+    SpeechTokenizerDecoder();
+    ~SpeechTokenizerDecoder();
 
     // Single-session mode (CPU only, backward compat)
     bool load(const std::string &model_path, const ContextParams &params);
@@ -220,6 +222,7 @@ private:
     std::unique_ptr<InferenceSession<SpeechTokenizerDecoderModel>> session_;
     // CPU fallback session for long sequences (CANN fails at >100 total frames)
     std::unique_ptr<InferenceSession<SpeechTokenizerDecoderModel>> cpu_session_;
+    std::unique_ptr<SpeechTokenizerDecoderCann> cann_native_;
     static constexpr int CANN_MAX_FRAMES = 99;  // CANN decoder correct ≤99, fails ~100+ (CANN 8.5.0)
     static constexpr int CHUNK_SIZE = 96;       // chunk size per CANN pass
     static constexpr int OVERLAP_FRAMES = 72;   // must >= sliding_window (72) for correct attention context

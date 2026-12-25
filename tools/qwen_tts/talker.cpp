@@ -1,3 +1,4 @@
+#include <thread>
 #include "talker.h"
 #include "tts_transformer.h"
 #include "ggml.h"
@@ -73,22 +74,23 @@ static int sample_token(float *logits, int vocab_size,
         logits[i] /= temperature;
     }
 
-    // Build (token, logit) pairs for sorting
-    std::vector<std::pair<float, int>> candidates;
-    candidates.reserve(vocab_size);
+    // Build (token, logit) pairs using reused thread_local scratch + O(V) partial_sort
+    static thread_local std::vector<std::pair<float, int>> candidates;
+    candidates.clear();
+    if ((int)candidates.capacity() < vocab_size) candidates.reserve(vocab_size);
     for (int i = 0; i < vocab_size; i++) {
         if (logits[i] > -1e9f) {
             candidates.push_back({logits[i], i});
         }
     }
-
-    // Sort descending by logit
-    std::sort(candidates.begin(), candidates.end(),
-              [](auto &a, auto &b) { return a.first > b.first; });
-
-    // Top-K filter
+    auto cmp = [](const std::pair<float, int> &a, const std::pair<float, int> &b) {
+        return a.first > b.first;
+    };
     if (top_k > 0 && top_k < (int)candidates.size()) {
+        std::partial_sort(candidates.begin(), candidates.begin() + top_k, candidates.end(), cmp);
         candidates.resize(top_k);
+    } else {
+        std::sort(candidates.begin(), candidates.end(), cmp);
     }
 
     // Softmax
@@ -579,6 +581,9 @@ bool TalkerLLM::load_model(const std::string &talker_backbone_path,
                                        codec_emb_all.data() + static_cast<size_t>(r) * n_embd_,
                                        n_embd_);
                 }
+                talker_cann_engine_->init_tts_text_proj(
+                    tp_fc1_w_.data(), tp_fc1_b_.empty() ? nullptr : tp_fc1_b_.data(),
+                    tp_fc2_w_.data(), tp_fc2_b_.empty() ? nullptr : tp_fc2_b_.data());
                 if (talker_cann_engine_->init_tts_codec_head_and_emb(
                         codec_head_w_.data(), codec_emb_all.data(), cv)) {
                     if (cp_use_cann_ && cp_cann_engine_ &&
@@ -677,6 +682,12 @@ void TalkerLLM::apply_codec_head(const float *hidden, float *logits) {
 void TalkerLLM::lookup_text_projected(int token_id, float *out) {
     std::vector<float> tmp(n_embd_);
     lookup_text_embedding(token_id, tmp.data());
+#if defined(QWEN_TTS_HAS_CP_CANN)
+    if (talker_cann_engine_ && talker_cann_engine_->has_tts_text_proj() &&
+        talker_cann_engine_->project_text_embeddings_batch(tmp.data(), out, 1)) {
+        return;
+    }
+#endif
     apply_text_projection(tmp.data(), out);
 }
 
@@ -973,9 +984,23 @@ bool TalkerLLM::build_xvec_prefill(
     if (target_text_tokens.size() > 1) {
         trailing_text_len_ = (int)target_text_tokens.size(); // includes first token already consumed
         trailing_text_.resize((size_t)trailing_text_len_ * dim);
-        for (int i = 1; i < (int)target_text_tokens.size(); i++) {
-            lookup_text_projected(target_text_tokens[i],
-                                   trailing_text_.data() + (size_t)(i - 1) * dim);
+        const int n_tok = (int)target_text_tokens.size() - 1;
+        bool npu_tp_done = false;
+#if defined(QWEN_TTS_HAS_CP_CANN)
+        if (talker_cann_engine_ && talker_cann_engine_->has_tts_text_proj()) {
+            std::vector<float> raw_in((size_t)n_tok * dim);
+            for (int idx = 0; idx < n_tok; ++idx) {
+                lookup_text_embedding(target_text_tokens[idx + 1], raw_in.data() + (size_t)idx * dim);
+            }
+            npu_tp_done = talker_cann_engine_->project_text_embeddings_batch(
+                raw_in.data(), trailing_text_.data(), n_tok);
+        }
+#endif
+        if (!npu_tp_done) {
+            for (int i = 1; i < (int)target_text_tokens.size(); i++) {
+                lookup_text_projected(target_text_tokens[i],
+                                      trailing_text_.data() + (size_t)(i - 1) * dim);
+            }
         }
         // Last trailing position: tts_eos
         memcpy(trailing_text_.data() + (size_t)(trailing_text_len_ - 1) * dim,
@@ -986,12 +1011,17 @@ bool TalkerLLM::build_xvec_prefill(
 
     int pos = 0;
 
-    // --- Positions 0-2: Role prefix (text_proj only, NO codec) ---
-    int role_ids[] = {im_start_token_id, 77091, 198};  // <|im_start|> assistant \n
-    for (int i = 0; i < 3; i++) {
-        lookup_text_projected(role_ids[i], embeddings.data() + (size_t)pos * dim);
-        pos++;
+    // --- Positions 0-2: Role prefix (cached once — saves 3 F32 GEMVs per utterance!) ---
+    static std::vector<float> cached_role_embs;
+    if ((int)cached_role_embs.size() != 3 * dim) {
+        cached_role_embs.resize((size_t)3 * dim);
+        int role_ids[] = {im_start_token_id, 77091, 198};
+        for (int i = 0; i < 3; i++) {
+            lookup_text_projected(role_ids[i], cached_role_embs.data() + (size_t)i * dim);
+        }
     }
+    memcpy(embeddings.data(), cached_role_embs.data(), (size_t)3 * dim * sizeof(float));
+    pos = 3;
 
     // --- Positions 3-6: Codec prefix overlaid on tts_pad ---
     for (int i = 0; i < 4; i++) {
@@ -1805,8 +1835,14 @@ bool TalkerLLM::generate(
     auto prefill_t0 = std::chrono::high_resolution_clock::now();
 #if defined(QWEN_TTS_HAS_CP_CANN)
     talker_cann_engine_->reset_kv_cache();
+    const bool xvec_npu_head =
+        talker_cann_engine_->has_tts_npu_head() &&
+        cp_use_cann_ && cp_cann_engine_ &&
+        cp_cann_engine_->has_zero_sync_graph() &&
+        (sampling.cp_max_groups <= 0 ||
+         sampling.cp_max_groups >= talker_config_.num_code_groups - 1);
     talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
-                                          0, hidden.data());
+                                          0, xvec_npu_head ? nullptr : hidden.data());
 #else
     return false;
 #endif
@@ -2338,8 +2374,14 @@ bool TalkerLLM::generate_xvec(
     printf("[talker] x-vec prefill %d tokens (native TalkerCannEngine, "
            "mrope_xvec_layout on)...\n", prefill_len);
     talker_cann_engine_->reset_kv_cache();
+    const bool xvec_skip_d2h =
+        talker_cann_engine_->has_tts_npu_head() &&
+        cp_use_cann_ && cp_cann_engine_ &&
+        cp_cann_engine_->has_zero_sync_graph() &&
+        (sampling.cp_max_groups <= 0 ||
+         sampling.cp_max_groups >= talker_config_.num_code_groups - 1);
     talker_cann_engine_->forward_prefill(prefill_embs.data(), prefill_len,
-                                          0, hidden.data());
+                                          0, xvec_skip_d2h ? nullptr : hidden.data());
 #else
     return false;
 #endif
@@ -2702,8 +2744,8 @@ bool TalkerLLM::generate_xvec_batch(
         }
 
         for (int b = 0; b < B; ++b) {
-            gen_steps[static_cast<size_t>(b)] =
-                static_cast<int>(codec_tokens_batch[static_cast<size_t>(b)][0].size());
+            const int n_gen = static_cast<int>(codec_tokens_batch[static_cast<size_t>(b)][0].size());
+            gen_steps[static_cast<size_t>(b)] = (n_gen > 0) ? (n_gen - 1) : 0;
         }
 
         auto tt0 = std::chrono::high_resolution_clock::now();

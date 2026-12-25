@@ -317,6 +317,17 @@ TalkerCannEngine::~TalkerCannEngine() {
     free_dev(causal_mask_dev_);
     free_dev(rope_cos_dev_);
     free_dev(rope_sin_dev_);
+    free_dev(rope_cos_icl_dev_);
+    free_dev(rope_sin_icl_dev_);
+    free_dev(rope_cos_xvec_dev_);
+    free_dev(rope_sin_xvec_dev_);
+    free_dev(tp_fc1_wt_dev_);
+    free_dev(tp_fc1_b_dev_);
+    free_dev(tp_fc2_wt_dev_);
+    free_dev(tp_fc2_b_dev_);
+    free_dev(tp_in_dev_);
+    free_dev(tp_h1_dev_);
+    free_dev(tp_h2_dev_);
     free_dev(rstd_dev_);
 
     // A4c Phase 1: shared zero-F16 antiquantOffset buffer for GMM QKV.
@@ -793,29 +804,41 @@ void TalkerCannEngine::gmm_qkv_prefill_(void *x_dev, int64_t seq_len,
 // ============================================================================
 
 void TalkerCannEngine::build_rope_tables_() {
-    const int half = head_dim_ / 2;
-    cos_host_.assign((size_t)MAX_SEQ * head_dim_, 0.0f);
-    sin_host_.assign((size_t)MAX_SEQ * head_dim_, 0.0f);
-    // B6.1 — sector-aware clamp for xvec/customvoice. `pair_cap` is the
-    // highest dim-pair index that gets a non-identity rotation. In the
-    // default (ICL) path, every pair rotates (pair_cap = half). In the
-    // xvec/customvoice path, only pairs inside the temporal section rotate;
-    // pairs ≥ mrope_temporal_section_ are identity — we seed cos=1, sin=0 so
-    // aclnnRotaryPositionEmbedding passes those dims through unchanged
-    // (out[j] = in[j]*1 - in[j+half]*0 = in[j]). This matches the h=w=extra=0
-    // degeneracy of Qwen3-TTS's MRoPE (spatial positions are zero → angle
-    // is zero on spatial dims → identity rotation).
+    const size_t n_elems = (size_t)MAX_SEQ * head_dim_;
+    const size_t bytes   = n_elems * sizeof(uint16_t);
+    const int half       = head_dim_ / 2;
+
+    // Fast path: if cached on device for current speed factor, async D2D copy (~1 us vs 35 ms)!
+    if (rope_cache_speed_ == rope_speed_factor_) {
+        void *src_c = use_mrope_xvec_layout_ ? rope_cos_xvec_dev_ : rope_cos_icl_dev_;
+        void *src_s = use_mrope_xvec_layout_ ? rope_sin_xvec_dev_ : rope_sin_icl_dev_;
+        if (src_c && src_s) {
+            g_cann.aclrtMemcpyAsync(rope_cos_dev_, bytes, src_c, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+            g_cann.aclrtMemcpyAsync(rope_sin_dev_, bytes, src_s, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+            return;
+        }
+    } else {
+        // Speed factor changed: invalidate cached tables
+        auto fd = [](void *&p) { if (p) { g_cann.aclrtFree(p); p = nullptr; } };
+        fd(rope_cos_icl_dev_);  fd(rope_sin_icl_dev_);
+        fd(rope_cos_xvec_dev_); fd(rope_sin_xvec_dev_);
+        rope_cache_speed_ = rope_speed_factor_;
+    }
+
+    // Hoist inv_freq [half] out of 4096-iter loop (100x fewer powf calls!)
+    std::vector<float> inv_freq(half);
+    for (int j = 0; j < half; ++j) {
+        inv_freq[j] = 1.0f / powf(rope_theta_, (float)(2 * j) / head_dim_);
+    }
+    cos_host_.assign(n_elems, 0.0f);
+    sin_host_.assign(n_elems, 0.0f);
     const int pair_cap = (use_mrope_xvec_layout_ && mrope_temporal_section_ > 0)
                           ? std::min(mrope_temporal_section_, half)
                           : half;
     for (int p = 0; p < MAX_SEQ; ++p) {
-        // The speed factor scales the position offset — matches MLX's
-        // rope_offset = (pos * rope_speed_factor) pattern.
         float pos = (float)p * rope_speed_factor_;
-        // Rotated pairs inside the temporal section.
         for (int j = 0; j < pair_cap; ++j) {
-            float freq  = 1.0f / powf(rope_theta_, (float)(2 * j) / head_dim_);
-            float angle = pos * freq;
+            float angle = pos * inv_freq[j];
             float c = cosf(angle);
             float s = sinf(angle);
             cos_host_[(size_t)p * head_dim_ + j]        = c;
@@ -823,18 +846,20 @@ void TalkerCannEngine::build_rope_tables_() {
             sin_host_[(size_t)p * head_dim_ + j]        = s;
             sin_host_[(size_t)p * head_dim_ + j + half] = s;
         }
-        // Identity pairs outside the temporal section (xvec/cv only; skipped
-        // when pair_cap == half, i.e. ICL).
         for (int j = pair_cap; j < half; ++j) {
             cos_host_[(size_t)p * head_dim_ + j]        = 1.0f;
             cos_host_[(size_t)p * head_dim_ + j + half] = 1.0f;
-            // sin stays 0 (already zero-initialised).
         }
     }
-    upload_f32_as_f16(rope_cos_dev_, cos_host_.data(),
-                       (size_t)MAX_SEQ * head_dim_);
-    upload_f32_as_f16(rope_sin_dev_, sin_host_.data(),
-                       (size_t)MAX_SEQ * head_dim_);
+    upload_f32_as_f16(rope_cos_dev_, cos_host_.data(), n_elems);
+    upload_f32_as_f16(rope_sin_dev_, sin_host_.data(), n_elems);
+
+    void *&dst_c = use_mrope_xvec_layout_ ? rope_cos_xvec_dev_ : rope_cos_icl_dev_;
+    void *&dst_s = use_mrope_xvec_layout_ ? rope_sin_xvec_dev_ : rope_sin_icl_dev_;
+    if (!dst_c) alloc_dev_(&dst_c, bytes);
+    if (!dst_s) alloc_dev_(&dst_s, bytes);
+    g_cann.aclrtMemcpyAsync(dst_c, bytes, rope_cos_dev_, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+    g_cann.aclrtMemcpyAsync(dst_s, bytes, rope_sin_dev_, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
 }
 
 // ============================================================================

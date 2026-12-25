@@ -616,6 +616,27 @@ struct CannSyms {
     aclnnStatus (*aclnnAddmmWeightNz)(
         void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
         aclrtStream stream);
+    // ---- Native Vocoder & Qwen-Image-2.1 ops (Tanh, ConstantPadNd, Permute, Slice) ----
+    aclnnStatus (*aclnnTanhGetWorkspaceSize)(
+        const aclTensor *, aclTensor *, uint64_t *, aclOpExecutor **) = nullptr;
+    aclnnStatus (*aclnnTanh)(
+        void *, uint64_t, aclOpExecutor *, aclrtStream) = nullptr;
+    aclnnStatus (*aclnnConstantPadNdGetWorkspaceSize)(
+        const aclTensor *, const aclIntArray *, const aclScalar *, aclTensor *,
+        uint64_t *, aclOpExecutor **) = nullptr;
+    aclnnStatus (*aclnnConstantPadNd)(
+        void *, uint64_t, aclOpExecutor *, aclrtStream) = nullptr;
+    aclnnStatus (*aclnnPermuteGetWorkspaceSize)(
+        const aclTensor *, const aclIntArray *, aclTensor *,
+        uint64_t *, aclOpExecutor **) = nullptr;
+    aclnnStatus (*aclnnPermute)(
+        void *, uint64_t, aclOpExecutor *, aclrtStream) = nullptr;
+    aclnnStatus (*aclnnSliceGetWorkspaceSize)(
+        const aclTensor *, int64_t, int64_t, int64_t, int64_t, aclTensor *,
+        uint64_t *, aclOpExecutor **) = nullptr;
+    aclnnStatus (*aclnnSlice)(
+        void *, uint64_t, aclOpExecutor *, aclrtStream) = nullptr;
+
 
     bool is_ready() const { return aclrtMalloc != nullptr; }
 

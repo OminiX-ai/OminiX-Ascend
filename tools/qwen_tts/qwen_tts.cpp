@@ -162,10 +162,10 @@ bool QwenTTS::load(const QwenTTSParams& params) {
         return false;
     };
 
-    const bool use_cann_decoder = probe_cann0_available();
+    const bool use_cann_decoder = (params.device.rfind("CANN", 0) == 0) || probe_cann0_available();
     if (use_cann_decoder) {
         ContextParams dec_npu;
-        dec_npu.device_name = "CANN0";
+        dec_npu.device_name = (params.device.rfind("CANN", 0) == 0) ? params.device : "CANN0";
         dec_npu.n_threads = params.n_threads;
         dec_npu.max_nodes = 65536;
         ContextParams dec_cpu;

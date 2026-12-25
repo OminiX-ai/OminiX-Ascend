@@ -146,6 +146,7 @@ private:
     void *lm_act_i8_dev_   = nullptr;    // I8  [max_batch, n_embd]
     void *lm_act_sc_dev_   = nullptr;    // F32 [max_batch]
     void *tok_id_i32_dev_  = nullptr;    // I32 [max_batch]
+    void *lm_partial_u32_dev_ = nullptr; // U32 [128] for K11 ARGMAX48
     void *batch_emb_f16_dev_ = nullptr;  // F16 [max_batch, n_embd]
     void *batch_hid_f16_dev_ = nullptr;  // F16 [max_batch, n_embd]
 

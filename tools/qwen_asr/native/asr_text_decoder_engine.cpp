@@ -90,6 +90,7 @@ AsrTextDecoderCannEngine::~AsrTextDecoderCannEngine() {
     qwen_cann::free_dev_ptr(lm_act_i8_dev_);
     qwen_cann::free_dev_ptr(lm_act_sc_dev_);
     qwen_cann::free_dev_ptr(tok_id_i32_dev_);
+    qwen_cann::free_dev_ptr(lm_partial_u32_dev_);
     qwen_cann::free_dev_ptr(batch_emb_f16_dev_);
     qwen_cann::free_dev_ptr(batch_hid_f16_dev_);
     qwen_cann::free_dev_ptr(pre_embeds_f16_dev_);
@@ -181,7 +182,9 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
         (g_cann.has_quant_matmul_nz() || g_cann.has_quant_matmul_v5())) {
         if (lm_head_w8a8_.upload_from_f32_nk(
                 lm_stream_, lm_workspace_dev_, lm_workspace_size_,
-                tok_embd_host_.data(), vocab_size_, n_embd_, true)) {
+                tok_embd_host_.data(), vocab_size_, n_embd_, true, /*also_rm=*/true)) {
+            ASR_ACL_CHECK(g_cann.aclrtMalloc(&lm_partial_u32_dev_, 512 * sizeof(uint32_t),
+                                              ACL_MEM_MALLOC_HUGE_FIRST));
             ASR_ACL_CHECK(g_cann.aclrtMalloc(&lm_act_i8_dev_,
                                               static_cast<size_t>(max_b) * n_embd_,
                                               ACL_MEM_MALLOC_HUGE_FIRST));
@@ -331,35 +334,69 @@ bool AsrTextDecoderCannEngine::init(const AsrConfig &cfg) {
     // 7. Init warmup (eliminates cold CANN JIT spike on clip 0 for AudioEncoder,
     //    Talker single-graph, lm_head, and batched decode aclGraph) + KV prefix cache!
     if (cfg_.warmup_on_init && !env_on("ASR_NO_WARMUP")) {
-        if (native_enc_active_) {
-            std::vector<float> dummy_mel(static_cast<size_t>(128) * 100, 0.0f);
-            void *dummy_dev = nullptr;
-            int dummy_frames = 0;
-            (void)audio_encoder_cann_.encode_to_dev_f16(dummy_mel, 100, &dummy_dev, dummy_frames);
-            g_cann.aclrtSynchronizeStream(lm_stream_);
-        }
-        talker_.warmup(/*sample_prefill_len=*/64);
-        if (lm_head_w8a8_.w_t != nullptr) {
-            (void)forward_lm_head_argmax_embed_dev_(
-                talker_.get_output_f16_dev(), talker_.get_input_f16_dev());
-        }
-        if (cann93_fast_active_ && cfg_.max_batch_size > 1 && batch_emb_f16_dev_ && batch_hid_f16_dev_) {
+        if (cann93_fast_active_ && cfg_.max_batch_size > 1 && native_enc_active_) {
             const int wb = cfg_.max_batch_size;
-            if (native_enc_active_) {
-                std::vector<float> dummy_mel(static_cast<size_t>(128) * 100, 0.0f);
+            // Warm up largest B=wb encoder buckets FIRST so ensure_buf_ never invalidates B=1 graphs!
+            for (int bmT : {1250, 1100, 950, 800}) {
+                std::vector<float> dummy_mel(static_cast<size_t>(128) * bmT, 0.0f);
                 std::vector<const std::vector<float> *> dm(static_cast<size_t>(wb), &dummy_mel);
-                std::vector<int> dT(static_cast<size_t>(wb), 100), dnf;
+                std::vector<int> dT(static_cast<size_t>(wb), bmT), dnf;
                 void *ddev = nullptr; int dstr = 0;
                 (void)audio_encoder_cann_.encode_batch_to_dev_f16(dm, dT, &ddev, dstr, dnf);
             }
-            if (ensure_fused_prefill_buf_(static_cast<size_t>(wb) * 32 * n_embd_ * sizeof(uint16_t))) {
-                std::vector<int32_t> wvl(static_cast<size_t>(wb), 32);
-                talker_.forward_prefill_batch_from_dev_f16(
-                    wb, 32, wvl.data(), fused_prefill_f16_dev_, batch_hid_f16_dev_);
+            g_cann.aclrtSynchronizeStream(lm_stream_);
+        }
+        if (native_enc_active_) {
+            for (int mT : {1250, 950, 700, 450}) {
+                std::vector<float> dummy_mel(static_cast<size_t>(128) * mT, 0.0f);
+                void *dummy_dev = nullptr;
+                int dummy_frames = 0;
+                (void)audio_encoder_cann_.encode_to_dev_f16(dummy_mel, mT, &dummy_dev, dummy_frames);
             }
-            std::vector<int32_t> wp(static_cast<size_t>(wb), 16);
-            talker_.forward_decode_batch_dev_f16(
-                wb, wp.data(), batch_emb_f16_dev_, batch_hid_f16_dev_);
+            g_cann.aclrtSynchronizeStream(lm_stream_);
+        }
+        talker_.warmup(/*sample_prefill_len=*/64);
+        if (cann93_fast_active_) {
+            for (int p9s : {64, 80, 96, 112, 128, 144, 160}) {
+                if (ensure_fused_prefill_buf_(static_cast<size_t>(p9s) * n_embd_ * sizeof(uint16_t))) {
+                    talker_.forward_prefill_from_dev_f16(fused_prefill_f16_dev_, p9s, /*start_pos=*/9, nullptr);
+                }
+            }
+            g_cann.aclrtSynchronizeStream(lm_stream_);
+        }
+        if (lm_head_w8a8_.w_t != nullptr) {
+            (void)forward_lm_head_argmax_embed_dev_(
+                talker_.get_output_f16_dev(), talker_.get_input_f16_dev());
+            if (lm_head_w8a8_.w_rm_dev != nullptr) {
+                int wpos = 16;
+                int32_t wtok = 0;
+                (void)talker_.forward_decode_asr_fused_b1(
+                    wpos, true, lm_head_w8a8_.w_rm_dev, lm_head_w8a8_.scale_dev,
+                    lm_head_w_dev_, vocab_size_, &wtok, &lm_head_w8a8_, logits_f16_dev_);
+            }
+        }
+        if (cann93_fast_active_ && cfg_.max_batch_size > 1 && batch_emb_f16_dev_ && batch_hid_f16_dev_) {
+            const int wb = cfg_.max_batch_size;
+            for (int bsp : {160, 144, 128}) {
+                if (ensure_fused_prefill_buf_(static_cast<size_t>(wb) * bsp * n_embd_ * sizeof(uint16_t))) {
+                    std::vector<int32_t> wvl(static_cast<size_t>(wb), bsp);
+                    talker_.forward_prefill_batch_from_dev_f16(
+                        wb, bsp, wvl.data(), fused_prefill_f16_dev_, batch_hid_f16_dev_);
+                }
+            }
+            std::vector<int> w_buckets = {wb};
+            for (int cb : {12, 8, 4, 2}) {
+                if (cb < wb) w_buckets.push_back(cb);
+            }
+            for (int cb : w_buckets) {
+                std::vector<int32_t> wp(static_cast<size_t>(cb), 16);
+                std::vector<int32_t> wt(static_cast<size_t>(cb), 0);
+                if (lm_head_w8a8_.w_t != nullptr) {
+                    (void)talker_.forward_decode_batch_asr_fused(
+                        cb, wp.data(), batch_emb_f16_dev_, lm_head_w8a8_,
+                        lm_head_w_dev_, vocab_size_, logits_f16_dev_, tok_id_i32_dev_, wt.data());
+                }
+            }
             if (lm_head_w8a8_.w_t != nullptr) {
                 std::vector<int32_t> dummy_toks(static_cast<size_t>(wb), 0);
                 forward_lm_head_argmax_embed_batch_dev_(
@@ -434,6 +471,23 @@ std::vector<float> AsrTextDecoderCannEngine::embed_tokens_(const std::vector<int
 void AsrTextDecoderCannEngine::run_lm_head_argmax_embed_ops_(
     int B, void *hidden_f16_dev, void *next_emb_f16_dev) {
     auto &aiv = qwen_aiv::QwenAivRuntime::instance();
+    if (B <= 2 && lm_head_w8a8_.w_rm_dev != nullptr && lm_partial_u32_dev_ != nullptr) {
+        for (int b = 0; b < B; ++b) {
+            uint16_t *h_b   = reinterpret_cast<uint16_t *>(hidden_f16_dev) + static_cast<size_t>(b) * n_embd_;
+            uint16_t *emb_b = reinterpret_cast<uint16_t *>(next_emb_f16_dev) + static_cast<size_t>(b) * n_embd_;
+            int32_t  *tid_b = reinterpret_cast<int32_t *>(tok_id_i32_dev_) + b;
+            aiv.launch_norm_gemv_i8_f16(
+                lm_stream_, h_b, nullptr, nullptr, nullptr, nullptr,
+                lm_head_w8a8_.w_rm_dev, lm_head_w8a8_.scale_dev, lm_partial_u32_dev_,
+                vocab_size_, n_embd_, talker_cfg_.rms_norm_eps,
+                qwen_aiv::GEMV_FLAG_ARGMAX);
+            aiv.launch_argmax48_embed_f16(
+                lm_stream_, lm_partial_u32_dev_, lm_head_w_dev_,
+                tid_b, emb_b, nullptr, nullptr,
+                48, n_embd_, qwen_aiv::ARGMAX_FLAG_WRITE_EMB);
+        }
+        return;
+    }
 
     // 1. Dynamic INT8 quant of [B, 2048] F16 hidden on NPU
     aiv.launch_dynamic_quant_f16_i8(
@@ -654,9 +708,15 @@ bool AsrTextDecoderCannEngine::transcribe_from_dev_f16_(
 
     // 2. Concatenate [audio_f16_dev, post_embeds_f16_dev_] on NPU -> ONE prefill!
     const int fused_len = num_audio_frames + post_len;
+    int pad_len = fused_len;
+    if (pre_len == 9 && fused_len <= 256 && std::getenv("ASR_NO_P9_PAD") == nullptr) {
+        pad_len = ((fused_len + 15) / 16) * 16;
+        if (pad_len < 64) pad_len = 64;
+    }
     const size_t audio_bytes = static_cast<size_t>(num_audio_frames) * n_embd_ * sizeof(uint16_t);
     const size_t post_bytes  = static_cast<size_t>(post_len) * n_embd_ * sizeof(uint16_t);
-    if (!ensure_fused_prefill_buf_(audio_bytes + post_bytes)) return false;
+    const size_t pad_bytes   = static_cast<size_t>(pad_len) * n_embd_ * sizeof(uint16_t);
+    if (!ensure_fused_prefill_buf_(pad_bytes)) return false;
 
     g_cann.aclrtMemcpyAsync(fused_prefill_f16_dev_, audio_bytes,
                             audio_f16_dev, audio_bytes,
@@ -667,8 +727,11 @@ bool AsrTextDecoderCannEngine::transcribe_from_dev_f16_(
         ACL_MEMCPY_DEVICE_TO_DEVICE, lm_stream_);
 
     talker_.forward_prefill_from_dev_f16(
-        fused_prefill_f16_dev_, fused_len, /*start_pos=*/pre_len,
+        fused_prefill_f16_dev_, pad_len, /*start_pos=*/pre_len,
         /*last_hidden_out=*/nullptr);
+    if (pad_len > fused_len) {
+        talker_.compute_prefill_final_norm_at(fused_len - 1);
+    }
     auto t2 = std::chrono::high_resolution_clock::now();
 
     // 3. Zero-sync decode loop: W8A8 NZ lm_head + AIV ArgMax+Embed + 6-bucket decode!
@@ -679,17 +742,62 @@ bool AsrTextDecoderCannEngine::transcribe_from_dev_f16_(
         talker_.get_prefill_last_output_f16_dev(),
         talker_.get_input_f16_dev());
 
-    for (int step = 0; step < cfg_.max_new_tokens; ++step) {
-        if (best == cfg_.im_end_id || best == cfg_.endoftext_id) break;
-        gen_tokens.push_back(best);
+    const bool use_fused_b1 = (lm_head_w8a8_.w_rm_dev != nullptr &&
+                               std::getenv("ASR_NO_FUSED_B1") == nullptr);
+    int pipe_k = 1;
+    if (const char *ek = std::getenv("ASR_B1_K")) {
+        pipe_k = std::max(1, std::min(12, std::atoi(ek)));
+    }
+    bool first_fused = true;
+    if (use_fused_b1 && pipe_k > 1) {
+        int32_t next_ids[12];
+        int step = 0;
+        while (step < cfg_.max_new_tokens) {
+            if (best == cfg_.im_end_id || best == cfg_.endoftext_id) break;
+            gen_tokens.push_back(best);
+            ++step;
+            const int k_run = std::min(pipe_k, cfg_.max_new_tokens - step + 1);
+            if (!talker_.forward_decode_asr_fused_b1_k(
+                    pos, first_fused, k_run,
+                    lm_head_w8a8_.w_rm_dev, lm_head_w8a8_.scale_dev,
+                    lm_head_w_dev_, vocab_size_, next_ids,
+                    &lm_head_w8a8_, logits_f16_dev_)) {
+                break;
+            }
+            first_fused = false;
+            bool stopped = false;
+            for (int j = 0; j < k_run - 1; ++j) {
+                int nid = static_cast<int>(next_ids[j]);
+                if (nid == cfg_.im_end_id || nid == cfg_.endoftext_id || step >= cfg_.max_new_tokens) {
+                    stopped = true;
+                    break;
+                }
+                gen_tokens.push_back(nid);
+                ++step;
+            }
+            if (stopped) break;
+            best = static_cast<int>(next_ids[k_run - 1]);
+        }
+    } else {
+        for (int step = 0; step < cfg_.max_new_tokens; ++step) {
+            if (best == cfg_.im_end_id || best == cfg_.endoftext_id) break;
+            gen_tokens.push_back(best);
 
-        // Next token F16 embed is ALREADY in talker_.get_input_f16_dev()!
-        talker_.forward_decode_from_dev_f16(pos, /*also_cast_f32=*/false);
-        ++pos;
-
-        best = forward_lm_head_argmax_embed_dev_(
-            talker_.get_output_f16_dev(),
-            talker_.get_input_f16_dev());
+            int32_t next_id = 0;
+            if (use_fused_b1 && talker_.forward_decode_asr_fused_b1(
+                    pos, first_fused, lm_head_w8a8_.w_rm_dev, lm_head_w8a8_.scale_dev,
+                    lm_head_w_dev_, vocab_size_, &next_id,
+                    &lm_head_w8a8_, logits_f16_dev_)) {
+                first_fused = false;
+                best = static_cast<int>(next_id);
+            } else {
+                talker_.forward_decode_from_dev_f16(pos, /*also_cast_f32=*/false);
+                ++pos;
+                best = forward_lm_head_argmax_embed_dev_(
+                    talker_.get_output_f16_dev(),
+                    talker_.get_input_f16_dev());
+            }
+        }
     }
     auto t3 = std::chrono::high_resolution_clock::now();
 
@@ -813,11 +921,12 @@ bool AsrTextDecoderCannEngine::transcribe_batch(
     const int post_len = static_cast<int>(post_tokens_.size());
     const size_t emb_bytes = static_cast<size_t>(n_embd_) * sizeof(uint16_t);
 
+    auto t_b0 = std::chrono::high_resolution_clock::now();
     // Stage 0: Parallel OpenMP Mel extraction across all N clips (6x-8x faster on ARM64!)
     std::vector<std::vector<float>> all_mels(static_cast<size_t>(N));
     std::vector<int> all_mel_T(static_cast<size_t>(N), 0);
     std::vector<uint8_t> mel_ok(static_cast<size_t>(N), 0);
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for schedule(dynamic) num_threads(14)
     for (int i = 0; i < N; ++i) {
         int mT = 0;
         if (mel_.compute(audios_16k[static_cast<size_t>(i)], all_mels[static_cast<size_t>(i)], mT)) {
@@ -826,7 +935,9 @@ bool AsrTextDecoderCannEngine::transcribe_batch(
         }
     }
 
+    double b_mel_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_b0).count();
     for (int base = 0; base < N; base += max_b) {
+        auto t_enc0 = std::chrono::high_resolution_clock::now();
         const int B = std::min(max_b, N - base);
         std::vector<int32_t> positions(static_cast<size_t>(B), 0);
         std::vector<std::vector<int>> gen_tokens(static_cast<size_t>(B));
@@ -852,11 +963,17 @@ bool AsrTextDecoderCannEngine::transcribe_batch(
             std::vector<int> wave_nframes;
             if (audio_encoder_cann_.encode_batch_to_dev_f16(
                     wave_mels, wave_mel_Ts, &enc_dev, enc_stride, wave_nframes)) {
+                if (std::getenv("ASR_PROF")) g_cann.aclrtSynchronizeStream(lm_stream_);
+                double b_enc_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_enc0).count();
+                auto t_pf0 = std::chrono::high_resolution_clock::now();
                 int max_seq = 1;
                 for (int b = 0; b < B; ++b) {
                     const int sl = pre_len + wave_nframes[static_cast<size_t>(b)] + post_len;
                     positions[static_cast<size_t>(b)] = sl;
                     if (sl > max_seq) max_seq = sl;
+                }
+                if (max_seq <= 256) {
+                    max_seq = ((max_seq + 15) / 16) * 16;
                 }
                 const size_t pre_bytes  = static_cast<size_t>(pre_len)  * emb_bytes;
                 const size_t post_bytes = static_cast<size_t>(post_len) * emb_bytes;
@@ -883,6 +1000,11 @@ bool AsrTextDecoderCannEngine::transcribe_batch(
                     talker_.forward_prefill_batch_from_dev_f16(
                         B, max_seq, positions.data(),
                         fused_prefill_f16_dev_, batch_hid_f16_dev_);
+                    if (std::getenv("ASR_PROF")) {
+                        g_cann.aclrtSynchronizeStream(lm_stream_);
+                        double b_pf_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_pf0).count();
+                        printf("[asr_batch_prof] mel=%.1fms enc=%.1fms prefill=%.1fms\n", b_mel_ms, b_enc_ms, b_pf_ms);
+                    }
                     batched_stage1_done = true;
                 }
             }
@@ -959,35 +1081,136 @@ bool AsrTextDecoderCannEngine::transcribe_batch(
             }
         }
 
-        // Stage 2: Batched decode loop (all B clips simultaneously!)
+        // Stage 2: Single-graph fused batched decode + Dynamic Active-Slot Compaction (B -> 8 -> 4 -> 2 -> 1)!
+        auto t_s2_0 = std::chrono::high_resolution_clock::now();
         std::vector<int32_t> tok_ids(static_cast<size_t>(B), 0);
         forward_lm_head_argmax_embed_batch_dev_(
             B, batch_hid_f16_dev_, batch_emb_f16_dev_, tok_ids.data());
 
+        int cur_B = B;
+        std::vector<int> slot_to_orig(static_cast<size_t>(B));
+        for (int b = 0; b < B; ++b) slot_to_orig[static_cast<size_t>(b)] = b;
+        std::vector<int32_t> cur_pos = positions;
+        std::vector<bool> cur_fin = finished;
+        bool in_b1_single = false;
+        bool b1_first_pos = true;
+        int  b1_pos = 0;
+        int  total_steps = 0;
+        double bkt_ms[20] = {}; int bkt_cnt[20] = {};
+
+        auto pick_bucket = [&](int n_act, int cur) -> int {
+            if (n_act <= 1) return 1;
+            if (n_act <= 2 && cur > 2) return 2;
+            if (n_act <= 4 && cur > 4) return 4;
+            if (n_act <= 8 && cur > 8) return 8;
+            if (n_act <= 12 && cur > 12) return 12;
+            return cur;
+        };
+
         for (int step = 0; step < cfg_.max_new_tokens; ++step) {
-            bool any_active = false;
-            for (int b = 0; b < B; ++b) {
-                if (finished[static_cast<size_t>(b)]) continue;
-                int id = static_cast<int>(tok_ids[static_cast<size_t>(b)]);
+            int n_active = 0;
+            for (int s = 0; s < cur_B; ++s) {
+                if (cur_fin[static_cast<size_t>(s)]) continue;
+                int id = static_cast<int>(tok_ids[static_cast<size_t>(s)]);
                 if (id == cfg_.im_end_id || id == cfg_.endoftext_id) {
-                    finished[static_cast<size_t>(b)] = true;
+                    cur_fin[static_cast<size_t>(s)] = true;
                 } else {
-                    gen_tokens[static_cast<size_t>(b)].push_back(id);
-                    any_active = true;
+                    gen_tokens[static_cast<size_t>(slot_to_orig[static_cast<size_t>(s)])].push_back(id);
+                    ++n_active;
                 }
             }
-            if (!any_active) break;
+            if (n_active == 0) break;
+            ++total_steps;
 
-            talker_.forward_decode_batch_dev_f16(
-                B, positions.data(), batch_emb_f16_dev_, batch_hid_f16_dev_);
-            for (int b = 0; b < B; ++b) {
-                if (!finished[static_cast<size_t>(b)]) {
-                    positions[static_cast<size_t>(b)]++;
+            const int target_B = pick_bucket(n_active, cur_B);
+            if (!in_b1_single && target_B < cur_B) {
+                std::vector<int> keep_src;
+                std::vector<int> new_orig;
+                std::vector<int32_t> new_pos;
+                std::vector<bool> new_fin;
+                keep_src.reserve(static_cast<size_t>(target_B));
+                for (int s = 0; s < cur_B; ++s) {
+                    if (!cur_fin[static_cast<size_t>(s)]) {
+                        keep_src.push_back(s);
+                        new_orig.push_back(slot_to_orig[static_cast<size_t>(s)]);
+                        new_pos.push_back(cur_pos[static_cast<size_t>(s)]);
+                        new_fin.push_back(false);
+                    }
+                }
+                while (static_cast<int>(keep_src.size()) < target_B) {
+                    keep_src.push_back(keep_src.back());
+                    new_orig.push_back(new_orig.back());
+                    new_pos.push_back(new_pos.back());
+                    new_fin.push_back(true);
+                }
+                if (target_B == 1 && lm_head_w8a8_.w_rm_dev != nullptr &&
+                    talker_.copy_batch_slot_to_single_kv(keep_src[0], new_pos[0])) {
+                    g_cann.aclrtMemcpyAsync(
+                        talker_.get_input_f16_dev(), emb_bytes,
+                        reinterpret_cast<uint8_t *>(batch_emb_f16_dev_) + static_cast<size_t>(keep_src[0]) * emb_bytes,
+                        emb_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, lm_stream_);
+                    slot_to_orig = std::move(new_orig);
+                    cur_pos = std::move(new_pos);
+                    cur_fin = std::move(new_fin);
+                    cur_B = 1;
+                    b1_pos = cur_pos[0];
+                    in_b1_single = true;
+                    b1_first_pos = true;
+                } else {
+                    talker_.compact_batch_kv_slots(cur_B, keep_src.data(), target_B, new_pos.data());
+                    for (int dst = 0; dst < target_B; ++dst) {
+                        const int src = keep_src[static_cast<size_t>(dst)];
+                        if (src != dst) {
+                            g_cann.aclrtMemcpyAsync(
+                                reinterpret_cast<uint8_t *>(batch_emb_f16_dev_) + static_cast<size_t>(dst) * emb_bytes,
+                                emb_bytes,
+                                reinterpret_cast<uint8_t *>(batch_emb_f16_dev_) + static_cast<size_t>(src) * emb_bytes,
+                                emb_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, lm_stream_);
+                        }
+                    }
+                    slot_to_orig = std::move(new_orig);
+                    cur_pos = std::move(new_pos);
+                    cur_fin = std::move(new_fin);
+                    cur_B = target_B;
                 }
             }
 
-            forward_lm_head_argmax_embed_batch_dev_(
-                B, batch_hid_f16_dev_, batch_emb_f16_dev_, tok_ids.data());
+            auto t_st0 = std::chrono::high_resolution_clock::now();
+            if (in_b1_single) {
+                int32_t next_id = 0;
+                talker_.forward_decode_asr_fused_b1(
+                    b1_pos, b1_first_pos, lm_head_w8a8_.w_rm_dev, lm_head_w8a8_.scale_dev,
+                    lm_head_w_dev_, vocab_size_, &next_id, &lm_head_w8a8_, logits_f16_dev_);
+                b1_first_pos = false;
+                tok_ids[0] = next_id;
+                cur_pos[0] = b1_pos;
+            } else if (talker_.forward_decode_batch_asr_fused(
+                           cur_B, cur_pos.data(), batch_emb_f16_dev_, lm_head_w8a8_,
+                           lm_head_w_dev_, vocab_size_, logits_f16_dev_, tok_id_i32_dev_, tok_ids.data())) {
+                for (int s = 0; s < cur_B; ++s) {
+                    if (!cur_fin[static_cast<size_t>(s)]) cur_pos[static_cast<size_t>(s)]++;
+                }
+            } else {
+                talker_.forward_decode_batch_dev_f16(
+                    cur_B, cur_pos.data(), batch_emb_f16_dev_, batch_hid_f16_dev_);
+                for (int s = 0; s < cur_B; ++s) {
+                    if (!cur_fin[static_cast<size_t>(s)]) cur_pos[static_cast<size_t>(s)]++;
+                }
+                forward_lm_head_argmax_embed_batch_dev_(
+                    cur_B, batch_hid_f16_dev_, batch_emb_f16_dev_, tok_ids.data());
+            }
+            if (std::getenv("ASR_PROF")) {
+                int bi = in_b1_single ? 1 : (cur_B < 20 ? cur_B : 19);
+                bkt_ms[bi] += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_st0).count();
+                bkt_cnt[bi]++;
+            }
+        }
+        double s2_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - t_s2_0).count();
+        if (std::getenv("ASR_PROF")) {
+            printf("[asr_batch_prof] B=%d decode=%.1fms steps=%d (final_B=%d) |", B, s2_ms, total_steps, cur_B);
+            for (int bi = 1; bi < 20; ++bi) if (bkt_cnt[bi]) printf(" B%d:%d*%.2fms=%.1fms", bi, bkt_cnt[bi], bkt_ms[bi]/bkt_cnt[bi], bkt_ms[bi]);
+            printf("\n");
         }
 
         for (int b = 0; b < B; ++b) {

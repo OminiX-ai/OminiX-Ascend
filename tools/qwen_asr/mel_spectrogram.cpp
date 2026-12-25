@@ -1,3 +1,6 @@
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "mel_spectrogram.h"
 #include "../../vendor/kissfft/kiss_fft.h"
 #include "../../vendor/kissfft/kiss_fftr.h"
@@ -192,16 +195,35 @@ bool MelSpectrogram::compute(const std::vector<float> &audio,
     // [num_frames, n_mels] eliminates stride-num_frames cache misses during
     // the inner loop, then fuses log10 + global_max + transpose in one sweep!
     std::vector<float> mel_tf(static_cast<size_t>(num_frames) * n_mels_);
-    std::vector<float> frame(n_fft_);
-    std::vector<kiss_fft_cpx> fft_out(n_freqs);
-    std::vector<float> power(n_freqs);
 
     const float *hann = hann_window_.data();
     const float *sw   = sparse_weights_.data();
     const SparseMelBin *bins = sparse_bins_.data();
 
+    const int n_fft_loc = n_fft_;
+    const int hop_loc   = hop_length_;
+    const bool do_omp_inner =
+#ifdef _OPENMP
+        (!omp_in_parallel() && num_frames >= 64);
+#else
+        false;
+#endif
+    (void)cfg;
+#pragma omp parallel if(do_omp_inner) num_threads(14)
+    {
+        thread_local TlKissFft tl_par_fft;
+        if (tl_par_fft.n != n_fft_loc || !tl_par_fft.cfg) {
+            if (tl_par_fft.cfg) kiss_fftr_free(tl_par_fft.cfg);
+            tl_par_fft.cfg = kiss_fftr_alloc(n_fft_loc, 0, nullptr, nullptr);
+            tl_par_fft.n = n_fft_loc;
+        }
+        kiss_fftr_cfg pcfg = tl_par_fft.cfg;
+        std::vector<float> frame(n_fft_loc);
+        std::vector<kiss_fft_cpx> fft_out(n_freqs);
+        std::vector<float> power(n_freqs);
+#pragma omp for schedule(static)
     for (int t = 0; t < num_frames; t++) {
-        const float *src = padded_audio.data() + t * hop_length_;
+        const float *src = padded_audio.data() + t * hop_loc;
         float *dst_frame = frame.data();
 
         // 1. Hann window multiply (NEON vectorized)
@@ -218,7 +240,7 @@ bool MelSpectrogram::compute(const std::vector<float> &audio,
         }
 
         // 2. Real FFT
-        kiss_fftr(cfg, dst_frame, fft_out.data());
+        kiss_fftr(pcfg, dst_frame, fft_out.data());
 
         // 3. Power spectrum |X[f]|^2 (NEON vectorized via vld2q deinterleave)
         const float *cpx_f = reinterpret_cast<const float *>(fft_out.data());
@@ -261,6 +283,7 @@ bool MelSpectrogram::compute(const std::vector<float> &audio,
             }
             row[m] = acc;
         }
+    }
     }
 
     // 5. Log10 + global max + transpose into output [n_mels, num_frames]

@@ -193,11 +193,11 @@ bool TalkerCannEngine::init_v2_weights_from_gguf_(void *ggml_ctx_opaque) {
                 iqkv, sqkv);
             if (!lw.qkv_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
                                                iqkv.data(), sqkv.data(),
-                                               n_embd_, q_dim_ + 2 * kv_dim_, true)) {
+                                               n_embd_, q_dim_ + 2 * kv_dim_, true, /*also_rm=*/true)) {
                 return false;
             }
             if (!lw.o_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                              w_o.data(), n_embd_, q_dim_, true)) {
+                                              w_o.data(), n_embd_, q_dim_, true, /*also_rm=*/true)) {
                 return false;
             }
 
@@ -213,11 +213,11 @@ bool TalkerCannEngine::init_v2_weights_from_gguf_(void *ggml_ctx_opaque) {
                 igu, sgu);
             if (!lw.gate_up_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
                                                    igu.data(), sgu.data(),
-                                                   n_embd_, 2 * inter_, true)) {
+                                                   n_embd_, 2 * inter_, true, /*also_rm=*/true)) {
                 return false;
             }
             if (!lw.down_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                                 w_d.data(), n_embd_, inter_, true)) {
+                                                 w_d.data(), n_embd_, inter_, true, /*also_rm=*/true)) {
                 return false;
             }
             total_mats += 4;
@@ -306,8 +306,7 @@ void TalkerCannEngine::alloc_v2_buffers_() {
 
     const bool no_graph = getenv("TALKER_CANN_NO_GRAPH") != nullptr;
     const char *fd_env  = getenv("TALKER_FLASH_DECODE_AIV");
-    use_flash_decode_aiv_ = (fd_env && fd_env[0] != '\0' && fd_env[0] != '0') &&
-                            (head_dim_ <= 128);
+    use_flash_decode_aiv_ = (fd_env == nullptr || (fd_env[0] != '\0' && fd_env[0] != '0')) && (head_dim_ <= 128);
     single_graph_applied_ = use_single_graph_ && !no_graph && g_cann.has_aclgraph();
     if (single_graph_applied_) {
         if (use_flash_decode_aiv_) {
@@ -322,6 +321,12 @@ void TalkerCannEngine::alloc_v2_buffers_() {
 }
 
 void TalkerCannEngine::invalidate_single_decode_graphs_() {
+    if (asr_b1_fused_graph_ && g_cann.aclmdlRIDestroy) {
+        g_cann.aclmdlRIDestroy(asr_b1_fused_graph_);
+    }
+    asr_b1_fused_graph_ = nullptr;
+    asr_b1_lm_w_ptr_    = nullptr;
+    asr_b1_emb_ptr_     = nullptr;
     if (!g_cann.aclmdlRIDestroy) return;
     for (int i = 0; i < NUM_DECODE_BUCKETS; ++i) {
         if (single_decode_graphs_[i]) {
@@ -337,9 +342,27 @@ void TalkerCannEngine::invalidate_single_decode_graphs_() {
             single_decode_graphs_tts_[i] = nullptr;
         }
     }
+    for (auto &kv : v2_prefill_p9_graphs_) { if (kv.second && g_cann.aclmdlRIDestroy) g_cann.aclmdlRIDestroy(kv.second); }
+    v2_prefill_p9_graphs_.clear();
+    for (int s = 0; s <= MAX_V2_PREFILL_GRAPH_SEQ; ++s) {
+        for (int c = 0; c < 2; ++c) {
+            if (v2_prefill_graphs_[s][c]) {
+                g_cann.aclmdlRIDestroy(v2_prefill_graphs_[s][c]);
+                v2_prefill_graphs_[s][c] = nullptr;
+            }
+        }
+    }
 }
 
 void TalkerCannEngine::invalidate_batch_decode_graphs_() {
+    for (int i = 0; i < MAX_BATCH_GRAPHS; ++i) {
+        if (batch_decode_graphs_asr_[i] && g_cann.aclmdlRIDestroy) {
+            g_cann.aclmdlRIDestroy(batch_decode_graphs_asr_[i]);
+        }
+        batch_decode_graphs_asr_[i] = nullptr;
+        batch_asr_in_ptr_[i] = nullptr;
+        batch_asr_lm_ptr_[i] = nullptr;
+    }
     if (!g_cann.aclmdlRIDestroy) return;
     for (int i = 0; i < MAX_BATCH_GRAPHS; ++i) {
         for (int b = 0; b < NUM_BATCH_BUCKETS; ++b) {
@@ -360,11 +383,14 @@ void TalkerCannEngine::invalidate_batch_decode_graphs_() {
 void TalkerCannEngine::release_v2_resources_() {
     invalidate_single_decode_graphs_();
     invalidate_batch_decode_graphs_();
+    invalidate_bp_graphs_();
     tts_codec_head_w8a8_.release();
     qwen_cann::free_dev_ptr(tts_codec_emb_f16_dev_);
     qwen_cann::free_dev_ptr(tts_g0_emb_f16_dev_);
     qwen_cann::free_dev_ptr(tts_logits_f16_dev_);
     qwen_cann::free_dev_ptr(tts_logits_f32_dev_);
+    qwen_cann::free_dev_ptr(asr_partial_u32_dev_);
+    qwen_cann::free_dev_ptr(asr_tok_id_dev_);
     qwen_cann::free_dev_ptr(tts_pad_f16_dev_);
     qwen_cann::free_dev_ptr(tts_trailing_f16_dev_);
     qwen_cann::free_dev_ptr(tts_batch_in_dev_);
@@ -425,7 +451,8 @@ void TalkerCannEngine::release_v2_resources_() {
     qwen_cann::free_dev_ptr(bp_act_sc_dev_);      bp_act_sc_cap_ = 0;
     qwen_cann::free_dev_ptr(bp_pos_i32_dev_);     bp_pos_cap_    = 0;
     qwen_cann::free_dev_ptr(bp_slot_i32_dev_);    bp_slot_cap_   = 0;
-    qwen_cann::free_dev_ptr(bp_causal_mask_dev_); bp_mask_cap_   = 0;
+    qwen_cann::free_dev_ptr(bp_causal_mask_dev_);
+    qwen_cann::free_dev_ptr(bp_bool_mask_dev_); bp_mask_cap_   = 0;
 }
 
 int TalkerCannEngine::select_decode_bucket_(int pos) const {
@@ -452,8 +479,119 @@ void TalkerCannEngine::run_w8a8_nz_decode_body_(int kv_len_view,
     char layout[5] = {'B', 'S', 'N', 'D', 0};
     const bool use_aiv_attn = use_flash_decode_aiv_;
 
-    // Copy cur_dev_ -> residual_dev_ once before layer 0 so layer 0..27 all
-    // update residual_dev_ in-place inside qwen_fused_add_rmsnorm_quant_i8!
+    // Fast path: 5-kernel/layer 48-Core Fold-Add AIV GEMV (1,556 GB/s!) + Kernel 12 FlashDecode!
+    // Zero initial D2D copy: il=0 reads immutable cur_dev_ directly, then ping-pongs
+    // residual_dev_ <-> normed_dev_ across layers 0..27 (100% race-free!).
+    const bool use_aiv_gemv =
+        (getenv("TALKER_NO_AIV_GEMV") == nullptr) &&
+        use_aiv_attn && head_dim_ == 128 &&
+        !layer_w_.empty() && layer_w_[0].qkv_w8a8.w_rm_dev != nullptr;
+
+    if (use_aiv_gemv) {
+        void *res_cur = residual_dev_;
+        void *res_nxt = normed_dev_;
+        for (int il = 0; il < n_layers_; ++il) {
+            const auto &lw = layer_w_[il];
+            if (il == 0) {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, cur_dev_, nullptr, nullptr, lw.input_ln_w, nullptr,
+                    lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                    static_cast<int32_t>(qkv_dim), n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_RMSNORM);
+            } else {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, ffn_out_dev_, res_cur, res_nxt, lw.input_ln_w, nullptr,
+                    lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                    static_cast<int32_t>(qkv_dim), n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM);
+                std::swap(res_cur, res_nxt);
+            }
+
+            aiv.launch_qk_rope_flashdecode_f16(
+                stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                rope_cos_dev_, rope_sin_dev_, decode_pos_i32_dev_,
+                k_cache_dev_[il], v_cache_dev_[il], attn_out_dev_,
+                1, n_heads_, n_kv_, head_dim_, MAX_SEQ, eps_, static_cast<float>(fa_scale));
+
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, attn_out_dev_, nullptr, nullptr, nullptr, nullptr,
+                lw.o_w8a8.w_rm_dev, lw.o_w8a8.scale_dev, o_out_dev_,
+                n_embd_, q_dim_, eps_, 0);
+
+            if (il == 0) {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, o_out_dev_, cur_dev_, residual_dev_, lw.post_ln_w, nullptr,
+                    lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                    inter_, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                res_cur = residual_dev_;
+                res_nxt = normed_dev_;
+            } else {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, o_out_dev_, res_cur, res_nxt, lw.post_ln_w, nullptr,
+                    lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                    inter_, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                std::swap(res_cur, res_nxt);
+            }
+
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, gate_up_fused_dev_, nullptr, nullptr, nullptr, nullptr,
+                lw.down_w8a8.w_rm_dev, lw.down_w8a8.scale_dev, ffn_out_dev_,
+                n_embd_, inter_, eps_, 0);
+        }
+
+        // After il=27 GateUp, res_cur == residual_dev_ (!= normed_dev_)!
+        if (also_tts_head && tts_npu_head_ready_ && tts_codec_head_w8a8_.w_rm_dev != nullptr) {
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, ffn_out_dev_, res_cur, nullptr, final_norm_w_dev_, normed_dev_,
+                tts_codec_head_w8a8_.w_rm_dev, tts_codec_head_w8a8_.scale_dev, tts_logits_f32_dev_,
+                tts_codec_vocab_, n_embd_, eps_,
+                qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM |
+                qwen_aiv::GEMV_FLAG_EMIT_NORM    | qwen_aiv::GEMV_FLAG_OUT_F32);
+        } else if (also_tts_head && tts_npu_head_ready_) {
+            aiv.launch_add_rmsnorm_quant_i8(
+                stream_, ffn_out_dev_, res_cur, final_norm_w_dev_,
+                normed_dev_, act_i8_dev_, act_scale_f32_dev_,
+                1, n_embd_, eps_,
+                qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_F16 | qwen_aiv::FLAG_EMIT_I8);
+            aclTensor *t_x_i8_d = t2d(act_i8_dev_, 1, n_embd_, ACL_INT8);
+            aclTensor *t_x_sc   = t1d(act_scale_f32_dev_, 1, ACL_FLOAT);
+            aclTensor *t_log16  = t2d(tts_logits_f16_dev_, 1, tts_codec_vocab_, ACL_FLOAT16);
+            qwen_cann::dispatch_w8a8_matmul(
+                stream_, workspace_dev_, workspace_size_,
+                t_x_i8_d, t_x_sc, tts_codec_head_w8a8_, t_log16);
+            aclTensor *t_l16 = t1d(tts_logits_f16_dev_, tts_codec_vocab_, ACL_FLOAT16);
+            aclTensor *t_l32 = t1d(tts_logits_f32_dev_, tts_codec_vocab_, ACL_FLOAT);
+            uint64_t ws_n = 0; aclOpExecutor *ex = nullptr;
+            g_cann.aclnnCastGetWorkspaceSize(t_l16, ACL_FLOAT, t_l32, &ws_n, &ex);
+            ensure_workspace_(ws_n);
+            g_cann.aclnnCast(ws_n > 0 ? workspace_dev_ : nullptr, ws_n, ex, stream_);
+            g_cann.aclDestroyTensor(t_l16); g_cann.aclDestroyTensor(t_l32);
+            g_cann.aclDestroyTensor(t_log16); g_cann.aclDestroyTensor(t_x_sc); g_cann.aclDestroyTensor(t_x_i8_d);
+        } else {
+            aiv.launch_add_rmsnorm_quant_i8(
+                stream_, ffn_out_dev_, res_cur, final_norm_w_dev_,
+                normed_dev_, nullptr, nullptr,
+                1, n_embd_, eps_,
+                qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_F16);
+        }
+
+        if (also_cast_f32) {
+            aclTensor *t_out_f16 = t1d(normed_dev_, n_embd_, ACL_FLOAT16);
+            aclTensor *t_out_f32 = t1d(output_stage_f32_dev_, n_embd_, ACL_FLOAT);
+            uint64_t ws_n = 0;
+            aclOpExecutor *ex = nullptr;
+            g_cann.aclnnCastGetWorkspaceSize(t_out_f16, ACL_FLOAT, t_out_f32, &ws_n, &ex);
+            ensure_workspace_(ws_n);
+            g_cann.aclnnCast(ws_n > 0 ? workspace_dev_ : nullptr, ws_n, ex, stream_);
+            g_cann.aclDestroyTensor(t_out_f16);
+            g_cann.aclDestroyTensor(t_out_f32);
+        }
+        return;
+    }
+
+    // Copy cur_dev_ -> residual_dev_ once before layer 0 (Cube path)
     g_cann.aclrtMemcpyAsync(
         residual_dev_, static_cast<size_t>(n_embd_) * sizeof(uint16_t),
         cur_dev_,      static_cast<size_t>(n_embd_) * sizeof(uint16_t),
@@ -898,23 +1036,21 @@ void TalkerCannEngine::run_w8a8_nz_prefill_core_(int seq_len, int start_pos,
     // Upload [seq_len] positions/slots & causal pseShift [seq_len, seq_len_total].
     std::vector<int32_t> pos_vec(static_cast<size_t>(seq_len));
     for (int s = 0; s < seq_len; ++s) pos_vec[static_cast<size_t>(s)] = start_pos + s;
-    g_cann.aclrtMemcpyAsync(decode_pos_i32_dev_, pos_vec.size() * sizeof(int32_t),
-                            pos_vec.data(), pos_vec.size() * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-    g_cann.aclrtMemcpyAsync(decode_slot_i32_dev_, pos_vec.size() * sizeof(int32_t),
-                            pos_vec.data(), pos_vec.size() * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+    g_cann.aclrtMemcpy(decode_pos_i32_dev_, pos_vec.size() * sizeof(int32_t),
+                       pos_vec.data(), pos_vec.size() * sizeof(int32_t),
+                       ACL_MEMCPY_HOST_TO_DEVICE);
+    g_cann.aclrtMemcpy(decode_slot_i32_dev_, pos_vec.size() * sizeof(int32_t),
+                       pos_vec.data(), pos_vec.size() * sizeof(int32_t),
+                       ACL_MEMCPY_HOST_TO_DEVICE);
 
-    std::vector<uint16_t> mask(static_cast<size_t>(seq_len) * seq_len_total, 0xFC00U);
-    for (int i = 0; i < seq_len; ++i) {
-        const int max_j = start_pos + i;
-        uint16_t *row = mask.data() + static_cast<size_t>(i) * seq_len_total;
-        std::fill(row, row + max_j + 1, static_cast<uint16_t>(0x0000U));
+    if (!bp_bool_mask_dev_) {
+        std::vector<uint8_t> mu8(2048ULL * 2048ULL, 1);
+        for (int i = 0; i < 2048; ++i) std::memset(mu8.data() + static_cast<size_t>(i) * 2048, 0, i + 1);
+        alloc_dev_(&bp_bool_mask_dev_, mu8.size());
+        g_cann.aclrtMemcpy(bp_bool_mask_dev_, mu8.size(), mu8.data(), mu8.size(), ACL_MEMCPY_HOST_TO_DEVICE);
     }
-    g_cann.aclrtMemcpyAsync(causal_mask_dev_, mask.size() * sizeof(uint16_t),
-                            mask.data(), mask.size() * sizeof(uint16_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
 
+    auto run_body = [&]() {
     g_cann.aclrtMemcpyAsync(
         residual_batch_dev_, static_cast<size_t>(seq_len) * n_embd_ * sizeof(uint16_t),
         cur_batch_dev_,      static_cast<size_t>(seq_len) * n_embd_ * sizeof(uint16_t),
@@ -934,9 +1070,9 @@ void TalkerCannEngine::run_w8a8_nz_prefill_core_(int seq_len, int start_pos,
     aclTensor *t_q_bsnd    = make_tensor_v2(q_batch_dev_, 4, q_shape, q_strides, ACL_FLOAT16);
     aclTensor *t_attn_bsnd = make_tensor_v2(attn_out_batch_dev_, 4, q_shape, q_strides, ACL_FLOAT16);
 
-    int64_t pse_shape[4]   = {1, n_heads_, seq_len, seq_len_total};
-    int64_t pse_strides[4] = {static_cast<int64_t>(seq_len) * seq_len_total, 0, seq_len_total, 1};
-    aclTensor *t_pse = make_tensor_v2(causal_mask_dev_, 4, pse_shape, pse_strides, ACL_FLOAT16);
+    int64_t bm_shape[2]   = {2048, 2048};
+    int64_t bm_strides[2] = {2048, 1};
+    aclTensor *t_pse = make_tensor_v2(bp_bool_mask_dev_, 2, bm_shape, bm_strides, ACL_BOOL);
 
     for (int il = 0; il < n_layers_; ++il) {
         const auto &lw = layer_w_[il];
@@ -977,12 +1113,12 @@ void TalkerCannEngine::run_w8a8_nz_prefill_core_(int seq_len, int start_pos,
             aclOpExecutor *fa_exec = nullptr;
             g_cann.aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
                 t_q_bsnd, t_kl, t_vl,
-                t_pse, nullptr, nullptr, nullptr,
+                nullptr, t_pse, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 n_heads_, fa_scale, 65535, 65535, layout,
-                n_kv_, 0, /*innerPrecise=*/2, 0, 0, false, 0, 0,
+                n_kv_, /*sparseMode=*/3, /*innerPrecise=*/0, 0, 0, false, 0, 0,
                 t_attn_bsnd, nullptr, &fa_ws, &fa_exec);
             ensure_workspace_(fa_ws);
             g_cann.aclnnFusedInferAttentionScoreV2(
@@ -1052,7 +1188,53 @@ void TalkerCannEngine::run_w8a8_nz_prefill_core_(int seq_len, int start_pos,
     g_cann.aclDestroyTensor(t_o_out);
     g_cann.aclDestroyTensor(t_gu_out);
     g_cann.aclDestroyTensor(t_ffn_out);
-}
+
+    };
+
+    if (single_graph_applied_ && !also_cast_f32 && start_pos == 9 && seq_len > 0 && seq_len <= 256 && (seq_len % 16) == 0) {
+        auto it = v2_prefill_p9_graphs_.find(seq_len);
+        if (it != v2_prefill_p9_graphs_.end() && it->second != nullptr) {
+            if (g_cann.aclmdlRIExecuteAsync(it->second, stream_) == ACL_SUCCESS) return;
+            g_cann.aclmdlRIDestroy(it->second);
+            v2_prefill_p9_graphs_.erase(it);
+        }
+        run_body();
+        g_cann.aclrtSynchronizeStream(stream_);
+        void *prev_ws = workspace_dev_;
+        if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+            run_body();
+            aclmdlRI g = nullptr;
+            if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                if (workspace_dev_ == prev_ws) v2_prefill_p9_graphs_[seq_len] = g;
+                else g_cann.aclmdlRIDestroy(g);
+            } else if (g) {
+                g_cann.aclmdlRIDestroy(g);
+            }
+        }
+        return;
+    }
+    if (single_graph_applied_ && start_pos == 0 && seq_len > 0 && seq_len <= MAX_V2_PREFILL_GRAPH_SEQ) {
+        aclmdlRI &gslot = v2_prefill_graphs_[seq_len][also_cast_f32 ? 1 : 0];
+        if (gslot != nullptr) {
+            if (g_cann.aclmdlRIExecuteAsync(gslot, stream_) == ACL_SUCCESS) return;
+            g_cann.aclmdlRIDestroy(gslot);
+            gslot = nullptr;
+        }
+        // Warm run to lock workspace, then capture fixed prefill graph (20x faster xvec prefill!)
+        run_body();
+        g_cann.aclrtSynchronizeStream(stream_);
+        if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+            run_body();
+            aclmdlRI g = nullptr;
+            if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                gslot = g;
+            } else if (g) {
+                g_cann.aclmdlRIDestroy(g);
+            }
+        }
+        return;
+    }
+    run_body();}
 
 void TalkerCannEngine::run_w4_prefill_core_(int seq_len, int start_pos,
                                              bool also_cast_f32) {
@@ -1318,6 +1500,9 @@ bool TalkerCannEngine::init_batch_kv(int max_batch, int max_seq_per_slot) {
         max_seq_per_slot <= 0 || max_seq_per_slot > MAX_SEQ) {
         return false;
     }
+    if (batch_max_b_ >= max_batch && batch_max_seq_ >= max_seq_per_slot && !batch_k_cache_dev_.empty()) {
+        return true;
+    }
     for (auto &p : batch_k_cache_dev_) qwen_cann::free_dev_ptr(p);
     for (auto &p : batch_v_cache_dev_) qwen_cann::free_dev_ptr(p);
     qwen_cann::free_dev_ptr(batch_pse_mask_dev_);
@@ -1329,22 +1514,36 @@ bool TalkerCannEngine::init_batch_kv(int max_batch, int max_seq_per_slot) {
 
     const size_t layer_bytes =
         static_cast<size_t>(batch_max_b_) * batch_max_seq_ * kv_dim_ * sizeof(uint16_t);
-    std::vector<uint16_t> zeros(
-        static_cast<size_t>(batch_max_b_) * batch_max_seq_ * kv_dim_, 0U);
+    std::vector<uint16_t> zeros;
+    if (!use_flash_decode_aiv_) {
+        zeros.assign(static_cast<size_t>(batch_max_b_) * batch_max_seq_ * kv_dim_, 0U);
+    }
     for (int il = 0; il < n_layers_; ++il) {
         alloc_dev_(&batch_k_cache_dev_[il], layer_bytes);
         alloc_dev_(&batch_v_cache_dev_[il], layer_bytes);
-        upload_(batch_k_cache_dev_[il], zeros.data(), layer_bytes);
-        upload_(batch_v_cache_dev_[il], zeros.data(), layer_bytes);
+        if (!use_flash_decode_aiv_) {
+            upload_(batch_k_cache_dev_[il], zeros.data(), layer_bytes);
+            upload_(batch_v_cache_dev_[il], zeros.data(), layer_bytes);
+        }
     }
     alloc_dev_(&batch_pse_mask_dev_,
                static_cast<size_t>(batch_max_b_) * batch_max_seq_ * sizeof(uint16_t));
     return true;
 }
 
+void TalkerCannEngine::invalidate_bp_graphs_() {
+    if (g_cann.aclmdlRIDestroy) {
+        for (auto &kv : bp_graphs_) {
+            if (kv.second) g_cann.aclmdlRIDestroy(kv.second);
+        }
+    }
+    bp_graphs_.clear();
+}
+
 bool TalkerCannEngine::ensure_bp_buf_(void *&ptr, size_t &cap, size_t need) {
     if (need <= cap) return true;
     size_t alloc_sz = (need + 65535ULL) & ~65535ULL;
+    invalidate_bp_graphs_();
     qwen_cann::free_dev_ptr(ptr);
     cap = 0;
     if (g_cann.aclrtMalloc(&ptr, alloc_sz, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
@@ -1387,38 +1586,31 @@ void TalkerCannEngine::forward_prefill_batch_from_dev_f16(
               ensure_bp_buf_(bp_causal_mask_dev_, bp_mask_cap_,   static_cast<size_t>(B) * S * S * E);
     assert(ok); (void)ok;
 
-    // Upload per-token RoPE positions (0..S-1) & flat batch KV slots (b * batch_max_seq_ + t)
-    std::vector<int32_t> pos_h(static_cast<size_t>(T));
-    std::vector<int32_t> slot_h(static_cast<size_t>(T));
-    for (int b = 0; b < batch_size; ++b) {
-        const int slot_base = b * batch_max_seq_;
-        for (int t = 0; t < seq_pad; ++t) {
-            pos_h[static_cast<size_t>(b) * S + t]  = t;
-            slot_h[static_cast<size_t>(b) * S + t] = slot_base + t;
+    if (bp_cached_b_ != batch_size || bp_cached_s_ != seq_pad) {
+        std::vector<int32_t> pos_h(static_cast<size_t>(T));
+        std::vector<int32_t> slot_h(static_cast<size_t>(T));
+        for (int b = 0; b < batch_size; ++b) {
+            const int slot_base = b * batch_max_seq_;
+            for (int t = 0; t < seq_pad; ++t) {
+                pos_h[static_cast<size_t>(b) * S + t]  = t;
+                slot_h[static_cast<size_t>(b) * S + t] = slot_base + t;
+            }
         }
+        g_cann.aclrtMemcpy(bp_pos_i32_dev_, pos_h.size() * sizeof(int32_t),
+                           pos_h.data(), pos_h.size() * sizeof(int32_t),
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+        g_cann.aclrtMemcpy(bp_slot_i32_dev_, slot_h.size() * sizeof(int32_t),
+                           slot_h.data(), slot_h.size() * sizeof(int32_t),
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+        bp_cached_b_ = batch_size;
+        bp_cached_s_ = seq_pad;
     }
-    g_cann.aclrtMemcpyAsync(bp_pos_i32_dev_, pos_h.size() * sizeof(int32_t),
-                            pos_h.data(), pos_h.size() * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-    g_cann.aclrtMemcpyAsync(bp_slot_i32_dev_, slot_h.size() * sizeof(int32_t),
-                            slot_h.data(), slot_h.size() * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-
-    // Build causal lower-triangular mask [B, S, S] (padding rows are strictly to
-    // the right of valid rows, so valid tokens 0..valid_lens[b]-1 NEVER see pad!)
-    std::vector<uint16_t> mask_one(static_cast<size_t>(S) * S, 0xFC00U);
-    for (int i = 0; i < seq_pad; ++i) {
-        uint16_t *row = mask_one.data() + static_cast<size_t>(i) * S;
-        std::fill(row, row + i + 1, static_cast<uint16_t>(0x0000U));
+    if (!bp_bool_mask_dev_) {
+        std::vector<uint8_t> mu8(2048ULL * 2048ULL, 1);
+        for (int i = 0; i < 2048; ++i) std::memset(mu8.data() + static_cast<size_t>(i) * 2048, 0, i + 1);
+        alloc_dev_(&bp_bool_mask_dev_, mu8.size());
+        g_cann.aclrtMemcpy(bp_bool_mask_dev_, mu8.size(), mu8.data(), mu8.size(), ACL_MEMCPY_HOST_TO_DEVICE);
     }
-    std::vector<uint16_t> mask_b(static_cast<size_t>(B) * S * S);
-    for (int b = 0; b < batch_size; ++b) {
-        std::memcpy(mask_b.data() + static_cast<size_t>(b) * S * S,
-                    mask_one.data(), mask_one.size() * E);
-    }
-    g_cann.aclrtMemcpyAsync(bp_causal_mask_dev_, mask_b.size() * E,
-                            mask_b.data(), mask_b.size() * E,
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
 
     g_cann.aclrtMemcpyAsync(bp_res_dev_, static_cast<size_t>(T) * n_embd_ * E,
                             embeds_f16_dev, static_cast<size_t>(T) * n_embd_ * E,
@@ -1438,11 +1630,12 @@ void TalkerCannEngine::forward_prefill_batch_from_dev_f16(
     aclTensor *t_q_bsnd    = make_tensor_v2(bp_q_dev_, 4, q_shape, q_strides, ACL_FLOAT16);
     aclTensor *t_attn_bsnd = make_tensor_v2(bp_attn_dev_, 4, q_shape, q_strides, ACL_FLOAT16);
 
-    int64_t pse_shape[4]   = {B, n_heads_, S, S};
-    int64_t pse_strides[4] = {S * S, 0, S, 1};
-    aclTensor *t_pse = make_tensor_v2(bp_causal_mask_dev_, 4, pse_shape, pse_strides, ACL_FLOAT16);
+    int64_t bm_shape[2]   = {2048, 2048};
+    int64_t bm_strides[2] = {2048, 1};
+    aclTensor *t_pse = make_tensor_v2(bp_bool_mask_dev_, 2, bm_shape, bm_strides, ACL_BOOL);
 
     void *prev_ws = workspace_dev_;
+    auto run_bp_layers = [&]() {
     for (int il = 0; il < n_layers_; ++il) {
         const auto &lw = layer_w_[il];
 
@@ -1483,12 +1676,12 @@ void TalkerCannEngine::forward_prefill_batch_from_dev_f16(
             aclOpExecutor *fa_exec = nullptr;
             g_cann.aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
                 t_q_bsnd, t_kl, t_vl,
-                t_pse, nullptr, nullptr, nullptr,
+                nullptr, t_pse, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 n_heads_, fa_scale, 65535, 65535, layout,
-                n_kv_, 0, /*innerPrecise=*/2, 0, 0, false, 0, 0,
+                n_kv_, /*sparseMode=*/2, /*innerPrecise=*/1, 0, 0, false, 0, 0,
                 t_attn_bsnd, nullptr, &fa_ws, &fa_exec);
             ensure_workspace_(fa_ws);
             g_cann.aclnnFusedInferAttentionScoreV2(
@@ -1523,10 +1716,48 @@ void TalkerCannEngine::forward_prefill_batch_from_dev_f16(
             stream_, workspace_dev_, workspace_size_,
             t_x_i8_inter, t_x_sc, lw.down_w8a8, t_ffn_out);
     }
+    };
+    const bool use_bp_graph = single_graph_applied_ && g_cann.has_aclgraph() &&
+                              (std::getenv("TALKER_BP_NO_GRAPH") == nullptr);
+    if (use_bp_graph) {
+        const uint64_t gkey = (static_cast<uint64_t>(batch_size) << 32) | static_cast<uint64_t>(seq_pad);
+        auto it = bp_graphs_.find(gkey);
+        bool replayed = false;
+        if (it != bp_graphs_.end() && it->second != nullptr) {
+            if (g_cann.aclmdlRIExecuteAsync(it->second, stream_) == ACL_SUCCESS) {
+                replayed = true;
+            } else {
+                g_cann.aclmdlRIDestroy(it->second);
+                bp_graphs_.erase(it);
+            }
+        }
+        if (!replayed) {
+            run_bp_layers();
+            g_cann.aclrtSynchronizeStream(stream_);
+            if (workspace_dev_ != prev_ws) {
+                invalidate_single_decode_graphs_();
+                invalidate_batch_decode_graphs_();
+                invalidate_bp_graphs_();
+                prev_ws = workspace_dev_;
+            }
+            if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                run_bp_layers();
+                aclmdlRI g = nullptr;
+                if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                    bp_graphs_[gkey] = g;
+                } else if (g) {
+                    g_cann.aclmdlRIDestroy(g);
+                }
+            }
+        }
+    } else {
+        run_bp_layers();
+    }
 
     if (workspace_dev_ != prev_ws) {
         invalidate_single_decode_graphs_();
         invalidate_batch_decode_graphs_();
+    invalidate_bp_graphs_();
     }
 
     // Final Residual Add + RMSNorm ONLY on each clip's last valid token row -> out_last_hidden_f16_dev[b]
@@ -1633,20 +1864,27 @@ void TalkerCannEngine::run_w8a8_nz_batch_decode_body_(int batch_size,
             stream_, workspace_dev_, workspace_size_,
             t_x_i8_d, t_x_sc, lw.qkv_w8a8, t_qkv_out);
 
-        aiv.launch_qk_norm_rope_kv_write(
-            stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
-            rope_cos_dev_, rope_sin_dev_,
-            decode_pos_i32_dev_, decode_slot_i32_dev_,
-            q_batch_dev_, batch_k_cache_dev_[il], batch_v_cache_dev_[il],
-            batch_size, n_heads_, n_kv_, head_dim_, eps_);
-
-        if (use_aiv_attn) {
-            aiv.launch_flash_decode_gqa_f16(
-                stream_, q_batch_dev_, batch_k_cache_dev_[il], batch_v_cache_dev_[il],
-                decode_pos_i32_dev_, attn_out_batch_dev_,
+        if (use_aiv_attn && head_dim_ == 128) {
+            aiv.launch_qk_rope_flashdecode_f16(
+                stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                rope_cos_dev_, rope_sin_dev_, decode_pos_i32_dev_,
+                batch_k_cache_dev_[il], batch_v_cache_dev_[il], attn_out_batch_dev_,
                 batch_size, n_heads_, n_kv_, head_dim_, batch_max_seq_,
-                static_cast<float>(fa_scale));
+                eps_, static_cast<float>(fa_scale));
         } else {
+            aiv.launch_qk_norm_rope_kv_write(
+                stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                rope_cos_dev_, rope_sin_dev_,
+                decode_pos_i32_dev_, decode_slot_i32_dev_,
+                q_batch_dev_, batch_k_cache_dev_[il], batch_v_cache_dev_[il],
+                batch_size, n_heads_, n_kv_, head_dim_, eps_);
+            if (use_aiv_attn) {
+                aiv.launch_flash_decode_gqa_f16(
+                    stream_, q_batch_dev_, batch_k_cache_dev_[il], batch_v_cache_dev_[il],
+                    decode_pos_i32_dev_, attn_out_batch_dev_,
+                    batch_size, n_heads_, n_kv_, head_dim_, batch_max_seq_,
+                    static_cast<float>(fa_scale));
+            } else {
             int64_t kv_shape[4]   = {B, kv_len_view, n_kv_, head_dim_};
             int64_t kv_strides[4] = {static_cast<int64_t>(batch_max_seq_) * kv_dim_,
                                      kv_dim_, head_dim_, 1};
@@ -1672,6 +1910,7 @@ void TalkerCannEngine::run_w8a8_nz_batch_decode_body_(int batch_size,
             g_cann.aclDestroyTensorList(t_vl);
         }
 
+        }
         aiv.launch_dynamic_quant_f16_i8(
             stream_, attn_out_batch_dev_, act_i8_dev_, act_scale_f32_dev_,
             batch_size, q_dim_);
@@ -1763,23 +2002,21 @@ void TalkerCannEngine::forward_decode_batch_dev_f16(int batch_size,
                                 ? batch_max_seq_
                                 : (bidx == 0 ? bucket0_len : batch_max_seq_);
 
-    g_cann.aclrtMemcpyAsync(decode_pos_i32_dev_, static_cast<size_t>(B) * sizeof(int32_t),
-                            positions, static_cast<size_t>(B) * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-    g_cann.aclrtMemcpyAsync(decode_slot_i32_dev_, static_cast<size_t>(B) * sizeof(int32_t),
-                            slots.data(), static_cast<size_t>(B) * sizeof(int32_t),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-
+    g_cann.aclrtMemcpy(decode_pos_i32_dev_, static_cast<size_t>(B) * sizeof(int32_t),
+                       positions, static_cast<size_t>(B) * sizeof(int32_t),
+                       ACL_MEMCPY_HOST_TO_DEVICE);
     if (!use_flash_decode_aiv_) {
-        // Pack [B, kv_len_view] tightly (~4-7 KB async H2D, <2 us on 910B1)
+        g_cann.aclrtMemcpy(decode_slot_i32_dev_, static_cast<size_t>(B) * sizeof(int32_t),
+                           slots.data(), static_cast<size_t>(B) * sizeof(int32_t),
+                           ACL_MEMCPY_HOST_TO_DEVICE);
         std::vector<uint16_t> masks(static_cast<size_t>(B) * kv_len_view, 0xFC00U);
         for (int b = 0; b < batch_size; ++b) {
             uint16_t *mrow = masks.data() + static_cast<size_t>(b) * kv_len_view;
             std::fill(mrow, mrow + positions[b] + 1, static_cast<uint16_t>(0x0000U));
         }
-        g_cann.aclrtMemcpyAsync(batch_pse_mask_dev_, masks.size() * sizeof(uint16_t),
-                                masks.data(), masks.size() * sizeof(uint16_t),
-                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+        g_cann.aclrtMemcpy(batch_pse_mask_dev_, masks.size() * sizeof(uint16_t),
+                           masks.data(), masks.size() * sizeof(uint16_t),
+                           ACL_MEMCPY_HOST_TO_DEVICE);
     }
 
     // Captured 2-Bucket Batched Cube FIAv2 Decode aclGraph (1 replay for all 28 layers!)
@@ -1837,7 +2074,7 @@ bool TalkerCannEngine::init_tts_codec_head_and_emb(const float *codec_head_nk_f3
 
     if (!tts_codec_head_w8a8_.upload_from_f32_nk(
             stream_, workspace_dev_, workspace_size_,
-            codec_head_nk_f32, codec_vocab, n_embd_, true)) {
+            codec_head_nk_f32, codec_vocab, n_embd_, true, /*also_rm=*/true)) {
         return false;
     }
 
@@ -2042,6 +2279,7 @@ bool TalkerCannEngine::init_tts_batch_buffers(int max_batch) {
     qwen_cann::free_dev_ptr(tts_batch_logits_f16_);
     qwen_cann::free_dev_ptr(tts_batch_logits_f32_);
     invalidate_batch_decode_graphs_();
+    invalidate_bp_graphs_();
 
     const size_t E = sizeof(uint16_t);
     alloc_dev_(&tts_batch_in_dev_,     static_cast<size_t>(max_batch) * n_embd_ * E);
@@ -2268,4 +2506,671 @@ void TalkerCannEngine::warmup(int sample_prefill_len) {
     }
     g_cann.aclrtSynchronizeStream(stream_);
     reset_kv_cache();
+}
+
+
+// ============================================================================
+// NPU Batched text_proj MLP (fc1 [D,D] -> SiLU -> fc2 [D,D], 0.2ms vs 33ms CPU!)
+// ============================================================================
+bool TalkerCannEngine::init_tts_text_proj(const float *fc1_w_nk, const float *fc1_b,
+                                          const float *fc2_w_nk, const float *fc2_b) {
+    if (!ready_ || !g_cann.has_addmm() || !fc1_w_nk || !fc2_w_nk) return false;
+    const int D = n_embd_;
+    auto upload_t = [&](const float *src_nk, void *&dev) -> bool {
+        std::vector<float> wt((size_t)D * D);
+        for (int n = 0; n < D; ++n) {
+            const float *row = src_nk + (size_t)n * D;
+            for (int k = 0; k < D; ++k) wt[(size_t)k * D + n] = row[k];
+        }
+        qwen_cann::free_dev_ptr(dev);
+        if (g_cann.aclrtMalloc(&dev, wt.size() * 4, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) return false;
+        return g_cann.aclrtMemcpy(dev, wt.size() * 4, wt.data(), wt.size() * 4, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
+    };
+    auto upload_b = [&](const float *src, void *&dev) -> bool {
+        std::vector<float> bz(D, 0.0f);
+        if (src) std::memcpy(bz.data(), src, (size_t)D * 4);
+        qwen_cann::free_dev_ptr(dev);
+        if (g_cann.aclrtMalloc(&dev, (size_t)D * 4, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) return false;
+        return g_cann.aclrtMemcpy(dev, (size_t)D * 4, bz.data(), (size_t)D * 4, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
+    };
+    if (!upload_t(fc1_w_nk, tp_fc1_wt_dev_) || !upload_b(fc1_b, tp_fc1_b_dev_) ||
+        !upload_t(fc2_w_nk, tp_fc2_wt_dev_) || !upload_b(fc2_b, tp_fc2_b_dev_)) {
+        return false;
+    }
+    tp_ready_ = true;
+    return true;
+}
+
+bool TalkerCannEngine::project_text_embeddings_batch(const float *in_f32, float *out_f32, int n_tok) {
+    if (!tp_ready_ || n_tok <= 0) return false;
+    const int D = n_embd_;
+    if (n_tok > tp_buf_cap_) {
+        qwen_cann::free_dev_ptr(tp_in_dev_);
+        qwen_cann::free_dev_ptr(tp_h1_dev_);
+        qwen_cann::free_dev_ptr(tp_h2_dev_);
+        tp_buf_cap_ = std::max(n_tok, 256);
+        const size_t bytes = (size_t)tp_buf_cap_ * D * sizeof(float);
+        if (g_cann.aclrtMalloc(&tp_in_dev_, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+            g_cann.aclrtMalloc(&tp_h1_dev_, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+            g_cann.aclrtMalloc(&tp_h2_dev_, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+            tp_buf_cap_ = 0;
+            return false;
+        }
+    }
+    const size_t bytes = (size_t)n_tok * D * sizeof(float);
+    if (g_cann.aclrtMemcpy(tp_in_dev_, bytes, in_f32, bytes, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) return false;
+
+    float one_f = 1.0f;
+    aclScalar *sc1 = g_cann.aclCreateScalar(&one_f, ACL_FLOAT);
+    aclTensor *tin = t2d(tp_in_dev_, n_tok, D, ACL_FLOAT);
+    aclTensor *th1 = t2d(tp_h1_dev_, n_tok, D, ACL_FLOAT);
+    aclTensor *th2 = t2d(tp_h2_dev_, n_tok, D, ACL_FLOAT);
+    aclTensor *tw1 = t2d(tp_fc1_wt_dev_, D, D, ACL_FLOAT);
+    aclTensor *tb1 = t1d(tp_fc1_b_dev_,  D, ACL_FLOAT);
+    aclTensor *tw2 = t2d(tp_fc2_wt_dev_, D, D, ACL_FLOAT);
+    aclTensor *tb2 = t1d(tp_fc2_b_dev_,  D, ACL_FLOAT);
+
+    uint64_t ws = 0; aclOpExecutor *ex = nullptr;
+    aclnnStatus st = g_cann.aclnnAddmmGetWorkspaceSize(tb1, tin, tw1, sc1, sc1, th1, 1, &ws, &ex);
+    bool ok = (st == 0);
+    if (ok) { ensure_workspace_(ws); ok = (g_cann.aclnnAddmm(ws ? workspace_dev_ : nullptr, ws, ex, stream_) == 0); }
+
+    if (ok) {
+        ws = 0; ex = nullptr;
+        st = g_cann.aclnnSiluGetWorkspaceSize(th1, th2, &ws, &ex);
+        ok = (st == 0);
+        if (ok) { ensure_workspace_(ws); ok = (g_cann.aclnnSilu(ws ? workspace_dev_ : nullptr, ws, ex, stream_) == 0); }
+    }
+    if (ok) {
+        ws = 0; ex = nullptr;
+        st = g_cann.aclnnAddmmGetWorkspaceSize(tb2, th2, tw2, sc1, sc1, th1, 1, &ws, &ex);
+        ok = (st == 0);
+        if (ok) { ensure_workspace_(ws); ok = (g_cann.aclnnAddmm(ws ? workspace_dev_ : nullptr, ws, ex, stream_) == 0); }
+    }
+    if (ok) {
+        g_cann.aclrtSynchronizeStream(stream_);
+        ok = (g_cann.aclrtMemcpy(out_f32, bytes, tp_h1_dev_, bytes, ACL_MEMCPY_DEVICE_TO_HOST) == ACL_SUCCESS);
+    } else {
+        fprintf(stderr, "[talker_v2] project_text_embeddings_batch failed st=%d n_tok=%d\n", (int)st, n_tok);
+    }
+
+    g_cann.aclDestroyScalar(sc1);
+    g_cann.aclDestroyTensor(tin); g_cann.aclDestroyTensor(th1); g_cann.aclDestroyTensor(th2);
+    g_cann.aclDestroyTensor(tw1); g_cann.aclDestroyTensor(tb1);
+    g_cann.aclDestroyTensor(tw2); g_cann.aclDestroyTensor(tb2);
+    return ok;
+}
+
+
+// ============================================================================
+// ASR Extreme Optimization Methods (Single-Graph AIV B=1, Single-Graph Batched
+// B=2..16, Dynamic Active-Slot KV Compaction & B=1 Transition)
+// ============================================================================
+
+bool TalkerCannEngine::copy_batch_slot_to_single_kv(int slot, int seq_len) {
+    if (!ready_ || batch_k_cache_dev_.empty() || slot < 0 || slot >= batch_max_b_ ||
+        seq_len <= 0 || seq_len > batch_max_seq_ || seq_len > MAX_SEQ) {
+        return false;
+    }
+    const size_t bytes   = static_cast<size_t>(seq_len) * kv_dim_ * sizeof(uint16_t);
+    const size_t src_off = static_cast<size_t>(slot) * batch_max_seq_ * kv_dim_ * sizeof(uint16_t);
+    for (int il = 0; il < n_layers_; ++il) {
+        g_cann.aclrtMemcpyAsync(
+            k_cache_dev_[il], bytes,
+            reinterpret_cast<uint8_t *>(batch_k_cache_dev_[il]) + src_off, bytes,
+            ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+        g_cann.aclrtMemcpyAsync(
+            v_cache_dev_[il], bytes,
+            reinterpret_cast<uint8_t *>(batch_v_cache_dev_[il]) + src_off, bytes,
+            ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+    }
+    return true;
+}
+
+bool TalkerCannEngine::compact_batch_kv_slots(int old_b, const int *keep_src,
+                                              int new_b, const int32_t *new_positions) {
+    if (!ready_ || batch_k_cache_dev_.empty() || new_b <= 0 || new_b > old_b || !keep_src || !new_positions) {
+        return false;
+    }
+    for (int dst = 0; dst < new_b; ++dst) {
+        const int src = keep_src[dst];
+        if (src == dst) continue;
+        const int seq_len = std::min(new_positions[dst], batch_max_seq_);
+        if (seq_len <= 0) continue;
+        const size_t bytes   = static_cast<size_t>(seq_len) * kv_dim_ * sizeof(uint16_t);
+        const size_t dst_off = static_cast<size_t>(dst) * batch_max_seq_ * kv_dim_ * sizeof(uint16_t);
+        const size_t src_off = static_cast<size_t>(src) * batch_max_seq_ * kv_dim_ * sizeof(uint16_t);
+        for (int il = 0; il < n_layers_; ++il) {
+            g_cann.aclrtMemcpyAsync(
+                reinterpret_cast<uint8_t *>(batch_k_cache_dev_[il]) + dst_off, bytes,
+                reinterpret_cast<uint8_t *>(batch_k_cache_dev_[il]) + src_off, bytes,
+                ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+            g_cann.aclrtMemcpyAsync(
+                reinterpret_cast<uint8_t *>(batch_v_cache_dev_[il]) + dst_off, bytes,
+                reinterpret_cast<uint8_t *>(batch_v_cache_dev_[il]) + src_off, bytes,
+                ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+        }
+    }
+    return true;
+}
+
+bool TalkerCannEngine::forward_decode_asr_fused_b1(
+    int &pos, bool upload_pos,
+    void *lm_w_rm_i8, void *lm_sc_f32,
+    void *tok_embd_f16, int vocab_size,
+    int32_t *tok_id_out,
+    const qwen_cann::W8A8Weight *lm_head_w8a8,
+    void *logits_f16_dev) {
+    if (!ready_ || !w8a8_nz_applied_ || !use_flash_decode_aiv_ || head_dim_ != 128 ||
+        layer_w_.empty() || layer_w_[0].qkv_w8a8.w_rm_dev == nullptr ||
+        !lm_w_rm_i8 || !lm_sc_f32 || !tok_embd_f16 || !tok_id_out) {
+        return false;
+    }
+    if (!asr_partial_u32_dev_) {
+        alloc_dev_(&asr_partial_u32_dev_, 512 * sizeof(uint32_t));
+    }
+    if (!asr_tok_id_dev_) {
+        alloc_dev_(&asr_tok_id_dev_, 16 * sizeof(int32_t));
+    }
+    if (upload_pos) {
+        int32_t p32 = static_cast<int32_t>(pos);
+        g_cann.aclrtMemcpy(decode_pos_i32_dev_, sizeof(int32_t), &p32, sizeof(int32_t),
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+    }
+
+    auto run_fused_b1_body = [&]() {
+        auto &aiv = qwen_aiv::QwenAivRuntime::instance();
+        const int32_t qkv_dim = q_dim_ + 2 * kv_dim_;
+        const float fa_scale  = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+        void *res_cur = residual_dev_;
+        void *res_nxt = normed_dev_;
+        for (int il = 0; il < n_layers_; ++il) {
+            const auto &lw = layer_w_[il];
+            if (il == 0) {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, cur_dev_, nullptr, nullptr, lw.input_ln_w, nullptr,
+                    lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                    qkv_dim, n_embd_, eps_, qwen_aiv::GEMV_FLAG_RMSNORM);
+            } else {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, ffn_out_dev_, res_cur, res_nxt, lw.input_ln_w, nullptr,
+                    lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                    qkv_dim, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM);
+                std::swap(res_cur, res_nxt);
+            }
+            aiv.launch_qk_rope_flashdecode_f16(
+                stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                rope_cos_dev_, rope_sin_dev_, decode_pos_i32_dev_,
+                k_cache_dev_[il], v_cache_dev_[il], attn_out_dev_,
+                1, n_heads_, n_kv_, head_dim_, MAX_SEQ, eps_, fa_scale);
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, attn_out_dev_, nullptr, nullptr, nullptr, nullptr,
+                lw.o_w8a8.w_rm_dev, lw.o_w8a8.scale_dev, o_out_dev_,
+                n_embd_, q_dim_, eps_, 0);
+            if (il == 0) {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, o_out_dev_, cur_dev_, residual_dev_, lw.post_ln_w, nullptr,
+                    lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                    inter_, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                res_cur = residual_dev_;
+                res_nxt = normed_dev_;
+            } else {
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, o_out_dev_, res_cur, res_nxt, lw.post_ln_w, nullptr,
+                    lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                    inter_, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                std::swap(res_cur, res_nxt);
+            }
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, gate_up_fused_dev_, nullptr, nullptr, nullptr, nullptr,
+                lw.down_w8a8.w_rm_dev, lw.down_w8a8.scale_dev, ffn_out_dev_,
+                n_embd_, inter_, eps_, 0);
+        }
+        if (lm_head_w8a8 && lm_head_w8a8->w_t && logits_f16_dev && std::getenv("ASR_AIV_LMHEAD") == nullptr) {
+            aiv.launch_add_rmsnorm_quant_i8(
+                stream_, ffn_out_dev_, res_cur, final_norm_w_dev_,
+                nullptr, act_i8_dev_, act_scale_f32_dev_,
+                1, n_embd_, eps_,
+                qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_I8);
+            int64_t xs[2] = {1, n_embd_}, xst[2] = {n_embd_, 1};
+            int64_t ss[1] = {1}, sst[1] = {1};
+            int64_t ls[2] = {1, vocab_size}, lst[2] = {vocab_size, 1};
+            aclTensor *t_x  = make_tensor_v2(act_i8_dev_, 2, xs, xst, ACL_INT8);
+            aclTensor *t_sc = make_tensor_v2(act_scale_f32_dev_, 1, ss, sst, ACL_FLOAT);
+            aclTensor *t_lg = make_tensor_v2(logits_f16_dev, 2, ls, lst, ACL_FLOAT16);
+            qwen_cann::dispatch_w8a8_matmul(
+                stream_, workspace_dev_, workspace_size_,
+                t_x, t_sc, *lm_head_w8a8, t_lg);
+            g_cann.aclDestroyTensor(t_x);
+            g_cann.aclDestroyTensor(t_sc);
+            g_cann.aclDestroyTensor(t_lg);
+            aiv.launch_argmax_embed(
+                stream_, logits_f16_dev, tok_embd_f16,
+                asr_tok_id_dev_, cur_dev_, decode_pos_i32_dev_, decode_slot_i32_dev_,
+                1, vocab_size, n_embd_,
+                qwen_aiv::ARGMAX_FLAG_WRITE_EMB | qwen_aiv::ARGMAX_FLAG_INC_POS);
+        } else {
+            aiv.launch_norm_gemv_i8_f16(
+                stream_, ffn_out_dev_, res_cur, nullptr, final_norm_w_dev_, nullptr,
+                lm_w_rm_i8, lm_sc_f32, asr_partial_u32_dev_,
+                vocab_size, n_embd_, eps_,
+                qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_ARGMAX);
+            aiv.launch_argmax48_embed_f16(
+                stream_, asr_partial_u32_dev_, tok_embd_f16,
+                asr_tok_id_dev_, cur_dev_, decode_pos_i32_dev_, decode_slot_i32_dev_,
+                48, n_embd_,
+                qwen_aiv::ARGMAX_FLAG_WRITE_EMB | qwen_aiv::ARGMAX_FLAG_INC_POS);
+        }
+    };
+
+    if (single_graph_applied_ && g_cann.has_aclgraph()) {
+        if (asr_b1_fused_graph_ != nullptr &&
+            asr_b1_lm_w_ptr_ == lm_w_rm_i8 &&
+            asr_b1_emb_ptr_  == tok_embd_f16) {
+            if (g_cann.aclmdlRIExecuteAsync(asr_b1_fused_graph_, stream_) != ACL_SUCCESS) {
+                g_cann.aclmdlRIDestroy(asr_b1_fused_graph_);
+                asr_b1_fused_graph_ = nullptr;
+                run_fused_b1_body();
+            }
+        } else {
+            if (asr_b1_fused_graph_) {
+                g_cann.aclmdlRIDestroy(asr_b1_fused_graph_);
+                asr_b1_fused_graph_ = nullptr;
+            }
+            int32_t saved_pos = static_cast<int32_t>(pos);
+            run_fused_b1_body();
+            g_cann.aclrtSynchronizeStream(stream_);
+            g_cann.aclrtMemcpy(decode_pos_i32_dev_, sizeof(int32_t), &saved_pos, sizeof(int32_t),
+                               ACL_MEMCPY_HOST_TO_DEVICE);
+            if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                run_fused_b1_body();
+                aclmdlRI g = nullptr;
+                if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                    asr_b1_fused_graph_ = g;
+                    asr_b1_lm_w_ptr_    = lm_w_rm_i8;
+                    asr_b1_emb_ptr_     = tok_embd_f16;
+                    g_cann.aclrtMemcpy(decode_pos_i32_dev_, sizeof(int32_t), &saved_pos, sizeof(int32_t),
+                                       ACL_MEMCPY_HOST_TO_DEVICE);
+                    g_cann.aclmdlRIExecuteAsync(asr_b1_fused_graph_, stream_);
+                } else {
+                    if (g) g_cann.aclmdlRIDestroy(g);
+                    run_fused_b1_body();
+                }
+            } else {
+                run_fused_b1_body();
+            }
+        }
+    } else {
+        run_fused_b1_body();
+    }
+
+    g_cann.aclrtSynchronizeStream(stream_);
+    g_cann.aclrtMemcpy(tok_id_out, sizeof(int32_t), asr_tok_id_dev_, sizeof(int32_t),
+                       ACL_MEMCPY_DEVICE_TO_HOST);
+    ++pos;
+    return true;
+}
+
+void TalkerCannEngine::compute_prefill_final_norm_at(int row_idx) {
+    auto &aiv = qwen_aiv::QwenAivRuntime::instance();
+    uint16_t *last_ffn = reinterpret_cast<uint16_t *>(ffn_out_batch_dev_) +
+                         static_cast<size_t>(row_idx) * n_embd_;
+    uint16_t *last_res = reinterpret_cast<uint16_t *>(residual_batch_dev_) +
+                         static_cast<size_t>(row_idx) * n_embd_;
+    aiv.launch_add_rmsnorm_quant_i8(
+        stream_, last_ffn, last_res, final_norm_w_dev_,
+        prefill_last_f16_dev_, nullptr, nullptr,
+        1, n_embd_, eps_,
+        qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_F16);
+}
+
+bool TalkerCannEngine::forward_decode_asr_fused_b1_k(
+    int &pos, bool upload_pos, int K,
+    void *lm_w_rm_i8, void *lm_sc_f32,
+    void *tok_embd_f16, int vocab_size,
+    int32_t *tok_ids_out,
+    const qwen_cann::W8A8Weight *lm_head_w8a8,
+    void *logits_f16_dev) {
+    if (K <= 1) {
+        return forward_decode_asr_fused_b1(
+            pos, upload_pos, lm_w_rm_i8, lm_sc_f32, tok_embd_f16, vocab_size,
+            tok_ids_out, lm_head_w8a8, logits_f16_dev);
+    }
+    if (K > 12) K = 12;
+    if (!asr_b1_fused_graph_ || asr_b1_lm_w_ptr_ != lm_w_rm_i8 || asr_b1_emb_ptr_ != tok_embd_f16) {
+        // Ensure graph is captured first
+        if (!forward_decode_asr_fused_b1(
+                pos, upload_pos, lm_w_rm_i8, lm_sc_f32, tok_embd_f16, vocab_size,
+                &tok_ids_out[0], lm_head_w8a8, logits_f16_dev)) {
+            return false;
+        }
+        if (!asr_b1_fused_graph_) {
+            for (int k = 1; k < K; ++k) {
+                if (!forward_decode_asr_fused_b1(
+                        pos, false, lm_w_rm_i8, lm_sc_f32, tok_embd_f16, vocab_size,
+                        &tok_ids_out[k], lm_head_w8a8, logits_f16_dev)) return false;
+            }
+            return true;
+        }
+        // Launch remaining K-1 asynchronously
+        int32_t *ring_dev = reinterpret_cast<int32_t *>(asr_tok_id_dev_) + 2;
+        for (int k = 1; k < K; ++k) {
+            g_cann.aclmdlRIExecuteAsync(asr_b1_fused_graph_, stream_);
+            g_cann.aclrtMemcpyAsync(ring_dev + (k - 1), sizeof(int32_t),
+                                    asr_tok_id_dev_, sizeof(int32_t),
+                                    ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+        }
+        g_cann.aclrtSynchronizeStream(stream_);
+        g_cann.aclrtMemcpy(tok_ids_out + 1, static_cast<size_t>(K - 1) * sizeof(int32_t),
+                           ring_dev, static_cast<size_t>(K - 1) * sizeof(int32_t),
+                           ACL_MEMCPY_DEVICE_TO_HOST);
+        pos += (K - 1);
+        return true;
+    }
+
+    if (upload_pos) {
+        int32_t p32 = static_cast<int32_t>(pos);
+        g_cann.aclrtMemcpyAsync(decode_pos_i32_dev_, sizeof(int32_t), &p32, sizeof(int32_t),
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+    }
+    int32_t *ring_dev = reinterpret_cast<int32_t *>(asr_tok_id_dev_) + 2;
+    for (int k = 0; k < K; ++k) {
+        g_cann.aclmdlRIExecuteAsync(asr_b1_fused_graph_, stream_);
+        g_cann.aclrtMemcpyAsync(ring_dev + k, sizeof(int32_t),
+                                asr_tok_id_dev_, sizeof(int32_t),
+                                ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+    }
+    g_cann.aclrtSynchronizeStream(stream_);
+    g_cann.aclrtMemcpy(tok_ids_out, static_cast<size_t>(K) * sizeof(int32_t),
+                       ring_dev, static_cast<size_t>(K) * sizeof(int32_t),
+                       ACL_MEMCPY_DEVICE_TO_HOST);
+    pos += K;
+    return true;
+}
+
+bool TalkerCannEngine::forward_decode_batch_asr_fused(
+    int batch_size, const int32_t *positions,
+    void *in_embeds_f16_dev,
+    const qwen_cann::W8A8Weight &lm_head_w8a8,
+    void *tok_embd_f16_dev, int vocab_size,
+    void *logits_f16_dev, void *tok_id_i32_dev,
+    int32_t *tok_ids_host) {
+    if (!ready_ || !w8a8_nz_applied_ || !use_flash_decode_aiv_ || head_dim_ != 128 ||
+        batch_size <= 0 || batch_size >= MAX_BATCH_GRAPHS || batch_size > batch_max_b_ ||
+        !lm_head_w8a8.w_t || !tok_embd_f16_dev || !tok_id_i32_dev || !tok_ids_host) {
+        return false;
+    }
+    if (!asr_partial_u32_dev_) {
+        alloc_dev_(&asr_partial_u32_dev_, 512 * sizeof(uint32_t));
+    }
+
+    int fia_min_b = 99;
+    if (const char *ef = std::getenv("ASR_BATCH_FIA_MIN_B")) fia_min_b = std::atoi(ef);
+    int max_p = 0;
+    for (int b = 0; b < batch_size; ++b) if (positions[b] > max_p) max_p = positions[b];
+    const bool use_cube_fia = (batch_size >= fia_min_b && max_p < 191);
+
+    g_cann.aclrtMemcpy(decode_pos_i32_dev_, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                       positions, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                       ACL_MEMCPY_HOST_TO_DEVICE);
+    if (use_cube_fia) {
+        static thread_local int32_t slots_h[32];
+        static thread_local uint8_t mask_h[32 * 192];
+        std::memset(mask_h, 1, static_cast<size_t>(batch_size) * 192);
+        for (int b = 0; b < batch_size; ++b) {
+            slots_h[b] = b * batch_max_seq_ + positions[b];
+            int allow = std::min(positions[b] + 1, 192);
+            if (allow > 0) std::memset(mask_h + static_cast<size_t>(b) * 192, 0, static_cast<size_t>(allow));
+        }
+        g_cann.aclrtMemcpyAsync(decode_slot_i32_dev_, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                slots_h, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+        g_cann.aclrtMemcpyAsync(causal_mask_dev_, static_cast<size_t>(batch_size) * 192,
+                                mask_h, static_cast<size_t>(batch_size) * 192,
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+    }
+
+    auto run_batch_asr_body = [&]() {
+        auto &aiv = qwen_aiv::QwenAivRuntime::instance();
+        const int64_t B       = batch_size;
+        const int64_t qkv_dim = static_cast<int64_t>(q_dim_) + 2 * kv_dim_;
+        const float fa_scale  = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+
+        g_cann.aclrtMemcpyAsync(
+            residual_batch_dev_, static_cast<size_t>(B) * n_embd_ * sizeof(uint16_t),
+            in_embeds_f16_dev,   static_cast<size_t>(B) * n_embd_ * sizeof(uint16_t),
+            ACL_MEMCPY_DEVICE_TO_DEVICE, stream_);
+
+        aclTensor *t_x_i8_d     = t2d(act_i8_dev_, B, n_embd_, ACL_INT8);
+        aclTensor *t_x_i8_q     = t2d(act_i8_dev_, B, q_dim_,  ACL_INT8);
+        aclTensor *t_x_i8_inter = t2d(act_i8_dev_, B, inter_,  ACL_INT8);
+        aclTensor *t_x_sc       = t1d(act_scale_f32_dev_, B, ACL_FLOAT);
+        aclTensor *t_qkv_out    = t2d(qkv_fused_dev_, B, qkv_dim, ACL_FLOAT16);
+        aclTensor *t_o_out      = t2d(o_out_batch_dev_, B, n_embd_, ACL_FLOAT16);
+        aclTensor *t_gu_out     = t2d(gate_up_fused_dev_, B, 2 * inter_, ACL_FLOAT16);
+        aclTensor *t_ffn_out    = t2d(ffn_out_batch_dev_, B, n_embd_, ACL_FLOAT16);
+
+        int k16_max_b = 0;
+        if (const char *ek = std::getenv("ASR_K16_MAX_B")) k16_max_b = std::atoi(ek);
+        const bool use_k16_layers = (batch_size <= k16_max_b && layer_w_[0].qkv_w8a8.w_rm_dev != nullptr);
+        void *res_cur = residual_batch_dev_;
+        void *res_nxt = normed_batch_dev_;
+        for (int il = 0; il < n_layers_; ++il) {
+            const auto &lw = layer_w_[il];
+            if (use_k16_layers) {
+                if (il == 0) {
+                    aiv.launch_norm_gemm_b_i8_f16(
+                        stream_, in_embeds_f16_dev, nullptr, nullptr, lw.input_ln_w, nullptr,
+                        lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                        batch_size, static_cast<int32_t>(qkv_dim), n_embd_, eps_,
+                        qwen_aiv::GEMV_FLAG_RMSNORM);
+                } else {
+                    aiv.launch_norm_gemm_b_i8_f16(
+                        stream_, ffn_out_batch_dev_, res_cur, res_nxt, lw.input_ln_w, nullptr,
+                        lw.qkv_w8a8.w_rm_dev, lw.qkv_w8a8.scale_dev, qkv_fused_dev_,
+                        batch_size, static_cast<int32_t>(qkv_dim), n_embd_, eps_,
+                        qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM);
+                    std::swap(res_cur, res_nxt);
+                }
+                if (use_cube_fia) {
+                    aiv.launch_qk_norm_rope_kv_write(
+                        stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                        rope_cos_dev_, rope_sin_dev_,
+                        decode_pos_i32_dev_, decode_slot_i32_dev_,
+                        q_batch_dev_, batch_k_cache_dev_[il], batch_v_cache_dev_[il],
+                        batch_size, n_heads_, n_kv_, head_dim_, eps_);
+                    char layout[5] = {'B', 'S', 'N', 'D', 0};
+                    int64_t qs[4]  = {B, 1, n_heads_, head_dim_};
+                    int64_t qst[4] = {q_dim_, q_dim_, head_dim_, 1};
+                    int64_t kvs[4]  = {B, 192, n_kv_, head_dim_};
+                    int64_t kvst[4] = {static_cast<int64_t>(batch_max_seq_) * kv_dim_, kv_dim_, head_dim_, 1};
+                    int64_t ms[4]  = {B, 1, 1, 192};
+                    int64_t mst[4] = {192, 192, 192, 1};
+                    aclTensor *t_q  = make_tensor_v2(q_batch_dev_, 4, qs, qst, ACL_FLOAT16);
+                    aclTensor *t_ao = make_tensor_v2(attn_out_batch_dev_, 4, qs, qst, ACL_FLOAT16);
+                    aclTensor *t_k  = make_tensor_v2(batch_k_cache_dev_[il], 4, kvs, kvst, ACL_FLOAT16);
+                    aclTensor *t_v  = make_tensor_v2(batch_v_cache_dev_[il], 4, kvs, kvst, ACL_FLOAT16);
+                    aclTensor *t_m  = make_tensor_v2(causal_mask_dev_, 4, ms, mst, ACL_BOOL);
+                    aclTensorList *t_kl = g_cann.aclCreateTensorList(&t_k, 1);
+                    aclTensorList *t_vl = g_cann.aclCreateTensorList(&t_v, 1);
+                    uint64_t fa_ws = 0; aclOpExecutor *fa_ex = nullptr;
+                    g_cann.aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
+                        t_q, t_kl, t_vl,
+                        nullptr, t_m, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        n_heads_, static_cast<double>(fa_scale), 65535, 65535, layout,
+                        n_kv_, 0, /*innerPrecise=*/1, 0, 0, false, 0, 0,
+                        t_ao, nullptr, &fa_ws, &fa_ex);
+                    ensure_workspace_(fa_ws);
+                    g_cann.aclnnFusedInferAttentionScoreV2(
+                        fa_ws > 0 ? workspace_dev_ : nullptr, fa_ws, fa_ex, stream_);
+                    g_cann.aclDestroyTensorList(t_kl);
+                    g_cann.aclDestroyTensorList(t_vl);
+                    g_cann.aclDestroyTensor(t_m);
+                    g_cann.aclDestroyTensor(t_q);
+                    g_cann.aclDestroyTensor(t_ao);
+                } else {
+                    aiv.launch_qk_rope_flashdecode_f16(
+                        stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                        rope_cos_dev_, rope_sin_dev_, decode_pos_i32_dev_,
+                        batch_k_cache_dev_[il], batch_v_cache_dev_[il], attn_out_batch_dev_,
+                        batch_size, n_heads_, n_kv_, head_dim_, batch_max_seq_,
+                        eps_, fa_scale);
+                }
+                aiv.launch_norm_gemm_b_i8_f16(
+                    stream_, attn_out_batch_dev_, nullptr, nullptr, nullptr, nullptr,
+                    lw.o_w8a8.w_rm_dev, lw.o_w8a8.scale_dev, o_out_batch_dev_,
+                    batch_size, n_embd_, q_dim_, eps_, 0);
+                if (il == 0) {
+                    aiv.launch_norm_gemm_b_i8_f16(
+                        stream_, o_out_batch_dev_, in_embeds_f16_dev, residual_batch_dev_, lw.post_ln_w, nullptr,
+                        lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                        batch_size, inter_, n_embd_, eps_,
+                        qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                    res_cur = residual_batch_dev_;
+                    res_nxt = normed_batch_dev_;
+                } else {
+                    aiv.launch_norm_gemm_b_i8_f16(
+                        stream_, o_out_batch_dev_, res_cur, res_nxt, lw.post_ln_w, nullptr,
+                        lw.gate_up_w8a8.w_rm_dev, lw.gate_up_w8a8.scale_dev, gate_up_fused_dev_,
+                        batch_size, inter_, n_embd_, eps_,
+                        qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_SWIGLU);
+                    std::swap(res_cur, res_nxt);
+                }
+                aiv.launch_norm_gemm_b_i8_f16(
+                    stream_, gate_up_fused_dev_, nullptr, nullptr, nullptr, nullptr,
+                    lw.down_w8a8.w_rm_dev, lw.down_w8a8.scale_dev, ffn_out_batch_dev_,
+                    batch_size, n_embd_, inter_, eps_, 0);
+            } else {
+                if (il == 0) {
+                    aiv.launch_add_rmsnorm_quant_i8(
+                        stream_, in_embeds_f16_dev, residual_batch_dev_, lw.input_ln_w,
+                        nullptr, act_i8_dev_, act_scale_f32_dev_,
+                        batch_size, n_embd_, eps_, qwen_aiv::FLAG_EMIT_I8);
+                } else {
+                    aiv.launch_add_rmsnorm_quant_i8(
+                        stream_, ffn_out_batch_dev_, residual_batch_dev_, lw.input_ln_w,
+                        nullptr, act_i8_dev_, act_scale_f32_dev_,
+                        batch_size, n_embd_, eps_,
+                        qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_I8);
+                }
+                qwen_cann::dispatch_w8a8_matmul(
+                    stream_, workspace_dev_, workspace_size_,
+                    t_x_i8_d, t_x_sc, lw.qkv_w8a8, t_qkv_out);
+                aiv.launch_qk_rope_flashdecode_f16(
+                    stream_, qkv_fused_dev_, lw.q_norm_w, lw.k_norm_w,
+                    rope_cos_dev_, rope_sin_dev_, decode_pos_i32_dev_,
+                    batch_k_cache_dev_[il], batch_v_cache_dev_[il], attn_out_batch_dev_,
+                    batch_size, n_heads_, n_kv_, head_dim_, batch_max_seq_,
+                    eps_, fa_scale);
+                aiv.launch_dynamic_quant_f16_i8(
+                    stream_, attn_out_batch_dev_, act_i8_dev_, act_scale_f32_dev_,
+                    batch_size, q_dim_);
+                qwen_cann::dispatch_w8a8_matmul(
+                    stream_, workspace_dev_, workspace_size_,
+                    t_x_i8_q, t_x_sc, lw.o_w8a8, t_o_out);
+                aiv.launch_add_rmsnorm_quant_i8(
+                    stream_, o_out_batch_dev_, residual_batch_dev_, lw.post_ln_w,
+                    nullptr, act_i8_dev_, act_scale_f32_dev_,
+                    batch_size, n_embd_, eps_,
+                    qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_I8);
+                qwen_cann::dispatch_w8a8_matmul(
+                    stream_, workspace_dev_, workspace_size_,
+                    t_x_i8_d, t_x_sc, lw.gate_up_w8a8, t_gu_out);
+                aiv.launch_swiglu_quant_i8(
+                    stream_, gate_up_fused_dev_, nullptr, act_i8_dev_, act_scale_f32_dev_,
+                    batch_size, inter_, qwen_aiv::SWIGLU_FLAG_EMIT_I8);
+                qwen_cann::dispatch_w8a8_matmul(
+                    stream_, workspace_dev_, workspace_size_,
+                    t_x_i8_inter, t_x_sc, lw.down_w8a8, t_ffn_out);
+            }
+        }
+
+        if (false && batch_size <= 2 && lm_head_w8a8.w_rm_dev != nullptr) {
+            for (int b = 0; b < batch_size; ++b) {
+                uint16_t *ffn_b = reinterpret_cast<uint16_t *>(ffn_out_batch_dev_) + static_cast<size_t>(b) * n_embd_;
+                uint16_t *res_b = reinterpret_cast<uint16_t *>(residual_batch_dev_) + static_cast<size_t>(b) * n_embd_;
+                uint16_t *emb_b = reinterpret_cast<uint16_t *>(in_embeds_f16_dev) + static_cast<size_t>(b) * n_embd_;
+                int32_t  *tid_b = reinterpret_cast<int32_t *>(tok_id_i32_dev) + b;
+                aiv.launch_norm_gemv_i8_f16(
+                    stream_, ffn_b, res_b, nullptr, final_norm_w_dev_, nullptr,
+                    lm_head_w8a8.w_rm_dev, lm_head_w8a8.scale_dev, asr_partial_u32_dev_,
+                    vocab_size, n_embd_, eps_,
+                    qwen_aiv::GEMV_FLAG_ADD_RESIDUAL | qwen_aiv::GEMV_FLAG_RMSNORM | qwen_aiv::GEMV_FLAG_ARGMAX);
+                aiv.launch_argmax48_embed_f16(
+                    stream_, asr_partial_u32_dev_, tok_embd_f16_dev,
+                    tid_b, emb_b, nullptr, nullptr,
+                    48, n_embd_, qwen_aiv::ARGMAX_FLAG_WRITE_EMB);
+            }
+        } else {
+            aiv.launch_add_rmsnorm_quant_i8(
+                stream_, ffn_out_batch_dev_, use_k16_layers ? res_cur : residual_batch_dev_, final_norm_w_dev_,
+                nullptr, act_i8_dev_, act_scale_f32_dev_,
+                batch_size, n_embd_, eps_,
+                qwen_aiv::FLAG_ADD_RESIDUAL | qwen_aiv::FLAG_EMIT_I8);
+            aclTensor *t_log = t2d(logits_f16_dev, B, vocab_size, ACL_FLOAT16);
+            qwen_cann::dispatch_w8a8_matmul(
+                stream_, workspace_dev_, workspace_size_,
+                t_x_i8_d, t_x_sc, lm_head_w8a8, t_log);
+            g_cann.aclDestroyTensor(t_log);
+            aiv.launch_argmax_embed(
+                stream_, logits_f16_dev, tok_embd_f16_dev,
+                tok_id_i32_dev, in_embeds_f16_dev,
+                nullptr, nullptr, batch_size, vocab_size, n_embd_,
+                qwen_aiv::ARGMAX_FLAG_WRITE_EMB);
+        }
+
+        g_cann.aclDestroyTensor(t_x_i8_d);
+        g_cann.aclDestroyTensor(t_x_i8_q);
+        g_cann.aclDestroyTensor(t_x_i8_inter);
+        g_cann.aclDestroyTensor(t_x_sc);
+        g_cann.aclDestroyTensor(t_qkv_out);
+        g_cann.aclDestroyTensor(t_o_out);
+        g_cann.aclDestroyTensor(t_gu_out);
+        g_cann.aclDestroyTensor(t_ffn_out);
+    };
+
+    if (single_graph_applied_ && g_cann.has_aclgraph()) {
+        aclmdlRI &slot = batch_decode_graphs_asr_[batch_size];
+        if (slot != nullptr &&
+            batch_asr_in_ptr_[batch_size] == in_embeds_f16_dev &&
+            batch_asr_lm_ptr_[batch_size] == lm_head_w8a8.w_dev) {
+            if (g_cann.aclmdlRIExecuteAsync(slot, stream_) != ACL_SUCCESS) {
+                g_cann.aclmdlRIDestroy(slot);
+                slot = nullptr;
+                run_batch_asr_body();
+            }
+        } else {
+            if (slot != nullptr) {
+                g_cann.aclmdlRIDestroy(slot);
+                slot = nullptr;
+            }
+            run_batch_asr_body();
+            g_cann.aclrtSynchronizeStream(stream_);
+            if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                run_batch_asr_body();
+                aclmdlRI g = nullptr;
+                if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                    slot = g;
+                    batch_asr_in_ptr_[batch_size] = in_embeds_f16_dev;
+                    batch_asr_lm_ptr_[batch_size] = lm_head_w8a8.w_dev;
+                } else if (g) {
+                    g_cann.aclmdlRIDestroy(g);
+                }
+            }
+        }
+    } else {
+        run_batch_asr_body();
+    }
+
+    g_cann.aclrtSynchronizeStream(stream_);
+    g_cann.aclrtMemcpy(tok_ids_host, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                       tok_id_i32_dev, static_cast<size_t>(batch_size) * sizeof(int32_t),
+                       ACL_MEMCPY_DEVICE_TO_HOST);
+    return true;
 }

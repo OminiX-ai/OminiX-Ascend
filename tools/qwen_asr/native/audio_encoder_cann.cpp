@@ -1,3 +1,4 @@
+#include <chrono>
 // ============================================================================
 // AudioEncoderCann — Native CANN 9.3+ Qwen3-ASR Audio Encoder on Ascend NPU.
 // ============================================================================
@@ -115,7 +116,21 @@ AudioEncoderCann::~AudioEncoderCann() {
     release();
 }
 
+void AudioEncoderCann::invalidate_tf_graphs_() {
+    if (g_cann.aclmdlRIDestroy) {
+        for (auto &kv : tf_graphs_) {
+            if (kv.second) g_cann.aclmdlRIDestroy(kv.second);
+        }
+    }
+    tf_graphs_.clear();
+    if (g_cann.aclmdlRIDestroy) {
+        for (auto &kv : conv_graphs_) { if (kv.second) g_cann.aclmdlRIDestroy(kv.second); }
+    }
+    conv_graphs_.clear();
+}
+
 void AudioEncoderCann::release() {
+    invalidate_tf_graphs_();
     if (!cp_cann_load_symbols()) return;
 
     qwen_cann::free_dev_ptr(conv1_w_f16_);
@@ -171,6 +186,8 @@ void AudioEncoderCann::release() {
     qwen_cann::free_dev_ptr(ln_mean_dev_);   ln_mean_cap_ = 0;
     qwen_cann::free_dev_ptr(ln_rstd_dev_);   ln_rstd_cap_ = 0;
     qwen_cann::free_dev_ptr(pse_mask_dev_);  pse_mask_cap_ = 0;
+    qwen_cann::free_dev_ptr(pos_emb_f16_dev_);
+    qwen_cann::free_dev_ptr(enc_map_i32_dev_); enc_map_cap_ = 0;
 
     if (one_scalar_f16_ && g_cann.aclDestroyScalar) {
         g_cann.aclDestroyScalar(one_scalar_f16_);
@@ -187,6 +204,7 @@ void AudioEncoderCann::release() {
 bool AudioEncoderCann::ensure_buf_(void *&ptr, size_t &cap, size_t need) {
     if (need <= cap) return true;
     size_t alloc_sz = (need + 65535ULL) & ~65535ULL;
+    invalidate_tf_graphs_();
     qwen_cann::free_dev_ptr(ptr);
     cap = 0;
     if (g_cann.aclrtMalloc(&ptr, alloc_sz, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
@@ -380,6 +398,7 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
         if (!ae_upload_f16(qkv_b.data(), qkv_b.size(), L.qkv_b_f16)) return fail();
         L.qkv_b_t = ae_t1d(L.qkv_b_f16, 3 * d_model_, ACL_FLOAT16);
         L.o_b_t   = ae_t1d(L.o_b_f16,   d_model_,     ACL_FLOAT16);
+        L.fc1_b_t = ae_t1d(L.fc1_b_f16, encoder_ffn_dim_, ACL_FLOAT16);
         L.fc2_b_t = ae_t1d(L.fc2_b_f16, d_model_,     ACL_FLOAT16);
 
         if (!L.o_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
@@ -415,6 +434,7 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
                                             p2w.data(), output_dim_, d_model_, true)) {
             return fail();
         }
+        proj1_b_t_ = ae_t1d(proj1_b_f16_, d_model_, ACL_FLOAT16);
         proj2_b_t_ = ae_t1d(proj2_b_f16_, output_dim_, ACL_FLOAT16);
     }
 
@@ -422,6 +442,11 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
     ggml_free(ggml_ctx);
 
     compute_sinusoidal_pos_emb_();
+    {
+        g_cann.aclrtMalloc(&pos_emb_f16_dev_, pos_emb_host_.size() * sizeof(float), ACL_MEM_MALLOC_HUGE_FIRST);
+        g_cann.aclrtMemcpy(pos_emb_f16_dev_, pos_emb_host_.size() * sizeof(float), pos_emb_host_.data(), pos_emb_host_.size() * sizeof(float), ACL_MEMCPY_HOST_TO_DEVICE);
+        ensure_buf_(enc_map_i32_dev_, enc_map_cap_, 65536);
+    }
 
     ready_ = true;
     printf("[audio_enc_cann] Initialized native CANN 9.3 AudioEncoder (%dL, "
@@ -435,9 +460,20 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
 // Native Conv2d stack (3x aclnnConvolution + AIV GELU_erf + W8A8 conv_out)
 // ============================================================================
 
-bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
-                                         int batch_size, int mel_h, int mel_w,
-                                         std::vector<float> &conv_out_host) {
+bool AudioEncoderCann::run_conv2d_stack_f16_(const std::vector<float> &padded_mel,
+                                             int batch_size, int mel_h, int mel_w,
+                                             std::vector<uint16_t> *conv_out_f16_host) {
+    const size_t in_elems = static_cast<size_t>(batch_size) * 1 * mel_h * mel_w;
+    if (conv_in_f16_host_buf_.size() < in_elems) conv_in_f16_host_buf_.resize(in_elems);
+    __fp16 *in_h16 = reinterpret_cast<__fp16 *>(conv_in_f16_host_buf_.data());
+#pragma omp parallel for schedule(static) num_threads(8) if (in_elems >= 32768)
+    for (size_t i = 0; i < in_elems; ++i) in_h16[i] = static_cast<__fp16>(padded_mel[i]);
+    return run_conv2d_stack_from_f16_(conv_in_f16_host_buf_.data(), batch_size, mel_h, mel_w, conv_out_f16_host);
+}
+
+bool AudioEncoderCann::run_conv2d_stack_from_f16_(const uint16_t *in_f16_host,
+                                                  int batch_size, int mel_h, int mel_w,
+                                                  std::vector<uint16_t> *conv_out_f16_host) {
     auto conv_out_dim = [](int x) { return (x + 2 - 3) / 2 + 1; };
     const int h1 = conv_out_dim(mel_h), w1 = conv_out_dim(mel_w);
     const int h2 = conv_out_dim(h1),    w2 = conv_out_dim(w1);
@@ -456,12 +492,19 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
         return false;
     }
 
-    std::vector<uint16_t> in_f16(in_elems);
-    for (size_t i = 0; i < in_elems; ++i) in_f16[i] = qwen_quant::f32_to_f16(padded_mel[i]);
     g_cann.aclrtMemcpyAsync(conv_in_dev_, in_elems * E,
-                            in_f16.data(), in_elems * E,
+                            in_f16_host, in_elems * E,
                             ACL_MEMCPY_HOST_TO_DEVICE, stream_);
 
+    const int flat_dim = C * h3; // 7680
+    const int n_rows   = batch_size * w3;
+    if (!ensure_buf_(conv_b2_dev_, conv_b2_cap_, static_cast<size_t>(n_rows) * flat_dim * E) ||
+        !ensure_buf_(act_i8_dev_,  act_i8_cap_,  static_cast<size_t>(n_rows) * flat_dim) ||
+        !ensure_buf_(act_sc_dev_,  act_sc_cap_,  static_cast<size_t>(n_rows) * sizeof(float)) ||
+        !ensure_buf_(x_dev_,       x_cap_,       static_cast<size_t>(n_rows) * d_model_ * E)) {
+        return false;
+    }
+    auto run_conv_body = [&]() -> bool {
     int64_t s2[2] = {2, 2}, p1[2] = {1, 1}, d1[2] = {1, 1}, op0[2] = {0, 0};
     aclIntArray *a_stride = g_cann.aclCreateIntArray(s2, 2);
     aclIntArray *a_pad    = g_cann.aclCreateIntArray(p1, 2);
@@ -492,12 +535,16 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
         g_cann.aclDestroyTensor(t_out);
         if (!ok) return false;
 
-        // In-place GELU_erf via custom AIV kernel.
-        // Flatten contiguous 4D output into (rows, cols) where cols <= 2048 is
-        // a power-of-2 multiple of 16 (32B aligned) dividing total_elems so
-        // Ascend C DataCopy processes every element without alignment truncation
-        // (for Qwen3-ASR oc=480, oh>=16 -> oc*oh=7680 is always divisible by 512).
         const int64_t total_elems = static_cast<int64_t>(batch_size) * oc * oh * ow;
+        if (g_cann.aclnnGeluGetWorkspaceSize && g_cann.aclnnGelu) {
+            aclTensor *t_g = ae_t1d(out_buf, total_elems, ACL_FLOAT16);
+            uint64_t gws = 0; aclOpExecutor *gex = nullptr;
+            aclnnStatus gst = g_cann.aclnnGeluGetWorkspaceSize(t_g, t_g, &gws, &gex);
+            bool gok = (gst == 0) && qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, gws);
+            if (gok) gok = (g_cann.aclnnGelu(gws > 0 ? workspace_dev_ : nullptr, gws, gex, stream_) == 0);
+            g_cann.aclDestroyTensor(t_g);
+            return gok;
+        }
         int64_t cols = 2048;
         while (cols > 16 && (total_elems % cols) != 0) cols /= 2;
         const int64_t rows = total_elems / cols;
@@ -519,40 +566,41 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
     g_cann.aclDestroyIntArray(a_opad);
     if (!ok) return false;
 
-    // Permute (N, C, H3, W3) -> (N, W3, C*H3) and run W8A8 conv_out -> (N*W3, d_model).
-    // Tiny buffer (~1 MB for 10s clip); host permute + upload takes <0.3 ms and
-    // guarantees bit-exact ordering match with Python permute(0, 3, 1, 2).view(b, t, c*f).
-    g_cann.aclrtSynchronizeStream(stream_);
-    std::vector<uint16_t> c3_h(b3_elems);
-    g_cann.aclrtMemcpy(c3_h.data(), b3_elems * E, conv_b1_dev_, b3_elems * E,
-                       ACL_MEMCPY_DEVICE_TO_HOST);
+    // On-device NPU permute (N, C, H3, W3) -> (N, W3, C, H3) via aclnnPermute (0.05ms, zero D2H/H2D/CPU!)
 
-    const int flat_dim = C * h3; // 7680
-    const int n_rows   = batch_size * w3;
-    std::vector<uint16_t> perm_f16(static_cast<size_t>(n_rows) * flat_dim);
-#pragma omp parallel for schedule(static) if (batch_size >= 4)
-    for (int n = 0; n < batch_size; ++n) {
-        for (int t = 0; t < w3; ++t) {
-            uint16_t *dst = perm_f16.data() + (static_cast<size_t>(n) * w3 + t) * flat_dim;
-            for (int c = 0; c < C; ++c) {
-                const uint16_t *ch_base =
-                    c3_h.data() + (static_cast<size_t>(n) * C + c) * h3 * w3;
-                for (int h = 0; h < h3; ++h) {
-                    dst[c * h3 + h] = ch_base[h * w3 + t];
+    if (g_cann.aclnnPermuteGetWorkspaceSize && g_cann.aclnnPermute) {
+        int64_t in_s[4]  = {batch_size, C, h3, w3};
+        int64_t out_s[4] = {batch_size, w3, C, h3};
+        int64_t dims_p[4] = {0, 3, 1, 2};
+        int64_t in_st[4]  = {(int64_t)C*h3*w3, (int64_t)h3*w3, w3, 1};
+        int64_t out_st[4] = {(int64_t)w3*C*h3, (int64_t)C*h3, h3, 1};
+        aclTensor *t_pi = ae_make_tensor(conv_b1_dev_, 4, in_s, in_st, ACL_FLOAT16);
+        aclTensor *t_po = ae_make_tensor(conv_b2_dev_, 4, out_s, out_st, ACL_FLOAT16);
+        aclIntArray *a_dims = g_cann.aclCreateIntArray(dims_p, 4);
+        uint64_t ws_p = 0; aclOpExecutor *ex_p = nullptr;
+        aclnnStatus stp = g_cann.aclnnPermuteGetWorkspaceSize(t_pi, a_dims, t_po, &ws_p, &ex_p);
+        if (stp == 0 && qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, ws_p)) {
+            g_cann.aclnnPermute(ws_p > 0 ? workspace_dev_ : nullptr, ws_p, ex_p, stream_);
+        }
+        g_cann.aclDestroyIntArray(a_dims);
+        g_cann.aclDestroyTensor(t_pi);
+        g_cann.aclDestroyTensor(t_po);
+    } else {
+        g_cann.aclrtSynchronizeStream(stream_);
+        std::vector<uint16_t> c3_h(b3_elems);
+        g_cann.aclrtMemcpy(c3_h.data(), b3_elems * E, conv_b1_dev_, b3_elems * E, ACL_MEMCPY_DEVICE_TO_HOST);
+        std::vector<uint16_t> perm_f16(static_cast<size_t>(n_rows) * flat_dim);
+#pragma omp parallel for schedule(static) num_threads(8) if (batch_size >= 4)
+        for (int n = 0; n < batch_size; ++n)
+            for (int t = 0; t < w3; ++t) {
+                uint16_t *dst = perm_f16.data() + (static_cast<size_t>(n) * w3 + t) * flat_dim;
+                for (int c = 0; c < C; ++c) {
+                    const uint16_t *ch_base = c3_h.data() + (static_cast<size_t>(n) * C + c) * h3 * w3;
+                    for (int h = 0; h < h3; ++h) dst[c * h3 + h] = ch_base[h * w3 + t];
                 }
             }
-        }
+        g_cann.aclrtMemcpy(conv_b2_dev_, perm_f16.size() * E, perm_f16.data(), perm_f16.size() * E, ACL_MEMCPY_HOST_TO_DEVICE);
     }
-
-    if (!ensure_buf_(conv_b2_dev_, conv_b2_cap_, perm_f16.size() * E) ||
-        !ensure_buf_(act_i8_dev_,  act_i8_cap_,  static_cast<size_t>(n_rows) * flat_dim) ||
-        !ensure_buf_(act_sc_dev_,  act_sc_cap_,  static_cast<size_t>(n_rows) * sizeof(float)) ||
-        !ensure_buf_(x_dev_,       x_cap_,       static_cast<size_t>(n_rows) * d_model_ * E)) {
-        return false;
-    }
-    g_cann.aclrtMemcpyAsync(conv_b2_dev_, perm_f16.size() * E,
-                            perm_f16.data(), perm_f16.size() * E,
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
 
     // Dynamic quantize [n_rows, 7680] -> INT8 + F32 scale via aclnnDynamicQuant
     // (7680 > 6144 UB limit of our single-pass AIV kernel, so use CANN DynamicQuant).
@@ -572,7 +620,7 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
                 if (st != 0) fprintf(stderr, "[audio_enc_cann] aclnnDynamicQuant failed st=%d\n", (int)st);
             }
         }
-        aclTensor *t_out = ae_t2d(x_dev_, n_rows, d_model_, ACL_FLOAT16);
+        aclTensor *t_out = ae_t2d(conv_b1_dev_, n_rows, d_model_, ACL_FLOAT16);
         if (!qwen_cann::dispatch_w8a8_matmul(
                 stream_, workspace_dev_, workspace_size_,
                 t_yi, t_ys, conv_out_w8a8_, t_out)) {
@@ -584,14 +632,59 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
         g_cann.aclDestroyTensor(t_out);
     }
 
-    g_cann.aclrtSynchronizeStream(stream_);
-    std::vector<uint16_t> out_h(static_cast<size_t>(n_rows) * d_model_);
-    g_cann.aclrtMemcpy(out_h.data(), out_h.size() * E, x_dev_, out_h.size() * E,
-                       ACL_MEMCPY_DEVICE_TO_HOST);
-    conv_out_host.resize(out_h.size());
-    for (size_t i = 0; i < out_h.size(); ++i) {
-        conv_out_host[i] = qwen_quant::f16_to_f32(out_h[i]);
+        return true;
+    };
+    const bool use_conv_graph = (std::getenv("AUDIO_ENC_NO_GRAPH") == nullptr) && g_cann.has_aclgraph();
+    if (use_conv_graph) {
+        const uint64_t ckey = (static_cast<uint64_t>(batch_size) << 32) |
+                              (static_cast<uint64_t>(mel_h) << 16) |
+                              static_cast<uint64_t>(mel_w);
+        auto it = conv_graphs_.find(ckey);
+        bool replayed = false;
+        if (it != conv_graphs_.end() && it->second != nullptr) {
+            if (g_cann.aclmdlRIExecuteAsync(it->second, stream_) == ACL_SUCCESS) {
+                replayed = true;
+            } else {
+                g_cann.aclmdlRIDestroy(it->second);
+                conv_graphs_.erase(it);
+            }
+        }
+        if (!replayed) {
+            void *prev_ws = workspace_dev_;
+            if (!run_conv_body()) return false;
+            g_cann.aclrtSynchronizeStream(stream_);
+            if (workspace_dev_ != prev_ws) invalidate_tf_graphs_();
+            if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                bool cok = run_conv_body();
+                aclmdlRI g = nullptr;
+                if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr && cok) {
+                    conv_graphs_[ckey] = g;
+                } else if (g) {
+                    g_cann.aclmdlRIDestroy(g);
+                }
+            }
+        }
+    } else {
+        if (!run_conv_body()) return false;
     }
+    if (conv_out_f16_host != nullptr) {
+        g_cann.aclrtSynchronizeStream(stream_);
+        conv_out_f16_host->resize(static_cast<size_t>(n_rows) * d_model_);
+        g_cann.aclrtMemcpy(conv_out_f16_host->data(), conv_out_f16_host->size() * E, conv_b1_dev_, conv_out_f16_host->size() * E,
+                           ACL_MEMCPY_DEVICE_TO_HOST);
+    }
+    return true;
+}
+
+bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
+                                         int batch_size, int mel_h, int mel_w,
+                                         std::vector<float> &conv_out_host) {
+    std::vector<uint16_t> h16;
+    if (!run_conv2d_stack_f16_(padded_mel, batch_size, mel_h, mel_w, &h16)) return false;
+    conv_out_host.resize(h16.size());
+    const __fp16 *p16 = reinterpret_cast<const __fp16 *>(h16.data());
+#pragma omp parallel for schedule(static) num_threads(8) if (h16.size() >= 32768)
+    for (size_t i = 0; i < h16.size(); ++i) conv_out_host[i] = static_cast<float>(p16[i]);
     return true;
 }
 
@@ -601,7 +694,7 @@ bool AudioEncoderCann::run_conv2d_stack_(const std::vector<float> &padded_mel,
 // ============================================================================
 
 bool AudioEncoderCann::run_transformer_on_device_(
-    const std::vector<uint16_t> &hidden_f16_host,
+    const std::vector<uint16_t> *hidden_f16_host,
     int batch_size, int seq_len,
     const std::vector<int> *valid_lens) {
     const size_t E = sizeof(uint16_t);
@@ -631,37 +724,38 @@ bool AudioEncoderCann::run_transformer_on_device_(
         return false;
     }
 
-    g_cann.aclrtMemcpyAsync(x_dev_, hidden_f16_host.size() * E,
-                            hidden_f16_host.data(), hidden_f16_host.size() * E,
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+    if (hidden_f16_host != nullptr) {
+        g_cann.aclrtMemcpy(x_dev_, hidden_f16_host->size() * E,
+                           hidden_f16_host->data(), hidden_f16_host->size() * E,
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+    }
 
     // Optional per-clip bidirectional padding mask [B, H, S, S] when B > 1
     // (valid queries attend strictly to [0..valid_b); pad queries attend to col 0 to avoid NaN).
     aclTensor *t_pse = nullptr;
-    if (B > 1 && valid_lens != nullptr) {
+    if (valid_lens != nullptr) {
         const size_t mask_elems = static_cast<size_t>(B) * S * S;
-        if (!ensure_buf_(pse_mask_dev_, pse_mask_cap_, mask_elems * E)) return false;
-        std::vector<uint16_t> mask_h(mask_elems, 0xFC00U); // F16 -INF
+        if (!ensure_buf_(pse_mask_dev_, pse_mask_cap_, mask_elems)) return false;
+        std::vector<uint8_t> mask_h(mask_elems, 1U); // BOOL true = masked out
         for (int b = 0; b < B; ++b) {
             const int vb = std::max(1, std::min((*valid_lens)[static_cast<size_t>(b)], S));
-            uint16_t *bm = mask_h.data() + static_cast<size_t>(b) * S * S;
+            uint8_t *bm = mask_h.data() + static_cast<size_t>(b) * S * S;
             for (int i = 0; i < vb; ++i) {
-                std::fill(bm + static_cast<size_t>(i) * S,
-                          bm + static_cast<size_t>(i) * S + vb,
-                          static_cast<uint16_t>(0x0000U));
+                std::memset(bm + static_cast<size_t>(i) * S, 0, static_cast<size_t>(vb));
             }
             for (int i = vb; i < S; ++i) {
-                bm[static_cast<size_t>(i) * S] = 0x0000U;
+                bm[static_cast<size_t>(i) * S] = 0U;
             }
         }
-        g_cann.aclrtMemcpyAsync(pse_mask_dev_, mask_elems * E,
-                                mask_h.data(), mask_elems * E,
-                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-        int64_t pse_s[4]  = {B, H, S, S};
-        int64_t pse_st[4] = {static_cast<int64_t>(S) * S, 0, S, 1};
-        t_pse = ae_make_tensor(pse_mask_dev_, 4, pse_s, pse_st, ACL_FLOAT16);
+        g_cann.aclrtMemcpy(pse_mask_dev_, mask_elems,
+                           mask_h.data(), mask_elems,
+                           ACL_MEMCPY_HOST_TO_DEVICE);
+        int64_t pse_s[4]  = {B, 1, S, S};
+        int64_t pse_st[4] = {static_cast<int64_t>(S) * S, static_cast<int64_t>(S) * S, S, 1};
+        t_pse = ae_make_tensor(pse_mask_dev_, 4, pse_s, pse_st, ACL_BOOL);
     }
 
+    auto run_tf_body = [&]() {
     auto &aiv = qwen_aiv::QwenAivRuntime::instance();
     int64_t norm_dim = D;
     aclIntArray *a_norm = g_cann.aclCreateIntArray(&norm_dim, 1);
@@ -749,37 +843,37 @@ bool AudioEncoderCann::run_transformer_on_device_(
         qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
                                         t_i8_d, t_sc, L.qkv_w8a8, t_qkv, L.qkv_b_t);
 
-        // 2. Split Q, K, V -> contiguous BSND + Full Bidirectional FIAv2
-        run_copy(t_q_dst, t_q_src);
-        run_copy(t_k_dst, t_k_src);
-        run_copy(t_v_dst, t_v_src);
+        // 2. Zero-copy strided BSND views (eliminates 3x InplaceCopy)
         {
-            aclTensorList *t_kl = g_cann.aclCreateTensorList(&t_k_bsnd, 1);
-            aclTensorList *t_vl = g_cann.aclCreateTensorList(&t_v_bsnd, 1);
-            uint64_t fa_ws = 0;
-            aclOpExecutor *fa_ex = nullptr;
-            aclnnStatus st = g_cann.aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
-                t_q_bsnd, t_kl, t_vl,
-                t_pse, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                H, fa_scale, 65535, 65535, layout,
-                H, 0, /*innerPrecise=*/2, 0, 0, false, 0, 0,
-                t_attn_bsnd, nullptr, &fa_ws, &fa_ex);
-            if (st != 0) {
-                fprintf(stderr, "[audio_enc_cann] FIAv2 GetWorkspaceSize failed st=%d\n", (int)st);
-            } else {
-                qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, fa_ws);
-                st = g_cann.aclnnFusedInferAttentionScoreV2(
-                    fa_ws > 0 ? workspace_dev_ : nullptr, fa_ws, fa_ex, stream_);
-                if (st != 0) fprintf(stderr, "[audio_enc_cann] FIAv2 failed st=%d\n", (int)st);
-            }
-            g_cann.aclDestroyTensorList(t_kl);
-            g_cann.aclDestroyTensorList(t_vl);
-            // Re-create t_k_bsnd / t_v_bsnd because aclDestroyTensorList destroys elements.
-            t_k_bsnd = ae_make_tensor(k_dev_, 4, bsnd_s, bsnd_st, ACL_FLOAT16);
-            t_v_bsnd = ae_make_tensor(v_dev_, 4, bsnd_s, bsnd_st, ACL_FLOAT16);
+        int64_t qkv_st4[4] = {static_cast<int64_t>(S) * 3 * D, 3 * D, HD, 1};
+        int64_t qkv_stor[1] = {static_cast<int64_t>(T) * 3 * D};
+        aclTensor *tq_s = g_cann.aclCreateTensor(bsnd_s, 4, ACL_FLOAT16, qkv_st4, 0,     ACL_FORMAT_ND, qkv_stor, 1, qkv_dev_);
+        aclTensor *tk_s = g_cann.aclCreateTensor(bsnd_s, 4, ACL_FLOAT16, qkv_st4, D,     ACL_FORMAT_ND, qkv_stor, 1, qkv_dev_);
+        aclTensor *tv_s = g_cann.aclCreateTensor(bsnd_s, 4, ACL_FLOAT16, qkv_st4, 2 * D, ACL_FORMAT_ND, qkv_stor, 1, qkv_dev_);
+        aclTensorList *t_kl = g_cann.aclCreateTensorList(&tk_s, 1);
+        aclTensorList *t_vl = g_cann.aclCreateTensorList(&tv_s, 1);
+        uint64_t fa_ws = 0;
+        aclOpExecutor *fa_ex = nullptr;
+        aclnnStatus st = g_cann.aclnnFusedInferAttentionScoreV2GetWorkspaceSize(
+            tq_s, t_kl, t_vl,
+            nullptr, t_pse, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            H, fa_scale, 65535, 65535, layout,
+            H, 0, /*innerPrecise=*/2, 0, 0, false, 0, 0,
+            t_attn_bsnd, nullptr, &fa_ws, &fa_ex);
+        if (st != 0) {
+            fprintf(stderr, "[audio_enc_cann] FIAv2 GetWorkspaceSize failed st=%d\n", (int)st);
+        } else {
+            qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, fa_ws);
+            st = g_cann.aclnnFusedInferAttentionScoreV2(
+                fa_ws > 0 ? workspace_dev_ : nullptr, fa_ws, fa_ex, stream_);
+            if (st != 0) fprintf(stderr, "[audio_enc_cann] FIAv2 failed st=%d\n", (int)st);
+        }
+        g_cann.aclDestroyTensor(tq_s);
+        g_cann.aclDestroyTensorList(t_kl);
+        g_cann.aclDestroyTensorList(t_vl);
         }
 
         // 3. O-proj W8A8 NZ (native F16 bias) + Residual Add
@@ -791,10 +885,20 @@ bool AudioEncoderCann::run_transformer_on_device_(
         // 4. FFN: Pre-LN -> fc1 W8A8 NZ -> Bias+GELU_erf -> fc2 W8A8 NZ (native F16 bias) -> Residual Add
         run_ln(L.ln2_w_f16, L.ln2_b_f16);
         aiv.launch_dynamic_quant_f16_i8(stream_, norm_dev_, act_i8_dev_, act_sc_dev_, T, D);
-        qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
-                                        t_i8_d, t_sc, L.fc1_w8a8, t_ffn);
-        aiv.launch_bias_gelu(stream_, ffn_dev_, L.fc1_b_f16,
-                             T, F, qwen_aiv::BIAS_GELU_FLAG_ADD_BIAS | qwen_aiv::BIAS_GELU_FLAG_ERF);
+        if (L.fc1_b_t && g_cann.aclnnGeluGetWorkspaceSize && g_cann.aclnnGelu) {
+            qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
+                                            t_i8_d, t_sc, L.fc1_w8a8, t_ffn, L.fc1_b_t);
+            uint64_t gws = 0; aclOpExecutor *gex = nullptr;
+            if (g_cann.aclnnGeluGetWorkspaceSize(t_ffn, t_ffn, &gws, &gex) == 0) {
+                qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, gws);
+                g_cann.aclnnGelu(gws > 0 ? workspace_dev_ : nullptr, gws, gex, stream_);
+            }
+        } else {
+            qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
+                                            t_i8_d, t_sc, L.fc1_w8a8, t_ffn);
+            aiv.launch_bias_gelu(stream_, ffn_dev_, L.fc1_b_f16,
+                                 T, F, qwen_aiv::BIAS_GELU_FLAG_ADD_BIAS | qwen_aiv::BIAS_GELU_FLAG_ERF);
+        }
         aiv.launch_dynamic_quant_f16_i8(stream_, ffn_dev_, act_i8_dev_, act_sc_dev_, T, F);
         qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
                                         t_i8_f, t_sc, L.fc2_w8a8, t_norm_2d, L.fc2_b_t);
@@ -804,10 +908,20 @@ bool AudioEncoderCann::run_transformer_on_device_(
     // 5. Output MLP: ln_post -> proj1 W8A8 NZ + Bias + GELU_erf -> proj2 W8A8 NZ (native F16 bias) -> out_f16_dev_
     run_ln(ln_post_w_f16_, ln_post_b_f16_);
     aiv.launch_dynamic_quant_f16_i8(stream_, norm_dev_, act_i8_dev_, act_sc_dev_, T, D);
-    qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
-                                    t_i8_d, t_sc, proj1_w8a8_, t_x_2d);
-    aiv.launch_bias_gelu(stream_, x_dev_, proj1_b_f16_,
-                         T, D, qwen_aiv::BIAS_GELU_FLAG_ADD_BIAS | qwen_aiv::BIAS_GELU_FLAG_ERF);
+    if (proj1_b_t_ && g_cann.aclnnGeluGetWorkspaceSize && g_cann.aclnnGelu) {
+        qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
+                                        t_i8_d, t_sc, proj1_w8a8_, t_x_2d, proj1_b_t_);
+        uint64_t gws = 0; aclOpExecutor *gex = nullptr;
+        if (g_cann.aclnnGeluGetWorkspaceSize(t_x_2d, t_x_2d, &gws, &gex) == 0) {
+            qwen_cann::ensure_workspace(workspace_dev_, workspace_size_, gws);
+            g_cann.aclnnGelu(gws > 0 ? workspace_dev_ : nullptr, gws, gex, stream_);
+        }
+    } else {
+        qwen_cann::dispatch_w8a8_matmul(stream_, workspace_dev_, workspace_size_,
+                                        t_i8_d, t_sc, proj1_w8a8_, t_x_2d);
+        aiv.launch_bias_gelu(stream_, x_dev_, proj1_b_f16_,
+                             T, D, qwen_aiv::BIAS_GELU_FLAG_ADD_BIAS | qwen_aiv::BIAS_GELU_FLAG_ERF);
+    }
     aiv.launch_dynamic_quant_f16_i8(stream_, x_dev_, act_i8_dev_, act_sc_dev_, T, D);
     {
         aclTensor *t_out = ae_t2d(out_f16_dev_, T, output_dim_, ACL_FLOAT16);
@@ -816,7 +930,6 @@ bool AudioEncoderCann::run_transformer_on_device_(
         g_cann.aclDestroyTensor(t_out);
     }
 
-    if (t_pse) g_cann.aclDestroyTensor(t_pse);
     g_cann.aclDestroyIntArray(a_norm);
     g_cann.aclDestroyTensor(t_x_2d);
     g_cann.aclDestroyTensor(t_x_1d);
@@ -839,6 +952,42 @@ bool AudioEncoderCann::run_transformer_on_device_(
     g_cann.aclDestroyTensor(t_q_dst);
     g_cann.aclDestroyTensor(t_k_dst);
     g_cann.aclDestroyTensor(t_v_dst);
+    };
+
+    const bool use_graph = (std::getenv("AUDIO_ENC_NO_GRAPH") == nullptr) && g_cann.has_aclgraph();
+    if (use_graph) {
+        const uint64_t gkey = (static_cast<uint64_t>(B) << 32) |
+                              (static_cast<uint64_t>(S) << 1) |
+                              (t_pse ? 1ULL : 0ULL);
+        auto it = tf_graphs_.find(gkey);
+        bool replayed = false;
+        if (it != tf_graphs_.end() && it->second != nullptr) {
+            if (g_cann.aclmdlRIExecuteAsync(it->second, stream_) == ACL_SUCCESS) {
+                replayed = true;
+            } else {
+                g_cann.aclmdlRIDestroy(it->second);
+                tf_graphs_.erase(it);
+            }
+        }
+        if (!replayed) {
+            void *prev_ws = workspace_dev_;
+            run_tf_body();
+            g_cann.aclrtSynchronizeStream(stream_);
+            if (workspace_dev_ != prev_ws) invalidate_tf_graphs_();
+            if (g_cann.aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                run_tf_body();
+                aclmdlRI g = nullptr;
+                if (g_cann.aclmdlRICaptureEnd(stream_, &g) == ACL_SUCCESS && g != nullptr) {
+                    tf_graphs_[gkey] = g;
+                } else if (g) {
+                    g_cann.aclmdlRIDestroy(g);
+                }
+            }
+        }
+    } else {
+        run_tf_body();
+    }
+    if (t_pse) g_cann.aclDestroyTensor(t_pse);
     return true;
 }
 
@@ -873,8 +1022,9 @@ bool AudioEncoderCann::encode_to_dev_f16(const std::vector<float> &mel, int mel_
         col_off += clen;
     }
 
-    std::vector<float> conv_out;
-    if (!run_conv2d_stack_(padded_mel, chunk_num, num_mel_bins_, max_chunk_len, conv_out)) {
+    std::vector<uint16_t> conv_out_f16;
+    auto ae_t0 = std::chrono::high_resolution_clock::now();
+    if (!run_conv2d_stack_f16_(padded_mel, chunk_num, num_mel_bins_, max_chunk_len, &conv_out_f16)) {
         return false;
     }
 
@@ -889,25 +1039,49 @@ bool AudioEncoderCann::encode_to_dev_f16(const std::vector<float> &mel, int mel_
     }
 
     std::vector<uint16_t> concat_f16(static_cast<size_t>(total_valid) * d_model_);
-    int f_off = 0;
+    std::vector<int> f_offs(chunk_num, 0);
+    for (int c = 1; c < chunk_num; ++c) f_offs[c] = f_offs[c - 1] + valid_lens[c - 1];
+#pragma omp parallel for schedule(static) num_threads(8) if (chunk_num >= 4)
     for (int c = 0; c < chunk_num; ++c) {
         const int valid = valid_lens[c];
+        const int f_off = f_offs[c];
         for (int f = 0; f < valid; ++f) {
             const int pos = std::min(f, max_source_positions_ - 1);
-            const float *src = conv_out.data() + (static_cast<size_t>(c) * frames_per_chunk + f) * d_model_;
-            const float *pe  = pos_emb_host_.data() + static_cast<size_t>(pos) * d_model_;
-            uint16_t *dst    = concat_f16.data() + static_cast<size_t>(f_off + f) * d_model_;
+            const __fp16 *src = reinterpret_cast<const __fp16 *>(conv_out_f16.data()) +
+                                (static_cast<size_t>(c) * frames_per_chunk + f) * d_model_;
+            const float *pe   = pos_emb_host_.data() + static_cast<size_t>(pos) * d_model_;
+            __fp16 *dst       = reinterpret_cast<__fp16 *>(concat_f16.data()) +
+                                static_cast<size_t>(f_off + f) * d_model_;
             for (int d = 0; d < d_model_; ++d) {
-                dst[d] = qwen_quant::f32_to_f16(src[d] + pe[d]);
+                dst[d] = static_cast<__fp16>(static_cast<float>(src[d]) + pe[d]);
             }
         }
-        f_off += valid;
     }
 
-    if (!run_transformer_on_device_(concat_f16, /*batch_size=*/1, total_valid, nullptr)) {
+    int s_run = total_valid;
+    std::vector<int> vlen_b1;
+    const std::vector<int> *vlen_ptr = nullptr;
+    if (total_valid <= 256 && g_cann.has_aclgraph() && std::getenv("AUDIO_ENC_NO_GRAPH") == nullptr) {
+        s_run = ((total_valid + 31) / 32) * 32;
+        if (s_run < 32) s_run = 32;
+        if (s_run > total_valid) {
+            concat_f16.resize(static_cast<size_t>(s_run) * d_model_, 0U);
+        }
+        vlen_b1 = {total_valid};
+        vlen_ptr = &vlen_b1;
+    }
+    auto ae_t1 = std::chrono::high_resolution_clock::now();
+    if (!run_transformer_on_device_(&concat_f16, /*batch_size=*/1, s_run, vlen_ptr)) {
         return false;
     }
 
+    if (std::getenv("AE_PROF")) {
+        auto ae_t2 = std::chrono::high_resolution_clock::now();
+        printf("[AE_PROF B=1] chunks=%d valid=%d s_run=%d conv+pack=%.1fms tf=%.1fms (graphs=%zu)\n",
+               chunk_num, total_valid, s_run,
+               std::chrono::duration<double,std::milli>(ae_t1 - ae_t0).count(),
+               std::chrono::duration<double,std::milli>(ae_t2 - ae_t1).count(), tf_graphs_.size());
+    }
     num_frames = total_valid;
     if (out_dev_f16) *out_dev_f16 = out_f16_dev_;
     return true;
@@ -953,45 +1127,78 @@ bool AudioEncoderCann::encode_batch_to_dev_f16(
     }
 
     const int total_chunks = static_cast<int>(all_chunk_lens.size());
-    std::vector<float> padded_mel(
-        static_cast<size_t>(total_chunks) * num_mel_bins_ * max_chunk_len, 0.0f);
-    for (int b = 0; b < B; ++b) {
-        const float *mel_ptr = mels[static_cast<size_t>(b)]->data();
-        const int mT = mel_Ts[static_cast<size_t>(b)];
-        int col_off = 0;
-        for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
-            const int g_c = clip_chunk_off[b] + ci;
-            const int clen = all_chunk_lens[static_cast<size_t>(g_c)];
-            for (int m = 0; m < num_mel_bins_; ++m) {
-                std::memcpy(
-                    padded_mel.data() + (static_cast<size_t>(g_c) * num_mel_bins_ + m) * max_chunk_len,
-                    mel_ptr + static_cast<size_t>(m) * mT + col_off,
-                    static_cast<size_t>(clen) * sizeof(float));
-            }
-            col_off += clen;
-        }
-    }
-
     auto conv_sz = [](int x) { return (x + 2 - 3) / 2 + 1; };
     const int frames_per_chunk = conv_sz(conv_sz(conv_sz(max_chunk_len)));
 
-    // Run Conv2d stem + conv_out across ALL chunks in waves of <= 128 chunks (1 wave for <=128s!)
-    std::vector<float> conv_out(
-        static_cast<size_t>(total_chunks) * frames_per_chunk * d_model_);
+    auto t_ep0 = std::chrono::high_resolution_clock::now();
+    std::vector<uint16_t> conv_out_f16;
     constexpr int MAX_CONV_WAVE = 128;
-    for (int c0 = 0; c0 < total_chunks; c0 += MAX_CONV_WAVE) {
-        const int cw = std::min(MAX_CONV_WAVE, total_chunks - c0);
-        const size_t in_off = static_cast<size_t>(c0) * num_mel_bins_ * max_chunk_len;
-        const size_t in_cnt = static_cast<size_t>(cw) * num_mel_bins_ * max_chunk_len;
-        std::vector<float> sub_in(padded_mel.begin() + in_off, padded_mel.begin() + in_off + in_cnt);
-        std::vector<float> sub_out;
-        if (!run_conv2d_stack_(sub_in, cw, num_mel_bins_, max_chunk_len, sub_out)) {
+    const bool single_wave_on_dev = (total_chunks <= MAX_CONV_WAVE && pos_emb_f16_dev_ != nullptr);
+    if (total_chunks <= MAX_CONV_WAVE) {
+        const int cw_pad = std::min(MAX_CONV_WAVE, ((total_chunks + 15) / 16) * 16);
+        const size_t tot_in = static_cast<size_t>(cw_pad) * num_mel_bins_ * max_chunk_len;
+        if (conv_in_f16_host_buf_.size() < tot_in) conv_in_f16_host_buf_.resize(tot_in);
+        __fp16 *dst_base = reinterpret_cast<__fp16 *>(conv_in_f16_host_buf_.data());
+#pragma omp parallel for schedule(static) num_threads(14)
+        for (int b = 0; b < B; ++b) {
+            const float *mel_ptr = mels[static_cast<size_t>(b)]->data();
+            const int mT = mel_Ts[static_cast<size_t>(b)];
+            int col_off = 0;
+            for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
+                const int g_c = clip_chunk_off[b] + ci;
+                const int clen = all_chunk_lens[static_cast<size_t>(g_c)];
+                for (int m = 0; m < num_mel_bins_; ++m) {
+                    __fp16 *drow = dst_base + (static_cast<size_t>(g_c) * num_mel_bins_ + m) * max_chunk_len;
+                    const float *srow = mel_ptr + static_cast<size_t>(m) * mT + col_off;
+                    for (int k = 0; k < clen; ++k) drow[k] = static_cast<__fp16>(srow[k]);
+                    for (int k = clen; k < max_chunk_len; ++k) drow[k] = static_cast<__fp16>(0.0f);
+                }
+                col_off += clen;
+            }
+        }
+        if (cw_pad > total_chunks) {
+            std::memset(dst_base + static_cast<size_t>(total_chunks) * num_mel_bins_ * max_chunk_len, 0,
+                        static_cast<size_t>(cw_pad - total_chunks) * num_mel_bins_ * max_chunk_len * sizeof(uint16_t));
+        }
+        if (!run_conv2d_stack_from_f16_(conv_in_f16_host_buf_.data(), cw_pad, num_mel_bins_, max_chunk_len,
+                                        single_wave_on_dev ? nullptr : &conv_out_f16)) {
             return false;
         }
-        std::memcpy(conv_out.data() + static_cast<size_t>(c0) * frames_per_chunk * d_model_,
-                    sub_out.data(), sub_out.size() * sizeof(float));
+    } else {
+        std::vector<float> padded_mel(
+            static_cast<size_t>(total_chunks) * num_mel_bins_ * max_chunk_len, 0.0f);
+        for (int b = 0; b < B; ++b) {
+            const float *mel_ptr = mels[static_cast<size_t>(b)]->data();
+            const int mT = mel_Ts[static_cast<size_t>(b)];
+            int col_off = 0;
+            for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
+                const int g_c = clip_chunk_off[b] + ci;
+                const int clen = all_chunk_lens[static_cast<size_t>(g_c)];
+                for (int m = 0; m < num_mel_bins_; ++m) {
+                    std::memcpy(
+                        padded_mel.data() + (static_cast<size_t>(g_c) * num_mel_bins_ + m) * max_chunk_len,
+                        mel_ptr + static_cast<size_t>(m) * mT + col_off,
+                        static_cast<size_t>(clen) * sizeof(float));
+                }
+                col_off += clen;
+            }
+        }
+        conv_out_f16.resize(static_cast<size_t>(total_chunks) * frames_per_chunk * d_model_);
+        for (int c0 = 0; c0 < total_chunks; c0 += MAX_CONV_WAVE) {
+            const int cw = std::min(MAX_CONV_WAVE, total_chunks - c0);
+            const size_t in_off = static_cast<size_t>(c0) * num_mel_bins_ * max_chunk_len;
+            const size_t in_cnt = static_cast<size_t>(cw) * num_mel_bins_ * max_chunk_len;
+            std::vector<float> sub_in(padded_mel.begin() + in_off, padded_mel.begin() + in_off + in_cnt);
+            std::vector<uint16_t> sub_out;
+            if (!run_conv2d_stack_f16_(sub_in, cw, num_mel_bins_, max_chunk_len, &sub_out)) {
+                return false;
+            }
+            std::memcpy(conv_out_f16.data() + static_cast<size_t>(c0) * frames_per_chunk * d_model_,
+                        sub_out.data(), sub_out.size() * sizeof(uint16_t));
+        }
     }
 
+    auto t_ep1 = std::chrono::high_resolution_clock::now();
     num_frames_out.assign(static_cast<size_t>(B), 0);
     int max_frames = 1;
     for (int b = 0; b < B; ++b) {
@@ -1004,34 +1211,81 @@ bool AudioEncoderCann::encode_batch_to_dev_f16(
         if (tot > max_frames) max_frames = tot;
     }
 
-    // Pack [B, max_frames, d_model] F16 with exact per-chunk sinusoidal pos_emb
-    std::vector<uint16_t> batch_f16(
-        static_cast<size_t>(B) * max_frames * d_model_, 0U);
-#pragma omp parallel for schedule(static)
-    for (int b = 0; b < B; ++b) {
-        int f_off = 0;
-        for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
-            const int g_c   = clip_chunk_off[b] + ci;
-            const int valid = get_feat_extract_output_lengths_(all_chunk_lens[static_cast<size_t>(g_c)]);
-            for (int f = 0; f < valid; ++f) {
-                const int pos = std::min(f, max_source_positions_ - 1);
-                const float *src = conv_out.data() + (static_cast<size_t>(g_c) * frames_per_chunk + f) * d_model_;
-                const float *pe  = pos_emb_host_.data() + static_cast<size_t>(pos) * d_model_;
-                uint16_t *dst    = batch_f16.data() +
-                                   (static_cast<size_t>(b) * max_frames + f_off + f) * d_model_;
-                for (int d = 0; d < d_model_; ++d) {
-                    dst[d] = qwen_quant::f32_to_f16(src[d] + pe[d]);
-                }
-            }
-            f_off += valid;
+    int s_stride = max_frames;
+    if (max_frames <= 256 && g_cann.has_aclgraph() && std::getenv("AUDIO_ENC_NO_GRAPH") == nullptr) {
+        s_stride = ((max_frames + 31) / 32) * 32;
+        if (s_stride < 32) s_stride = 32;
+    }
+    std::vector<uint16_t> batch_f16;
+    const std::vector<uint16_t> *tf_in_host = nullptr;
+    if (single_wave_on_dev) {
+        const int T_tot = B * s_stride;
+        if (!ensure_buf_(x_dev_, x_cap_, static_cast<size_t>(T_tot) * d_model_ * sizeof(uint16_t)) ||
+            !ensure_buf_(enc_map_i32_dev_, enc_map_cap_, static_cast<size_t>(T_tot * 2 + 16) * sizeof(int32_t))) {
+            return false;
         }
+        enc_map_host_buf_.assign(static_cast<size_t>(T_tot * 2 + 16), -1);
+        auto &map_h = enc_map_host_buf_;
+        for (int b = 0; b < B; ++b) {
+            int f_off = 0;
+            for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
+                const int g_c   = clip_chunk_off[b] + ci;
+                const int valid = get_feat_extract_output_lengths_(all_chunk_lens[static_cast<size_t>(g_c)]);
+                for (int f = 0; f < valid; ++f) {
+                    const int t_idx = b * s_stride + f_off + f;
+                    map_h[static_cast<size_t>(t_idx) * 2]     = g_c * frames_per_chunk + f;
+                    map_h[static_cast<size_t>(t_idx) * 2 + 1] = std::min(f, max_source_positions_ - 1);
+                }
+                f_off += valid;
+            }
+        }
+        g_cann.aclrtMemcpyAsync(enc_map_i32_dev_, map_h.size() * sizeof(int32_t),
+                                map_h.data(), map_h.size() * sizeof(int32_t),
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_);
+        qwen_aiv::QwenAivRuntime::instance().launch_enc_pack_pos_f16(
+            stream_, conv_b1_dev_, pos_emb_f16_dev_, enc_map_i32_dev_, x_dev_, T_tot, d_model_);
+        tf_in_host = nullptr;
+    } else {
+        batch_f16.assign(static_cast<size_t>(B) * s_stride * d_model_, 0U);
+#pragma omp parallel for schedule(static) num_threads(8)
+        for (int b = 0; b < B; ++b) {
+            int f_off = 0;
+            for (int ci = 0; ci < clip_chunk_cnt[b]; ++ci) {
+                const int g_c   = clip_chunk_off[b] + ci;
+                const int valid = get_feat_extract_output_lengths_(all_chunk_lens[static_cast<size_t>(g_c)]);
+                for (int f = 0; f < valid; ++f) {
+                    const int pos = std::min(f, max_source_positions_ - 1);
+                    const __fp16 *src = reinterpret_cast<const __fp16 *>(conv_out_f16.data()) +
+                                        (static_cast<size_t>(g_c) * frames_per_chunk + f) * d_model_;
+                    const float *pe   = pos_emb_host_.data() + static_cast<size_t>(pos) * d_model_;
+                    __fp16 *dst       = reinterpret_cast<__fp16 *>(batch_f16.data()) +
+                                        (static_cast<size_t>(b) * s_stride + f_off + f) * d_model_;
+                    for (int d = 0; d < d_model_; ++d) {
+                        dst[d] = static_cast<__fp16>(static_cast<float>(src[d]) + pe[d]);
+                    }
+                }
+                f_off += valid;
+            }
+        }
+        tf_in_host = &batch_f16;
     }
 
-    if (!run_transformer_on_device_(batch_f16, B, max_frames, &num_frames_out)) {
+    auto t_ep2 = std::chrono::high_resolution_clock::now();
+    if (!run_transformer_on_device_(tf_in_host, B, s_stride, &num_frames_out)) {
         return false;
     }
 
-    stride_frames_out = max_frames;
+    if (std::getenv("ASR_PROF")) {
+        g_cann.aclrtSynchronizeStream(stream_);
+        auto t_ep3 = std::chrono::high_resolution_clock::now();
+        printf("[enc_batch_prof] B=%d total_chunks=%d max_frames=%d s_stride=%d | conv=%.1fms pack=%.1fms tf=%.1fms (tf_graphs=%zu)\n",
+               B, total_chunks, max_frames, s_stride,
+               std::chrono::duration<double, std::milli>(t_ep1 - t_ep0).count(),
+               std::chrono::duration<double, std::milli>(t_ep2 - t_ep1).count(),
+               std::chrono::duration<double, std::milli>(t_ep3 - t_ep2).count(),
+               tf_graphs_.size());
+    }
+    stride_frames_out = s_stride;
     if (out_dev_f16) *out_dev_f16 = out_f16_dev_;
     return true;
 }
