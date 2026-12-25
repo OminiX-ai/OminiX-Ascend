@@ -4,7 +4,6 @@
 #include "ggml-impl.h"
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -82,7 +81,6 @@
 #include "ggml-zendnn.h"
 #endif
 
-namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
     try {
@@ -488,7 +486,7 @@ static ggml_backend_reg_t ggml_backend_load_best(const char * name, bool silent,
                 auto filename = entry.path().filename();
                 auto ext = entry.path().extension();
                 if (filename.native().find(file_prefix) == 0 && ext == file_extension) {
-                    dl_handle_ptr handle { dl_load_library(entry) };
+                    dl_handle_ptr handle { dl_load_library(entry.path()) };
                     if (!handle && !silent) {
                         GGML_LOG_ERROR("%s: failed to load %s: %s\n", __func__, path_str(entry.path()).c_str(), dl_error());
                     }
