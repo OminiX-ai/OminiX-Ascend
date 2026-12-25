@@ -9,11 +9,28 @@ OminiX-Ascend 是 [OminiX](https://github.com/OminiX-ai) 框架在华为 Ascend 
   - **`deepseek-v41-ascend/`（DeepSeek-V4.1-Flash）**：8× Ascend 910B1 原生 CANN 9.3 引擎（W4A8 MoE + DSpark MTP + CPU Engram + LMKDN L2 RAM KV + 原生 OASP 优先级调度与 HBM Pin），100% 字节级确定性推理，详见 **[DeepSeek-V4.1-Flash 架构文档](docs/deepseek_v41_architecture.md)**。
   - **`glm53-ascend/`（GLM-5.3 753B `GlmMoeDsaForCausalLM`）**：8× Ascend 910B1 原生 CANN 9.3 引擎，全链路原生 **FP16 Group-128 W4A16 MoE + FP16 `FRACTAL_NZ` 路由**、Absorbed MLA + 21 层 IndexShare DSA、右对齐定长 `AclGraph` Layer 78 递归 MTP（单用户 **`48.63 tok/s`**、`128/128` 字节级无损，高并发 **`765.3 tok/s`**）及原生 OASP（5K 智能体上下文 **`10.97×` TTFT 加速**），详见 **[GLM-5.3 753B 架构与实测文档](docs/glm53_architecture.md)**。
   - **`mistral5-ascend/`（Mistral-5 / NemoChonk-Flash-422B-A24B）**：8× Ascend 910B1 原生 CANN 9.3 引擎，支持混合 Mamba2/GDP/MQA + 512-Expert MXFP4 MoE、GroupedMatmulV4 + 11 个共享 `ominix-aiv-kernels` 融合算子与 `cann-bench-ops` 算子规格。
-- **C++ 原生 CANN 9.3 多模态视频与图像引擎（`tools/minimax_h3/`、`tools/qwen_image21/`）**：
-  - **`tools/minimax_h3/`（MiniMax-H3 33B 音视频生成）**：单进程 8 卡 HCCL Ulysses `SP=8` W8A8 FRACTAL_NZ + INT8 All-to-All + Sol-Attn + AclGraph 原生引擎（50L 1344×768 2-step DiT **`4.335 s` / `28.6 fps`**，10 个 AIV 算子接入 `ominix-aiv-kernels`）。
-  - **`tools/qwen_image21/`（Qwen-Image-2.1 / 2.1-Turbo 图像生成）**：8 卡 Ulysses `SP=8` W8A8 FRACTAL_NZ + 8× 并行条带 VAE + AclGraph 原生引擎（1024×1024 8 步 Turbo 稳态 **`61.3 ms/step`**，6 个 AIV 算子接入 `ominix-aiv-kernels`）。
-- **C++ 原生 CANN 9.3 语音引擎（`tools/qwen_asr/`、`tools/qwen_tts/`、`tools/qwen_common/`）**：**零 `llama.cpp` 依赖**（`qwen_asr` / `libqwen_asr_api.so` / `qwen_tts` / `libqwen_tts_api.so` 均不链接 `libllama`），直调 CANN 9.3 W8A8 Fractal-NZ、共享 `ominix-aiv-kernels`（4 处热路径接入）与零同步 `AclGraph`，面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
-- **C++ `ggml-cann` + `llama.cpp` 通用后端（`ggml/src/ggml-cann/`、`src/`、`tools/`）**：面向单卡/多卡 Ascend NPU 提供通用 GGUF LLM 与扩散模型推理。
+- **C++ 原生 CANN 9.3 多模态视频与图像引擎（`minimax_h3/`、`qwen_image21/`，零 `llama.cpp`、零 `ggml`）**：
+  - **`minimax_h3/`（MiniMax-H3 33B 音视频生成）**：单进程 8 卡 HCCL Ulysses `SP=8` W8A8 FRACTAL_NZ + INT8 All-to-All + Sol-Attn + AclGraph 原生引擎（50L 1344×768 2-step DiT **`4.335 s` / `28.6 fps`**，10 个 AIV 算子接入 `ominix-aiv-kernels`，仅链接 `libascendcl` + `libhccl`）。
+  - **`qwen_image21/`（Qwen-Image-2.1 / 2.1-Turbo 图像生成）**：8 卡 Ulysses `SP=8` W8A8 FRACTAL_NZ + 8× 并行条带 VAE + AclGraph 原生引擎（1024×1024 8 步 Turbo 稳态 **`61.3 ms/step`**，6 个 AIV 算子接入 `ominix-aiv-kernels`，仅链接 `libascendcl` + `libhccl`）。
+- **C++ 原生 CANN 9.3 语音引擎（`qwen_asr/`、`qwen_tts/`、`qwen_common/`，零 `llama.cpp`）**：直调 CANN 9.3 W8A8 Fractal-NZ、共享 `ominix-aiv-kernels`（4 处热路径接入）与零同步 `AclGraph`（仅用 `third_party/ggml` 加载 `.gguf` 权重及 TTS 前处理编码器），面向 Ascend 910B 提供 Qwen3-ASR-1.7B（单卡 **`214.7× RT`**）与 Qwen3-TTS-12Hz-1.7B（单卡 **`86.8 fps`** 单路 / **`331.7 fps`** 8路批处理 / **`133 ms` TTFA** 低延迟流式合成），详见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化文档](docs/qwen_asr_tts_cann93_opt.md)**。
+- **彻底去 `llama.cpp` 说明**：本仓库 `main` 分支已完全移除历史 `llama.cpp` 遗留代码，全部 7 套引擎平级排列在仓库根目录；旧版 `llama.cpp` / `ggml-cann` / `ominix_diffusion` / `qwen_image_edit` 归档保留在 `legacy-llamacpp` 分支。
+
+### 仓库目录结构
+
+```text
+OminiX-Ascend/
+├── Cargo.toml                  # 统一 Rust Workspace（DS4F / GLM-5.3 / Mistral-5）
+├── CMakeLists.txt              # 极简原生 CMake（零 llama.cpp）
+├── deepseek-v41-ascend/        # Rust: DeepSeek-V4.1-Flash（零 llama.cpp / 零 ggml）
+├── glm53-ascend/               # Rust: GLM-5.3 753B（零 llama.cpp / 零 ggml）
+├── mistral5-ascend/            # Rust: Mistral-5 / NemoChonk-Flash-422B（零 llama.cpp / 零 ggml）
+├── minimax_h3/                 # C++:  MiniMax-H3 33B 音视频生成（零 llama.cpp / 零 ggml）
+├── qwen_image21/               # C++:  Qwen-Image-2.1 / Turbo（零 llama.cpp / 零 ggml）
+├── qwen_asr/                   # C++:  Qwen3-ASR-1.7B + libqwen_asr_api.so（零 llama.cpp）
+├── qwen_tts/                   # C++:  Qwen3-TTS-12Hz-1.7B + libqwen_tts_api.so（零 llama.cpp）
+├── qwen_common/                # C++:  qwen_base（零 ggml）+ qwen_common（ASR/TTS 辅助）
+└── third_party/                # 仅保留 ggml（供 ASR/TTS 读 gguf）及 kissfft/miniaudio/nlohmann/stb
+```
 
 ### 快速构建（共享 `ominix-aiv-kernels`）
 
@@ -26,8 +43,8 @@ cargo test --lib --workspace
 cargo build --release --workspace
 
 # 3. 构建原生 C++ 多模态引擎（MiniMax-H3 / Qwen-Image-2.1 / Qwen3-TTS / Qwen3-ASR）
-cmake -B build -DGGML_CANN=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target qwen_image21 minimax_h3 h3_dit_bench qwen_tts qwen_asr qwen_tts_api qwen_asr_api -j
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ```
 
 ## 架构概览
@@ -42,7 +59,7 @@ OminiX 框架支持多种模态的模型推理：
 
 | 模态 | 支持的模型 |
 |------|-----------|
-| **LLM（大语言模型）** | **DeepSeek-V4.1-Flash**、**GLM-5.3 753B (`GlmMoeDsaForCausalLM`)**、**Mistral-5 / NemoChonk-Flash-422B-A24B**（统一根 `Cargo.toml` 纯 Rust + CANN 9.3 引擎，共享 `ominix-aiv-kernels`，零 Python / 零 `llama.cpp`）；以及 `llama.cpp` 原生支持的 LLaMA、Qwen、Mistral、ChatGLM 等 |
+| **LLM（大语言模型）** | **DeepSeek-V4.1-Flash**、**GLM-5.3 753B (`GlmMoeDsaForCausalLM`)**、**Mistral-5 / NemoChonk-Flash-422B-A24B**（统一根 `Cargo.toml` 纯 Rust + CANN 9.3 引擎，共享 `ominix-aiv-kernels`，零 Python / 零 `llama.cpp`） |
 | **图像生成** | **Qwen-Image-2.1 / 2.1-Turbo**（8 卡 Ulysses `SP=8` + AclGraph + 共享 `ominix-aiv-kernels` 原生引擎）、Qwen Image 2512、SD1.5、SD2.1、SDXL、SD3、Flux2.2 |
 | **视频生成 & 世界模型** | **MiniMax-H3 33B**（8 卡 Ulysses `SP=8` W8A8_NZ + INT8 A2A + Sol-Attn + 共享 `ominix-aiv-kernels` 原生引擎）、Wan2.2、Cosmos |
 | **VLM & VLA（视觉语言/动作模型）** | Moxin-VLA、OpenVLA、Qwen-VL、Vote、Pi-0.5、AntVLA |
@@ -194,7 +211,7 @@ OminiX 框架支持多种模态的模型推理：
 
 ### Qwen3-ASR & Qwen3-TTS 原生 CANN 9.3 引擎详细实测（Zero-`llama.cpp`）
 
-硬件平台：单卡 Ascend 910B1（`64 GiB HBM`，CANN `9.3.0`，支持 8 卡纯数据并行线性扩展）。全部 4 个生产产物（`qwen_asr`、`libqwen_asr_api.so`、`qwen_tts`、`libqwen_tts_api.so`）已彻底移除 `llama.cpp`（零 `libllama` / `llama.h`），集成 **10 个自研 `dav-c220-vec` Ascend C AIV 融合算子**（[qwen_aiv_kernels.cpp](tools/qwen_common/ascend_kernels/qwen_aiv_kernels.cpp)）、W8A8 Fractal-NZ `aclnnQuantMatmulWeightNz`（含原生 F16 bias 融合）、零同步 15-Group CP `AclGraph`、批处理 `AudioEncoderCann` 与多路并发 TTS 解码，并通过 `ggml-cann` `aclnnRmsNorm` 4D `rstd` 修复解锁 **`CANN0` 神经声码器（比 16 核 CPU 快 `12–15×`）**。完整技术细节与调优分析见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化报告](docs/qwen_asr_tts_cann93_opt.md)**。
+硬件平台：单卡 Ascend 910B1（`64 GiB HBM`，CANN `9.3.0`，支持 8 卡纯数据并行线性扩展）。全部 4 个生产产物（`qwen_asr`、`libqwen_asr_api.so`、`qwen_tts`、`libqwen_tts_api.so`）已彻底移除 `llama.cpp`（零 `libllama` / `llama.h`），集成 **10 个自研 `dav-c220-vec` Ascend C AIV 融合算子**（[qwen_aiv_kernels.cpp](qwen_common/ascend_kernels/qwen_aiv_kernels.cpp)）、W8A8 Fractal-NZ `aclnnQuantMatmulWeightNz`（含原生 F16 bias 融合）、零同步 15-Group CP `AclGraph`、批处理 `AudioEncoderCann` 与多路并发 TTS 解码，并通过 `ggml-cann` `aclnnRmsNorm` 4D `rstd` 修复解锁 **`CANN0` 神经声码器（比 16 核 CPU 快 `12–15×`）**。完整技术细节与调优分析见 **[Qwen3-ASR & Qwen3-TTS CANN 9.3 优化报告](docs/qwen_asr_tts_cann93_opt.md)**。
 
 #### 1. Qwen3-ASR-1.7B（14 条实测音频 / `103.06 s`，13 条标注 / 785 字）
 
@@ -238,7 +255,7 @@ CANN（Compute Architecture for Neural Networks）后端是 OminiX-Ascend 的核
   - 华为 Atlas 800T A2（8× Ascend 910B1 64 GiB HBM；DeepSeek-V4.1-Flash 另需 `>= 512 GiB` 主机内存用于 CPU Engram）
   - Huawei CANN `9.3.0`（含 `ccec`、`ld.lld`、`libascendcl.so`、`libhccl.so`、`libopapi_transformer.so`）
   - Rust `1.85+`（`cargo`）与 `g++`（提供 `ccec` 所需 C++ 标准库头文件）
-- **Qwen3-ASR / Qwen3-TTS 原生 CANN 9.3 引擎（`tools/qwen_asr/`、`tools/qwen_tts/`，零 `llama.cpp`）**：
+- **Qwen3-ASR / Qwen3-TTS 原生 CANN 9.3 引擎（`qwen_asr/`、`qwen_tts/`，零 `llama.cpp`）**：
   - 华为 Ascend 910B（支持单卡及多卡纯 DP 水平扩展）
   - Huawei CANN `9.3.0`、CMake >= 3.14、C++17 + OpenMP（10 个 `dav-c220-vec` AIV 算子已以 ELF 头文件形式内置，可选通过 `compile_kernels.sh` 重新编译）
 - **C++ `ggml-cann` / `llama.cpp` 多模态引擎（LLM / SD）**：
@@ -389,7 +406,7 @@ OMP_NUM_THREADS=16 ./build/bin/qwen_asr \
 # Qwen3-TTS 低延迟流式合成（CANN0 声码器，暖态 TTFA ~133 ms，RTF 0.25）
 TALKER_CANN93_FAST=1 TALKER_CP_ZERO_SYNC=1 ./build/bin/qwen_tts \
   -m <qwen3_tts_gguf_dir> --mode xvec --n_gpu_layers 1 --n_threads 16 \
-  -r tools/qwen_tts/data/ref_audios/ellen_ref_24k.wav \
+  -r qwen_tts/data/ref_audios/ellen_ref_24k.wav \
   -t "Hello, welcome to the voice synthesis system on Ascend." \
   --target_lang English --stream --first_chunk 4 --chunk_frames 16 --overlap_frames 16 \
   -o out_stream.wav
