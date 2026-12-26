@@ -5,18 +5,19 @@ use crate::kdn_bridge::{
 };
 use crate::kv_cache::{PrefixBlockManager, KV_BLOCK_SIZE};
 use crate::model::{DeepSeekV41Engine, StepBatch};
+use crate::ram_kv::force_ram_long_kv_from_env;
 use crate::vision::{CachedImage, PreprocessedImage, VisionEmbeds, IMAGE_TOKEN_ID};
 use lmkdn::adapters::PagedPinnedBridge;
 use lmkdn::addressing::{ChunkId, KvDirectorySnapshot, PrefixChainHasher};
 use lmkdn::codec::KdnChunkFrame;
 use lmkdn::dsv41::{
     decode_dsv41_chunk, encode_dsv41_chunk_with_report, extract_swa_recompute_tokens,
-    DSV41_DEFAULT_BLOCK_TOKENS, DSV41_PROFILE_ID, DSV41_SWA_WINDOW_TOKENS,
+    Dsv41HostChunk, DSV41_DEFAULT_BLOCK_TOKENS, DSV41_PROFILE_ID, DSV41_SWA_WINDOW_TOKENS,
 };
 use lmkdn::profile::TransferPolicy;
 use lmkdn::tcp_transport::{PipelinePushReport, TcpKvTransport};
 use lmkdn::transport::{KvDeviceBridge, KvTransport, SwaRecomputeHint};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -114,9 +115,17 @@ pub struct DpKvStats {
     pub usable_swa_blocks: usize,
     pub usable_c1_blocks: usize,
     pub usable_c2_blocks: usize,
+    pub usable_hbm_c1_blocks: usize,
+    pub usable_ram_c1_blocks: usize,
+    pub usable_hbm_c2_blocks: usize,
+    pub usable_ram_c2_blocks: usize,
     pub free_swa_blocks: usize,
     pub free_c1_blocks: usize,
     pub free_c2_blocks: usize,
+    pub free_hbm_c1_blocks: usize,
+    pub free_ram_c1_blocks: usize,
+    pub free_hbm_c2_blocks: usize,
+    pub free_ram_c2_blocks: usize,
     pub pinned_contexts: usize,
     pub pinned_swa_blocks: usize,
     pub pinned_c1_blocks: usize,
@@ -217,6 +226,12 @@ pub struct KdnImportResponse {
     pub chunk_ids: Vec<String>,
 }
 
+pub struct TieredSpillGathered {
+    pub dp_idx: usize,
+    pub total_resident_chunks: usize,
+    pub gathered: Vec<Dsv41HostChunk>,
+}
+
 enum SchedulerControl {
     PinCtx {
         ctx_id: String,
@@ -248,6 +263,31 @@ enum SchedulerControl {
     },
     KdnImport {
         req: KdnImportRequest,
+        reply: oneshot::Sender<Result<KdnImportResponse, String>>,
+    },
+    ProbeHbmPrefix {
+        prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
+        reply: oneshot::Sender<(usize, usize)>,
+    },
+    TieredSpillGather {
+        prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
+        skip_chunk_ids: HashSet<ChunkId>,
+        include_swa_on_last: bool,
+        model_id: String,
+        profile_id: String,
+        reply: oneshot::Sender<Result<TieredSpillGathered, String>>,
+    },
+    TieredRestoreFrames {
+        ctx_id: String,
+        prompt_tokens: Vec<i32>,
+        frames: Vec<KdnChunkFrame>,
+        preferred_dp: Option<usize>,
+        pin_ttl_ms: Option<u64>,
+        model_id: String,
+        profile_id: String,
+        node_id: String,
         reply: oneshot::Sender<Result<KdnImportResponse, String>>,
     },
     Reprioritize {
@@ -832,7 +872,10 @@ impl DpReplicaState {
             0,
             num_blocks,
             num_blocks,
+            0,
             num_blocks,
+            0,
+            false,
             max_seqs,
             "dsv41".into(),
             DSV41_PROFILE_ID.into(),
@@ -850,18 +893,25 @@ impl DpReplicaState {
             0,
             num_swa_blocks,
             num_c1_blocks,
+            0,
             num_c2_blocks,
+            0,
+            false,
             max_seqs,
             "dsv41".into(),
             DSV41_PROFILE_ID.into(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_dp(
         dp_idx: usize,
         num_swa_blocks: usize,
         num_c1_blocks: usize,
+        num_ram_c1_blocks: usize,
         num_c2_blocks: usize,
+        num_ram_c2_blocks: usize,
+        force_ram_long_kv: bool,
         max_seqs: usize,
         kdn_model_id: String,
         kdn_profile_id: String,
@@ -874,7 +924,14 @@ impl DpReplicaState {
             dp_idx,
             kdn_model_id,
             kdn_profile_id,
-            blk_mgr: PrefixBlockManager::new_3pool(num_swa_blocks, num_c1_blocks, num_c2_blocks),
+            blk_mgr: PrefixBlockManager::new_3pool_with_ram(
+                num_swa_blocks,
+                num_c1_blocks,
+                num_ram_c1_blocks,
+                num_c2_blocks,
+                num_ram_c2_blocks,
+                force_ram_long_kv,
+            ),
             free_seq_slots,
             waiting: VecDeque::new(),
             active: Vec::new(),
@@ -1832,6 +1889,88 @@ impl ContinuousScheduler {
             .unwrap_or_else(|_| Err("kdn import scheduler channel closed".into()))
     }
 
+    /// Lightweight read-only probe of deepest resumable HBM APC hit `(best_dp, matched_tokens)`.
+    pub async fn probe_hbm_prefix(
+        &self,
+        prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
+    ) -> (usize, usize) {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::ProbeHbmPrefix {
+                prompt_tokens,
+                preferred_dp,
+                reply: tx,
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await.unwrap_or((preferred_dp.unwrap_or(0), 0))
+    }
+
+    /// Gather missing resident HBM KV chunks as host BF16 [`Dsv41HostChunk`]s (zero base64/FP4
+    /// overhead on scheduler thread) for asynchronous lossless L2 RAM / L3 NVMe SSD spillover.
+    pub async fn tiered_spill_gather(
+        &self,
+        prompt_tokens: Vec<i32>,
+        preferred_dp: Option<usize>,
+        skip_chunk_ids: HashSet<ChunkId>,
+        include_swa_on_last: bool,
+        model_id: String,
+        profile_id: String,
+    ) -> Result<TieredSpillGathered, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::TieredSpillGather {
+                prompt_tokens,
+                preferred_dp,
+                skip_chunk_ids,
+                include_swa_on_last,
+                model_id,
+                profile_id,
+                reply: tx,
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await
+            .unwrap_or_else(|_| Err("tiered spill gather channel closed".into()))
+    }
+
+    /// Hydrate decoded binary `LMKDN001` frames directly from L2 RAM / L3 NVMe SSD into HBM
+    /// without base64 roundtrip overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn tiered_restore_frames(
+        &self,
+        ctx_id: String,
+        prompt_tokens: Vec<i32>,
+        frames: Vec<KdnChunkFrame>,
+        preferred_dp: Option<usize>,
+        pin_ttl_ms: Option<u64>,
+        model_id: String,
+        profile_id: String,
+        node_id: String,
+    ) -> Result<KdnImportResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut g = self.inbox.0.lock().unwrap();
+            g.0.push(InboxItem::Control(SchedulerControl::TieredRestoreFrames {
+                ctx_id,
+                prompt_tokens,
+                frames,
+                preferred_dp,
+                pin_ttl_ms,
+                model_id,
+                profile_id,
+                node_id,
+                reply: tx,
+            }));
+            self.inbox.1.notify_one();
+        }
+        rx.await
+            .unwrap_or_else(|_| Err("tiered restore channel closed".into()))
+    }
+
     /// Live OASP `task.reprioritize` update forwarded from `POST /v1/oasp/reprioritize`.
     pub async fn reprioritize(&self, task_id: String, priority: u8) -> bool {
         self.metrics
@@ -2129,21 +2268,33 @@ fn handle_kdn_import(
             .unwrap_or(0)
     };
 
-    // Compute optional matching FNV-1a APC hashes when `prompt_tokens` is provided so subsequent
-    // chat/warm calls immediately hit these hydrated HBM blocks!
-    let mut apc_hashes: Vec<Option<u64>> = vec![None; frames.len()];
+    // Compute optional matching FNV-1a APC hashes keyed by each frame's `token_start / 256`
+    // so both full-prefix imports AND partial suffix restorations bind to the exact APC chain!
+    let mut apc_hashes_by_idx: Vec<u64> = Vec::new();
     if let Some(ref toks) = req.prompt_tokens {
         let mut parent = 0u64;
-        for (i, slot) in apc_hashes.iter_mut().enumerate() {
-            let start = i * DSV41_DEFAULT_BLOCK_TOKENS;
+        let max_chunks = toks.len() / DSV41_DEFAULT_BLOCK_TOKENS;
+        apc_hashes_by_idx.reserve(max_chunks);
+        for c in 0..max_chunks {
+            let start = c * DSV41_DEFAULT_BLOCK_TOKENS;
             let end = start + DSV41_DEFAULT_BLOCK_TOKENS;
-            if end <= toks.len() {
-                let h = PrefixBlockManager::hash_256(parent, &toks[start..end]);
-                *slot = Some(h);
-                parent = h;
-            }
+            let h = PrefixBlockManager::hash_256(parent, &toks[start..end]);
+            apc_hashes_by_idx.push(h);
+            parent = h;
         }
     }
+    let apc_hashes: Vec<Option<u64>> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, (f, _))| {
+            let chunk_idx = if f.token_start % DSV41_DEFAULT_BLOCK_TOKENS == 0 {
+                f.token_start / DSV41_DEFAULT_BLOCK_TOKENS
+            } else {
+                i
+            };
+            apc_hashes_by_idx.get(chunk_idx).copied()
+        })
+        .collect();
 
     let backend = Arc::new(AscendHbmPagedBackend::new(
         &req.model_id,
@@ -2256,6 +2407,222 @@ fn handle_kdn_import(
     })
 }
 
+fn handle_tiered_spill_gather(
+    engine: &Arc<DeepSeekV41Engine>,
+    replicas: &[DpReplicaState],
+    prompt_tokens: &[i32],
+    preferred_dp: Option<usize>,
+    skip_chunk_ids: &HashSet<ChunkId>,
+    include_swa_on_last: bool,
+    model_id: &str,
+    profile_id: &str,
+) -> Result<TieredSpillGathered, String> {
+    let dp_size = replicas.len();
+    let target_dp = if let Some(p) = preferred_dp.filter(|&d| d < dp_size) {
+        if !replicas[p].blk_mgr.resolve_prefix_blocks(prompt_tokens).is_empty() {
+            p
+        } else {
+            (0..dp_size)
+                .max_by_key(|&d| replicas[d].blk_mgr.resolve_prefix_blocks(prompt_tokens).len())
+                .unwrap_or(0)
+        }
+    } else {
+        (0..dp_size)
+            .max_by_key(|&d| replicas[d].blk_mgr.resolve_prefix_blocks(prompt_tokens).len())
+            .unwrap_or(0)
+    };
+    let resolved = replicas[target_dp].blk_mgr.resolve_prefix_blocks(prompt_tokens);
+    let total_resident_chunks = resolved.len();
+    if total_resident_chunks == 0 {
+        return Ok(TieredSpillGathered {
+            dp_idx: target_dp,
+            total_resident_chunks: 0,
+            gathered: Vec::new(),
+        });
+    }
+    let hasher = PrefixChainHasher::new(model_id, profile_id, DSV41_DEFAULT_BLOCK_TOKENS)
+        .map_err(|e| format!("{e}"))?;
+    let cids = hasher.hash_all_full_blocks(prompt_tokens);
+    let last_swa_idx = resolved.iter().rposition(|(_, _, b)| b.swa_b1 > 0);
+    let mut gathered = Vec::new();
+    for (idx, (c_idx, _h, blocks)) in resolved.into_iter().enumerate() {
+        let Some(&cid) = cids.get(c_idx) else {
+            continue;
+        };
+        if skip_chunk_ids.contains(&cid) {
+            continue;
+        }
+        let want_swa = include_swa_on_last && last_swa_idx == Some(idx) && blocks.swa_b1 > 0;
+        let slab = engine
+            .kdn_gather_chunk(target_dp, blocks, want_swa)
+            .map_err(|e| format!("kdn_gather_chunk chunk {}: {e:#}", cid.short_hex()))?;
+        let token_start = c_idx * DSV41_DEFAULT_BLOCK_TOKENS;
+        gathered.push(slab.into_host_chunk(
+            cid,
+            model_id,
+            token_start,
+            DSV41_DEFAULT_BLOCK_TOKENS,
+        ));
+    }
+    Ok(TieredSpillGathered {
+        dp_idx: target_dp,
+        total_resident_chunks,
+        gathered,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_tiered_restore_frames(
+    engine: &Arc<DeepSeekV41Engine>,
+    replicas: &mut [DpReplicaState],
+    ctx_id: String,
+    prompt_tokens: Vec<i32>,
+    frames: Vec<KdnChunkFrame>,
+    preferred_dp: Option<usize>,
+    pin_ttl_ms: Option<u64>,
+    _model_id: String,
+    profile_id: String,
+    node_id: String,
+) -> Result<KdnImportResponse, String> {
+    let t0 = Instant::now();
+    if frames.is_empty() {
+        return Err("No tiered KV frames to restore".to_string());
+    }
+    let dp_size = replicas.len();
+    let target_dp = if let Some(p) = preferred_dp.filter(|&d| d < dp_size) {
+        p
+    } else {
+        (0..dp_size)
+            .max_by_key(|&d| {
+                (
+                    replicas[d].blk_mgr.probe_prefix_hit_tokens(&prompt_tokens),
+                    replicas[d].blk_mgr.free_c1_blocks(),
+                )
+            })
+            .unwrap_or(0)
+    };
+
+    let mut apc_hashes_by_idx: Vec<u64> = Vec::new();
+    {
+        let mut parent = 0u64;
+        let max_chunks = prompt_tokens.len() / DSV41_DEFAULT_BLOCK_TOKENS;
+        apc_hashes_by_idx.reserve(max_chunks);
+        for c in 0..max_chunks {
+            let start = c * DSV41_DEFAULT_BLOCK_TOKENS;
+            let end = start + DSV41_DEFAULT_BLOCK_TOKENS;
+            let h = PrefixBlockManager::hash_256(parent, &prompt_tokens[start..end]);
+            apc_hashes_by_idx.push(h);
+            parent = h;
+        }
+    }
+
+    let now_ms = now_unix_ms();
+    let mut hydrated_chunks = 0usize;
+    let mut deduplicated_chunks = 0usize;
+    let mut wire_bytes_imported = 0usize;
+    let mut any_swa_elided = false;
+    let mut all_blocks: Vec<AscendChunkBlocks> = Vec::with_capacity(frames.len());
+    let mut chunk_ids_out: Vec<String> = Vec::with_capacity(frames.len());
+    let last_idx = frames.len().saturating_sub(1);
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let decoded = decode_dsv41_chunk(frame)
+            .map_err(|e| format!("decode_dsv41_chunk {}: {e}", frame.chunk_id.short_hex()))?;
+        let is_last = idx == last_idx;
+        let need_swa_b1 = is_last && !decoded.host.swa_window.is_empty();
+        if is_last && !need_swa_b1 {
+            any_swa_elided = true;
+        }
+        let chunk_idx = frame.token_start / DSV41_DEFAULT_BLOCK_TOKENS;
+        let apc_hash = apc_hashes_by_idx.get(chunk_idx).copied();
+        let prefix_tokens = frame.token_start + frame.token_count;
+        let approx_wire = frame.payload.len() + 256;
+
+        let (blocks, fresh) = replicas[target_dp]
+            .blk_mgr
+            .allocate_and_seal_kdn_chunk(
+                frame.chunk_id,
+                apc_hash,
+                prefix_tokens,
+                approx_wire as u64,
+                need_swa_b1,
+                now_ms,
+            )
+            .map_err(|e| {
+                format!(
+                    "allocate Ascend KV blocks for tiered restore {}: {e:#}",
+                    frame.chunk_id.short_hex()
+                )
+            })?;
+
+        if fresh {
+            let mut slab = lmkdn::adapters::PinnedStagingSlab::default();
+            slab.load_from_host_chunk(&decoded.host);
+            if !need_swa_b1 {
+                slab.swa_window.clear();
+            }
+            engine
+                .kdn_scatter_chunk(target_dp, blocks, &slab)
+                .map_err(|e| format!("H2D scatter tiered chunk {}: {e:#}", frame.chunk_id.short_hex()))?;
+            hydrated_chunks += 1;
+            wire_bytes_imported += approx_wire;
+        } else {
+            deduplicated_chunks += 1;
+        }
+        all_blocks.push(blocks);
+        chunk_ids_out.push(frame.chunk_id.to_hex());
+    }
+
+    let pinned_swa_blocks = if let Some(ttl_ms) = pin_ttl_ms {
+        replicas[target_dp].blk_mgr.pin_kdn_blocks(
+            ctx_id.clone(),
+            &all_blocks,
+            Duration::from_millis(ttl_ms.clamp(1_000, 600_000)),
+            Instant::now(),
+        )
+    } else {
+        0
+    };
+
+    let hydrated_tokens = frames
+        .iter()
+        .map(|f| f.token_start + f.token_count)
+        .max()
+        .unwrap_or(frames.len() * DSV41_DEFAULT_BLOCK_TOKENS);
+    let swa_recompute_hint = if any_swa_elided {
+        Some(SwaRecomputeHint::for_prefix(
+            hydrated_tokens,
+            DSV41_SWA_WINDOW_TOKENS,
+        ))
+    } else {
+        None
+    };
+    let swa_recompute_tokens = swa_recompute_hint
+        .as_ref()
+        .map(|h| h.swa_tail_tokens)
+        .unwrap_or(0);
+
+    Ok(KdnImportResponse {
+        ok: true,
+        ctx_id,
+        node_id,
+        kdn_profile_id: profile_id,
+        dp_idx: target_dp,
+        hydrated_blocks: hydrated_chunks * 2,
+        hydrated_chunks,
+        deduplicated_chunks,
+        hydrated_tokens,
+        pinned_swa_blocks,
+        swa_elided: any_swa_elided,
+        swa_recompute_tokens,
+        swa_recompute_hint,
+        swa_recompute_token_ids: None,
+        wire_bytes_imported,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        chunk_ids: chunk_ids_out,
+    })
+}
+
 fn scheduler_loop(
     engine: Arc<DeepSeekV41Engine>,
     tokens: Arc<Tokens>,
@@ -2275,13 +2642,17 @@ fn scheduler_loop(
         .and_then(|v| v.parse().ok())
         .unwrap_or(30);
     let mut kdn_dir_epoch: u64 = 0;
+    let force_ram_long_kv = force_ram_long_kv_from_env();
     let mut replicas: Vec<DpReplicaState> = (0..dp_size)
         .map(|dp| {
             DpReplicaState::new_with_dp(
                 dp,
                 engine.num_swa_blocks,
                 engine.num_c1_blocks,
+                engine.num_ram_c1_blocks,
                 engine.num_c2_blocks,
+                engine.num_ram_c2_blocks,
+                force_ram_long_kv,
                 engine.max_seqs,
                 model_name.clone(),
                 kdn_profile_id.clone(),
@@ -2385,9 +2756,17 @@ fn scheduler_loop(
                                 usable_swa_blocks: rep.blk_mgr.usable_swa_blocks(),
                                 usable_c1_blocks: rep.blk_mgr.usable_c1_blocks(),
                                 usable_c2_blocks: rep.blk_mgr.usable_c2_blocks(),
+                                usable_hbm_c1_blocks: rep.blk_mgr.usable_hbm_c1_blocks(),
+                                usable_ram_c1_blocks: rep.blk_mgr.usable_ram_c1_blocks(),
+                                usable_hbm_c2_blocks: rep.blk_mgr.usable_hbm_c2_blocks(),
+                                usable_ram_c2_blocks: rep.blk_mgr.usable_ram_c2_blocks(),
                                 free_swa_blocks: rep.blk_mgr.free_swa_blocks(),
                                 free_c1_blocks: rep.blk_mgr.free_c1_blocks(),
                                 free_c2_blocks: rep.blk_mgr.free_c2_blocks(),
+                                free_hbm_c1_blocks: rep.blk_mgr.free_hbm_c1_blocks(),
+                                free_ram_c1_blocks: rep.blk_mgr.free_ram_c1_blocks(),
+                                free_hbm_c2_blocks: rep.blk_mgr.free_hbm_c2_blocks(),
+                                free_ram_c2_blocks: rep.blk_mgr.free_ram_c2_blocks(),
                                 pinned_contexts: rep.blk_mgr.pinned_context_count(),
                                 pinned_swa_blocks: rep.blk_mgr.pinned_swa_block_count(),
                                 pinned_c1_blocks: rep.blk_mgr.pinned_c1_block_count(),
@@ -2454,6 +2833,72 @@ fn scheduler_loop(
                     }
                     SchedulerControl::KdnImport { req, reply } => {
                         let res = handle_kdn_import(&engine, &mut replicas, req);
+                        let _ = reply.send(res);
+                    }
+                    SchedulerControl::ProbeHbmPrefix {
+                        prompt_tokens,
+                        preferred_dp,
+                        reply,
+                    } => {
+                        let best = if let Some(p) = preferred_dp.filter(|&d| d < dp_size) {
+                            let h = replicas[p].blk_mgr.probe_prefix_hit_tokens(&prompt_tokens);
+                            let (best_d, best_h) = (0..dp_size)
+                                .map(|d| (d, replicas[d].blk_mgr.probe_prefix_hit_tokens(&prompt_tokens)))
+                                .max_by_key(|&(_, hit)| hit)
+                                .unwrap_or((p, h));
+                            if best_h > h { (best_d, best_h) } else { (p, h) }
+                        } else {
+                            (0..dp_size)
+                                .map(|d| (d, replicas[d].blk_mgr.probe_prefix_hit_tokens(&prompt_tokens)))
+                                .max_by_key(|&(d, hit)| (hit, replicas[d].blk_mgr.free_c1_blocks()))
+                                .unwrap_or((0, 0))
+                        };
+                        let _ = reply.send(best);
+                    }
+                    SchedulerControl::TieredSpillGather {
+                        prompt_tokens,
+                        preferred_dp,
+                        skip_chunk_ids,
+                        include_swa_on_last,
+                        model_id,
+                        profile_id,
+                        reply,
+                    } => {
+                        let res = handle_tiered_spill_gather(
+                            &engine,
+                            &replicas,
+                            &prompt_tokens,
+                            preferred_dp,
+                            &skip_chunk_ids,
+                            include_swa_on_last,
+                            &model_id,
+                            &profile_id,
+                        );
+                        let _ = reply.send(res);
+                    }
+                    SchedulerControl::TieredRestoreFrames {
+                        ctx_id,
+                        prompt_tokens,
+                        frames,
+                        preferred_dp,
+                        pin_ttl_ms,
+                        model_id,
+                        profile_id,
+                        node_id,
+                        reply,
+                    } => {
+                        let res = handle_tiered_restore_frames(
+                            &engine,
+                            &mut replicas,
+                            ctx_id,
+                            prompt_tokens,
+                            frames,
+                            preferred_dp,
+                            pin_ttl_ms,
+                            model_id,
+                            profile_id,
+                            node_id,
+                        );
                         let _ = reply.send(res);
                     }
                     SchedulerControl::Reprioritize {
@@ -2989,7 +3434,9 @@ fn scheduler_loop(
                         );
 
                     // Only draft if ALL surviving active seqs on this replica are decode-ready,
-                    // no waiting request is about to be admitted, AND free SWA blocks cover k_next!
+                    // pure-HBM (RAM-backed sequences run exact q_len=1 eager decode so C2 carry
+                    // never sees rejected speculative tokens!), no waiting request is about to be
+                    // admitted, AND free SWA blocks cover k_next!
                     let mut surviving = 0usize;
                     let mut extra_swa_needed = 0usize;
                     let mut all_decode = !waiting_admittable_next;
@@ -2998,7 +3445,9 @@ fn scheduler_loop(
                             continue;
                         }
                         surviving += 1;
-                        if s.warm_only || s.computed_len + 1 != s.all_ids.len() {
+                        let uses_ram = s.c1_blocks.iter().any(|&b| rep.blk_mgr.is_ram_c1_block(b))
+                            || s.c2_blocks.iter().any(|&b| rep.blk_mgr.is_ram_c2_block(b));
+                        if uses_ram || s.warm_only || s.computed_len + 1 != s.all_ids.len() {
                             all_decode = false;
                             break;
                         }

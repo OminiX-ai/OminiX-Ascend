@@ -18,6 +18,7 @@ use crate::cann::ffi::{
 };
 use crate::cann::{check_acl, DeviceCtx, PinnedBuf};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
+use crate::ram_kv::RamLongKvPool;
 use anyhow::{bail, ensure, Context, Result};
 use half::f16;
 use lmkdn::adapters::{PagedDeviceBackend, PinnedStagingSlab};
@@ -250,16 +251,18 @@ fn u16_slice_to_bytes(src: &[u16], dst: &mut [u8]) {
 }
 
 /// Copies one sealed 256-token paged chunk `(c1_b0, c1_b1, c2_b, swa_b1)` from Ascend 910B HBM
-/// (`KvCachePool`) via `aclrtMemcpy` through a reusable host-pinned staging buffer into `dst`.
+/// (`KvCachePool`) and/or Active Host RAM (`RamLongKvPool`) via `aclrtMemcpy` through a reusable
+/// host-pinned staging buffer into `dst`.
 pub fn gather_ascend_hbm_chunk(
     ctx: &DeviceCtx,
     kv: &KvCachePool,
+    ram_kv: Option<&RamLongKvPool>,
     pinned_opt: &mut Option<PinnedBuf<u8>>,
     blocks: AscendChunkBlocks,
     include_swa: bool,
     dst: &mut PinnedStagingSlab,
 ) -> Result<()> {
-    blocks.validate(kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks)?;
+    blocks.validate(kv.num_swa_blocks, kv.total_c1_blocks(), kv.total_c2_blocks())?;
     ctx.set_current()?;
     ctx.sync()?;
     let pinned = ensure_pinned_dma(pinned_opt)?;
@@ -275,18 +278,22 @@ pub fn gather_ascend_hbm_chunk(
         };
         let rows = phys_blocks.len() * KV_BLOCK_SIZE;
 
-        // LongKv BF16 [rows, 512]
+        // LongKv BF16 [rows, 512] (reads directly from Host RAM if block is RAM-backed, else HBM D2H)
         let mut long_bf16 = Vec::with_capacity(rows * DSV41_LONG_KV_DIM);
         let l_tensor = &kv.long_kv[src_slot];
         for &bid in phys_blocks {
-            d2h_block_bytes(
-                l_tensor.buf.ptr,
-                l_tensor.buf.bytes,
-                bid,
-                LONG_BLOCK_BYTES,
-                pinned,
-            )?;
-            bytes_to_u16_vec(&pinned.as_slice()[..LONG_BLOCK_BYTES], &mut long_bf16);
+            if let Some(rkv) = ram_kv.filter(|r| r.is_ram_block(src_slot, bid as i32)) {
+                rkv.read_block_u16(src_slot, bid as i32, &mut long_bf16);
+            } else {
+                d2h_block_bytes(
+                    l_tensor.buf.ptr,
+                    l_tensor.buf.bytes,
+                    bid,
+                    LONG_BLOCK_BYTES,
+                    pinned,
+                )?;
+                bytes_to_u16_vec(&pinned.as_slice()[..LONG_BLOCK_BYTES], &mut long_bf16);
+            }
         }
         dst.long_kv.push(
             Dsv41LayerTensor::new(
@@ -368,21 +375,24 @@ pub fn gather_ascend_hbm_chunk(
     Ok(())
 }
 
-/// Scatters a decoded `PinnedStagingSlab` into Ascend 910B HBM (`KvCachePool`) physical blocks
-/// `(c1_b0, c1_b1, c2_b, swa_b1)` via `aclrtMemcpy` through a reusable host-pinned staging buffer.
+/// Scatters a decoded `PinnedStagingSlab` into Ascend 910B HBM (`KvCachePool`) and/or Active
+/// Host RAM (`RamLongKvPool`) physical blocks `(c1_b0, c1_b1, c2_b, swa_b1)`.
+/// Only `write_ram == true` (i.e. `tp_rank == 0`) writes shared Host RAM Long KV blocks.
 pub fn scatter_ascend_hbm_chunk(
     ctx: &DeviceCtx,
     kv: &mut KvCachePool,
+    ram_kv: Option<&RamLongKvPool>,
+    write_ram: bool,
     pinned_opt: &mut Option<PinnedBuf<u8>>,
     blocks: AscendChunkBlocks,
     src: &PinnedStagingSlab,
 ) -> Result<()> {
-    blocks.validate(kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks)?;
+    blocks.validate(kv.num_swa_blocks, kv.total_c1_blocks(), kv.total_c2_blocks())?;
     ctx.set_current()?;
     ctx.sync()?;
     let pinned = ensure_pinned_dma(pinned_opt)?;
 
-    // 1) LongKv BF16 -> `kv.long_kv[0..4]`
+    // 1) LongKv BF16 -> `kv.long_kv[0..4]` (HBM) or `ram_kv` (Host RAM)
     for t in &src.long_kv {
         let src_slot = DSV41_LONG_SOURCE_LAYERS
             .iter()
@@ -398,6 +408,19 @@ pub fn scatter_ascend_hbm_chunk(
         for (bi, &bid) in phys_blocks.iter().enumerate() {
             let start = bi * LONG_BLOCK_ELEMS;
             let end = (start + LONG_BLOCK_ELEMS).min(t.bf16_data.len());
+            if let Some(rkv) = ram_kv.filter(|r| r.is_ram_block(src_slot, bid as i32)) {
+                if write_ram {
+                    let slice = if start < end {
+                        &t.bf16_data[start..end]
+                    } else {
+                        &[]
+                    };
+                    unsafe {
+                        rkv.write_block_u16(src_slot, bid as i32, slice);
+                    }
+                }
+                continue;
+            }
             let dst_slice = &mut pinned.as_mut_slice()[..LONG_BLOCK_BYTES];
             dst_slice.fill(0);
             if start < end {

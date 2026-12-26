@@ -1,6 +1,7 @@
 use crate::cann::{DType, DeviceCtx, Tensor};
 use crate::config::TextConfig;
 use crate::kdn_bridge::AscendChunkBlocks;
+use crate::ram_kv::{recommend_active_ram_blocks, HBM_INDEX_BYTES_PER_256_TOK};
 use anyhow::{bail, Result};
 use lmkdn::addressing::{ChunkId, KvDirectoryEntry};
 use lmkdn::dsv41::DSV41_DEFAULT_BLOCK_TOKENS;
@@ -41,8 +42,14 @@ pub fn c2_source_slot(layer_idx: usize) -> Option<usize> {
 pub struct KvCachePool {
     pub block_size: usize,
     pub num_swa_blocks: usize,
+    /// Number of HBM-backed C1 Long KV blocks (`long_kv[3]`).
     pub num_c1_blocks: usize,
+    /// Number of HBM-backed C2 Long KV blocks (`long_kv[0..3]`).
     pub num_c2_blocks: usize,
+    /// Optional extra Active Host RAM C1 Long KV blocks (`index_k[3]` covers `num_c1_blocks + num_ram_c1_blocks`!).
+    pub num_ram_c1_blocks: usize,
+    /// Optional extra Active Host RAM C2 Long KV blocks (`index_k[0..3]` cover `num_c2_blocks + num_ram_c2_blocks`!).
+    pub num_ram_c2_blocks: usize,
     pub max_seqs: usize,
     /// 40 SWA layers: each `[num_swa_blocks, block_size, 1, 512]` BF16
     pub swa_kv: Vec<Tensor>,
@@ -50,11 +57,11 @@ pub struct KvCachePool {
     /// - slots `0..3` (C2 layers 2, 8, 14): `[num_c2_blocks, block_size, 1, 512]` BF16
     /// - slot `3` (C1 layer 20): `[num_c1_blocks, block_size, 1, 512]` BF16
     pub long_kv: Vec<Tensor>,
-    /// 4 Indexer K source layers (`[2, 8, 14]` -> `num_c2_blocks`, `[20]` -> `num_c1_blocks`):
-    /// `[num_blocks, block_size, 1, 128]` I8
+    /// 4 Indexer K source layers (`[2, 8, 14]` -> `total_c2_blocks`, `[20]` -> `total_c1_blocks`):
+    /// `[total_blocks, block_size, 1, 128]` I8
     pub index_k: Vec<Tensor>,
-    /// 4 Indexer K scale source layers (`[2, 8, 14]` -> `num_c2_blocks`, `[20]` -> `num_c1_blocks`):
-    /// `[num_blocks, block_size, 1]` F16
+    /// 4 Indexer K scale source layers (`[2, 8, 14]` -> `total_c2_blocks`, `[20]` -> `total_c1_blocks`):
+    /// `[total_blocks, block_size, 1]` F16
     pub index_k_scale: Vec<Tensor>,
     /// C2 compressor odd-token carry buffers for source layers `[2, 8, 14]`:
     /// each `[max_seqs + 1, 512]` F32 (row `max_seqs` is permanent null sink for static AclGraph decode).
@@ -65,13 +72,50 @@ pub struct KvCachePool {
 }
 
 impl KvCachePool {
-    /// Allocate decoupled 3-pool KV caches (`SWA`, `C1`, `C2`) on one NPU.
+    #[inline]
+    pub fn total_c1_blocks(&self) -> usize {
+        self.num_c1_blocks + self.num_ram_c1_blocks
+    }
+
+    #[inline]
+    pub fn total_c2_blocks(&self) -> usize {
+        self.num_c2_blocks + self.num_ram_c2_blocks
+    }
+
+    /// Allocate decoupled 3-pool KV caches (`SWA`, `C1`, `C2`) on one NPU (pure HBM).
     pub fn allocate(
         ctx: &DeviceCtx,
         tc: &TextConfig,
         num_swa_blocks: usize,
         num_c1_blocks: usize,
         num_c2_blocks: usize,
+        max_seqs: usize,
+        load_mtp: bool,
+    ) -> Result<Self> {
+        Self::allocate_with_ram(
+            ctx,
+            tc,
+            num_swa_blocks,
+            num_c1_blocks,
+            num_c2_blocks,
+            0,
+            0,
+            max_seqs,
+            load_mtp,
+        )
+    }
+
+    /// Allocate decoupled 3-pool HBM KV caches PLUS extended HBM `index_k` / `index_k_scale`
+    /// covering `num_ram_c1_blocks` / `num_ram_c2_blocks` Active Host RAM Long KV blocks!
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_with_ram(
+        ctx: &DeviceCtx,
+        tc: &TextConfig,
+        num_swa_blocks: usize,
+        num_c1_blocks: usize,
+        num_c2_blocks: usize,
+        num_ram_c1_blocks: usize,
+        num_ram_c2_blocks: usize,
         max_seqs: usize,
         load_mtp: bool,
     ) -> Result<Self> {
@@ -87,14 +131,19 @@ impl KvCachePool {
         let mut index_k = Vec::with_capacity(4);
         let mut index_k_scale = Vec::with_capacity(4);
         for src_slot in 0..4 {
-            let nb = if src_slot < 3 {
+            let nb_long = if src_slot < 3 {
                 num_c2_blocks as i64
             } else {
                 num_c1_blocks as i64
             };
-            long_kv.push(Tensor::zeros(ctx, &[nb, bs, 1, hd], DType::BF16)?);
-            index_k.push(Tensor::zeros(ctx, &[nb, bs, 1, ihd], DType::I8)?);
-            index_k_scale.push(Tensor::zeros(ctx, &[nb, bs, 1], DType::F16)?);
+            let nb_idx = if src_slot < 3 {
+                (num_c2_blocks + num_ram_c2_blocks) as i64
+            } else {
+                (num_c1_blocks + num_ram_c1_blocks) as i64
+            };
+            long_kv.push(Tensor::zeros(ctx, &[nb_long, bs, 1, hd], DType::BF16)?);
+            index_k.push(Tensor::zeros(ctx, &[nb_idx, bs, 1, ihd], DType::I8)?);
+            index_k_scale.push(Tensor::zeros(ctx, &[nb_idx, bs, 1], DType::F16)?);
         }
         let mut c2_carry_kv = Vec::with_capacity(3);
         let mut c2_carry_gate = Vec::with_capacity(3);
@@ -116,6 +165,8 @@ impl KvCachePool {
             num_swa_blocks,
             num_c1_blocks,
             num_c2_blocks,
+            num_ram_c1_blocks,
+            num_ram_c2_blocks,
             max_seqs,
             swa_kv,
             long_kv,
@@ -125,6 +176,27 @@ impl KvCachePool {
             c2_carry_gate,
             dspark_kv,
         })
+    }
+
+    /// Recommend `(swa, hbm_c1, hbm_c2, ram_c1, ram_c2)` reserving exact HBM bytes for extended
+    /// Active Host RAM `index_k` / `index_k_scale` so HBM allocation never OOMs.
+    pub fn recommend_blocks_with_ram(
+        free_bytes: usize,
+        reserve_bytes: usize,
+        target_max_len: usize,
+        load_mtp: bool,
+        local_dp_count: usize,
+    ) -> (usize, usize, usize, usize, usize) {
+        let usable = free_bytes.saturating_sub(reserve_bytes);
+        let (ram_c1, ram_c2) = recommend_active_ram_blocks(usable, local_dp_count);
+        let idx_hbm_bytes = ram_c2.saturating_mul(HBM_INDEX_BYTES_PER_256_TOK);
+        let (swa, c1, c2) = Self::recommend_blocks(
+            free_bytes,
+            reserve_bytes.saturating_add(idx_hbm_bytes),
+            target_max_len,
+            load_mtp,
+        );
+        (swa, c1, c2, ram_c1, ram_c2)
     }
 
     /// Compute recommended decoupled `(num_swa_blocks, num_c1_blocks, num_c2_blocks)` given free
@@ -256,17 +328,28 @@ struct KdnResidentEntry {
 pub struct PrefixBlockManager {
     pub block_size: usize, // 128
     pub total_swa_blocks: usize,
+    /// HBM C1 boundary (`1..hbm_c1_blocks` live in HBM; `hbm_c1_blocks..total_c1_blocks` live in Active RAM).
+    pub hbm_c1_blocks: usize,
     pub total_c1_blocks: usize,
+    /// HBM C2 boundary (`1..hbm_c2_blocks` live in HBM; `hbm_c2_blocks..total_c2_blocks` live in Active RAM).
+    pub hbm_c2_blocks: usize,
     pub total_c2_blocks: usize,
+    force_ram_long_kv: bool,
     swa_blocks: Vec<BlockMeta>,
     swa_free: VecDeque<i32>,
     free_swa_count: usize,
     c1_blocks: Vec<BlockMeta>,
     c1_free: VecDeque<i32>,
+    c1_ram_free: VecDeque<i32>,
     free_c1_count: usize,
+    free_c1_hbm_count: usize,
+    free_c1_ram_count: usize,
     c2_blocks: Vec<BlockMeta>,
     c2_free: VecDeque<i32>,
+    c2_ram_free: VecDeque<i32>,
     free_c2_count: usize,
+    free_c2_hbm_count: usize,
+    free_c2_ram_count: usize,
     /// Content hash of a 256-token APC chunk -> `(c1_b0, c1_b1, c2_b, optional swa_b1)`
     apc_map: HashMap<u64, ApcChunkEntry>,
     /// Canonical `LMKDN` `ChunkId` -> resident physical block descriptor & directory metadata
@@ -292,50 +375,84 @@ impl PrefixBlockManager {
         Self::new_3pool(total_blocks, total_blocks, total_blocks)
     }
 
-    /// Construct a 3-pool allocator with independent SWA, C1, and C2 block capacities.
+    /// Construct a 3-pool HBM allocator with independent SWA, C1, and C2 block capacities.
     pub fn new_3pool(
         total_swa_blocks: usize,
         total_c1_blocks: usize,
         total_c2_blocks: usize,
     ) -> Self {
-        let init_pool = |n: usize| -> (Vec<BlockMeta>, VecDeque<i32>, usize) {
-            let mut metas = Vec::with_capacity(n);
+        Self::new_3pool_with_ram(total_swa_blocks, total_c1_blocks, 0, total_c2_blocks, 0, false)
+    }
+
+    /// Construct a 3-pool HBM + Active Host RAM Long KV allocator.
+    pub fn new_3pool_with_ram(
+        total_swa_blocks: usize,
+        hbm_c1_blocks: usize,
+        ram_c1_blocks: usize,
+        hbm_c2_blocks: usize,
+        ram_c2_blocks: usize,
+        force_ram_long_kv: bool,
+    ) -> Self {
+        let init_pool = |hbm_n: usize, ram_n: usize| -> (Vec<BlockMeta>, VecDeque<i32>, VecDeque<i32>, usize, usize) {
+            let total_n = hbm_n + ram_n;
+            let mut metas = Vec::with_capacity(total_n);
             metas.push(BlockMeta {
                 ref_count: 1,
                 pin_ref_count: 0,
                 hash: None,
                 in_free_queue: false,
             }); // block 0 reserved
-            let usable = n.saturating_sub(1);
-            let mut free = VecDeque::with_capacity(usable);
-            for id in 1..n {
+            let usable_hbm = hbm_n.saturating_sub(1);
+            let mut hbm_free = VecDeque::with_capacity(usable_hbm);
+            for id in 1..hbm_n {
                 metas.push(BlockMeta {
                     ref_count: 0,
                     pin_ref_count: 0,
                     hash: None,
                     in_free_queue: true,
                 });
-                free.push_back(id as i32);
+                hbm_free.push_back(id as i32);
             }
-            (metas, free, usable)
+            let mut ram_free = VecDeque::with_capacity(ram_n);
+            for id in hbm_n..total_n {
+                metas.push(BlockMeta {
+                    ref_count: 0,
+                    pin_ref_count: 0,
+                    hash: None,
+                    in_free_queue: true,
+                });
+                ram_free.push_back(id as i32);
+            }
+            (metas, hbm_free, ram_free, usable_hbm, ram_n)
         };
-        let (swa_blocks, swa_free, free_swa_count) = init_pool(total_swa_blocks);
-        let (c1_blocks, c1_free, free_c1_count) = init_pool(total_c1_blocks);
-        let (c2_blocks, c2_free, free_c2_count) = init_pool(total_c2_blocks);
+        let (swa_blocks, swa_free, _, free_swa_count, _) = init_pool(total_swa_blocks, 0);
+        let (c1_blocks, c1_free, c1_ram_free, free_c1_hbm_count, free_c1_ram_count) =
+            init_pool(hbm_c1_blocks, ram_c1_blocks);
+        let (c2_blocks, c2_free, c2_ram_free, free_c2_hbm_count, free_c2_ram_count) =
+            init_pool(hbm_c2_blocks, ram_c2_blocks);
         Self {
             block_size: KV_BLOCK_SIZE,
             total_swa_blocks,
-            total_c1_blocks,
-            total_c2_blocks,
+            hbm_c1_blocks,
+            total_c1_blocks: hbm_c1_blocks + ram_c1_blocks,
+            hbm_c2_blocks,
+            total_c2_blocks: hbm_c2_blocks + ram_c2_blocks,
+            force_ram_long_kv,
             swa_blocks,
             swa_free,
             free_swa_count,
             c1_blocks,
             c1_free,
-            free_c1_count,
+            c1_ram_free,
+            free_c1_count: free_c1_hbm_count + free_c1_ram_count,
+            free_c1_hbm_count,
+            free_c1_ram_count,
             c2_blocks,
             c2_free,
-            free_c2_count,
+            c2_ram_free,
+            free_c2_count: free_c2_hbm_count + free_c2_ram_count,
+            free_c2_hbm_count,
+            free_c2_ram_count,
             apc_map: HashMap::new(),
             kdn_map: HashMap::new(),
             apc_to_kdn: HashMap::new(),
@@ -347,6 +464,88 @@ impl PrefixBlockManager {
             prefix_cache_queries: 0,
             prefix_cache_hits: 0,
         }
+    }
+
+    #[inline]
+    pub fn is_ram_c1_block(&self, bid: i32) -> bool {
+        bid >= self.hbm_c1_blocks as i32
+    }
+
+    #[inline]
+    pub fn is_ram_c2_block(&self, bid: i32) -> bool {
+        bid >= self.hbm_c2_blocks as i32
+    }
+
+    #[inline]
+    fn dec_free_c1(&mut self, bid: i32) {
+        self.free_c1_count = self.free_c1_count.saturating_sub(1);
+        if self.is_ram_c1_block(bid) {
+            self.free_c1_ram_count = self.free_c1_ram_count.saturating_sub(1);
+        } else {
+            self.free_c1_hbm_count = self.free_c1_hbm_count.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn inc_free_c1(&mut self, bid: i32) {
+        self.free_c1_count += 1;
+        if self.is_ram_c1_block(bid) {
+            self.free_c1_ram_count += 1;
+        } else {
+            self.free_c1_hbm_count += 1;
+        }
+    }
+
+    #[inline]
+    fn dec_free_c2(&mut self, bid: i32) {
+        self.free_c2_count = self.free_c2_count.saturating_sub(1);
+        if self.is_ram_c2_block(bid) {
+            self.free_c2_ram_count = self.free_c2_ram_count.saturating_sub(1);
+        } else {
+            self.free_c2_hbm_count = self.free_c2_hbm_count.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    fn inc_free_c2(&mut self, bid: i32) {
+        self.free_c2_count += 1;
+        if self.is_ram_c2_block(bid) {
+            self.free_c2_ram_count += 1;
+        } else {
+            self.free_c2_hbm_count += 1;
+        }
+    }
+
+    pub fn usable_hbm_c1_blocks(&self) -> usize {
+        self.hbm_c1_blocks.saturating_sub(1)
+    }
+
+    pub fn usable_ram_c1_blocks(&self) -> usize {
+        self.total_c1_blocks.saturating_sub(self.hbm_c1_blocks)
+    }
+
+    pub fn usable_hbm_c2_blocks(&self) -> usize {
+        self.hbm_c2_blocks.saturating_sub(1)
+    }
+
+    pub fn usable_ram_c2_blocks(&self) -> usize {
+        self.total_c2_blocks.saturating_sub(self.hbm_c2_blocks)
+    }
+
+    pub fn free_hbm_c1_blocks(&self) -> usize {
+        self.free_c1_hbm_count
+    }
+
+    pub fn free_ram_c1_blocks(&self) -> usize {
+        self.free_c1_ram_count
+    }
+
+    pub fn free_hbm_c2_blocks(&self) -> usize {
+        self.free_c2_hbm_count
+    }
+
+    pub fn free_ram_c2_blocks(&self) -> usize {
+        self.free_c2_ram_count
     }
 
     /// Long-context usable block capacity (C1 blocks, 128 tokens each).
@@ -492,10 +691,11 @@ impl PrefixBlockManager {
 
         for e in &matched {
             for &b in &[e.c1_b0, e.c1_b1] {
-                let m = &mut self.c1_blocks[b as usize];
-                if m.ref_count == 0 {
-                    self.free_c1_count = self.free_c1_count.saturating_sub(1);
+                let was_free = self.c1_blocks[b as usize].ref_count == 0;
+                if was_free {
+                    self.dec_free_c1(b);
                 }
+                let m = &mut self.c1_blocks[b as usize];
                 if m.pin_ref_count == 0 {
                     self.pinned_c1_blocks += 1;
                 }
@@ -504,13 +704,15 @@ impl PrefixBlockManager {
                 c1_out.push(b);
             }
             {
-                let mc = &mut self.c2_blocks[e.c2_b as usize];
-                if mc.ref_count == 0 {
-                    self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                let b = e.c2_b;
+                let was_free = self.c2_blocks[b as usize].ref_count == 0;
+                if was_free {
+                    self.dec_free_c2(b);
                 }
+                let mc = &mut self.c2_blocks[b as usize];
                 mc.ref_count += 1;
                 mc.pin_ref_count += 1;
-                c2_out.push(e.c2_b);
+                c2_out.push(b);
             }
         }
         if tail_swa > 0 {
@@ -694,8 +896,13 @@ impl PrefixBlockManager {
         )
     }
 
-    pub fn alloc_c1_block(&mut self) -> Result<i32> {
-        while let Some(bid) = self.c1_free.pop_front() {
+    fn pop_c1_from_queue(&mut self, from_ram: bool) -> Option<i32> {
+        loop {
+            let bid = if from_ram {
+                self.c1_ram_free.pop_front()?
+            } else {
+                self.c1_free.pop_front()?
+            };
             let m = &mut self.c1_blocks[bid as usize];
             m.in_free_queue = false;
             if m.ref_count > 0 {
@@ -703,20 +910,21 @@ impl PrefixBlockManager {
             }
             let old_h = m.hash.take();
             m.ref_count = 1;
-            self.free_c1_count = self.free_c1_count.saturating_sub(1);
+            self.dec_free_c1(bid);
             if let Some(h) = old_h {
                 self.evict_apc_entry(h);
             }
-            return Ok(bid);
+            return Some(bid);
         }
-        bail!(
-            "C1 KV cache OOM: no free blocks (total_c1={})",
-            self.total_c1_blocks
-        )
     }
 
-    pub fn alloc_c2_block(&mut self) -> Result<i32> {
-        while let Some(bid) = self.c2_free.pop_front() {
+    fn pop_c2_from_queue(&mut self, from_ram: bool) -> Option<i32> {
+        loop {
+            let bid = if from_ram {
+                self.c2_ram_free.pop_front()?
+            } else {
+                self.c2_free.pop_front()?
+            };
             let m = &mut self.c2_blocks[bid as usize];
             m.in_free_queue = false;
             if m.ref_count > 0 {
@@ -724,14 +932,40 @@ impl PrefixBlockManager {
             }
             let old_h = m.hash.take();
             m.ref_count = 1;
-            self.free_c2_count = self.free_c2_count.saturating_sub(1);
+            self.dec_free_c2(bid);
             if let Some(h) = old_h {
                 self.evict_apc_entry(h);
             }
+            return Some(bid);
+        }
+    }
+
+    pub fn alloc_c1_block(&mut self) -> Result<i32> {
+        let first = self.force_ram_long_kv;
+        if let Some(bid) = self.pop_c1_from_queue(first) {
+            return Ok(bid);
+        }
+        if let Some(bid) = self.pop_c1_from_queue(!first) {
             return Ok(bid);
         }
         bail!(
-            "C2 KV cache OOM: no free blocks (total_c2={})",
+            "C1 KV cache OOM: no free blocks (hbm_c1={}, total_c1={})",
+            self.hbm_c1_blocks,
+            self.total_c1_blocks
+        )
+    }
+
+    pub fn alloc_c2_block(&mut self) -> Result<i32> {
+        let first = self.force_ram_long_kv;
+        if let Some(bid) = self.pop_c2_from_queue(first) {
+            return Ok(bid);
+        }
+        if let Some(bid) = self.pop_c2_from_queue(!first) {
+            return Ok(bid);
+        }
+        bail!(
+            "C2 KV cache OOM: no free blocks (hbm_c2={}, total_c2={})",
+            self.hbm_c2_blocks,
             self.total_c2_blocks
         )
     }
@@ -777,13 +1011,13 @@ impl PrefixBlockManager {
         for (idx, &(h, entry)) in raw_matches.iter().enumerate() {
             for &b in &[entry.c1_b0, entry.c1_b1] {
                 if self.c1_blocks[b as usize].ref_count == 0 {
-                    self.free_c1_count = self.free_c1_count.saturating_sub(1);
+                    self.dec_free_c1(b);
                 }
                 self.c1_blocks[b as usize].ref_count += 1;
                 c1_out.push(b);
             }
             if self.c2_blocks[entry.c2_b as usize].ref_count == 0 {
-                self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                self.dec_free_c2(entry.c2_b);
             }
             self.c2_blocks[entry.c2_b as usize].ref_count += 1;
             c2_out.push(entry.c2_b);
@@ -1133,10 +1367,11 @@ impl PrefixBlockManager {
                 break;
             }
             for &b in &[blk.c1_b0, blk.c1_b1] {
-                let m = &mut self.c1_blocks[b as usize];
-                if m.ref_count == 0 {
-                    self.free_c1_count = self.free_c1_count.saturating_sub(1);
+                let was_free = self.c1_blocks[b as usize].ref_count == 0;
+                if was_free {
+                    self.dec_free_c1(b);
                 }
+                let m = &mut self.c1_blocks[b as usize];
                 if m.pin_ref_count == 0 {
                     self.pinned_c1_blocks += 1;
                 }
@@ -1145,13 +1380,15 @@ impl PrefixBlockManager {
                 c1_out.push(b);
             }
             {
-                let mc = &mut self.c2_blocks[blk.c2_b as usize];
-                if mc.ref_count == 0 {
-                    self.free_c2_count = self.free_c2_count.saturating_sub(1);
+                let b = blk.c2_b;
+                let was_free = self.c2_blocks[b as usize].ref_count == 0;
+                if was_free {
+                    self.dec_free_c2(b);
                 }
+                let mc = &mut self.c2_blocks[b as usize];
                 mc.ref_count += 1;
                 mc.pin_ref_count += 1;
-                c2_out.push(blk.c2_b);
+                c2_out.push(b);
             }
             if blk.swa_b1 > 0 {
                 let ms = &mut self.swa_blocks[blk.swa_b1 as usize];
@@ -1262,14 +1499,20 @@ impl PrefixBlockManager {
             if bid <= 0 {
                 continue;
             }
+            let is_ram = self.is_ram_c1_block(bid);
             let m = &mut self.c1_blocks[bid as usize];
             if m.ref_count > 0 {
                 m.ref_count -= 1;
                 if m.ref_count == 0 {
-                    self.free_c1_count += 1;
-                    if !m.in_free_queue {
-                        m.in_free_queue = true;
-                        self.c1_free.push_back(bid);
+                    let push = !m.in_free_queue;
+                    m.in_free_queue = true;
+                    self.inc_free_c1(bid);
+                    if push {
+                        if is_ram {
+                            self.c1_ram_free.push_back(bid);
+                        } else {
+                            self.c1_free.push_back(bid);
+                        }
                     }
                 }
             }
@@ -1278,14 +1521,20 @@ impl PrefixBlockManager {
             if bid <= 0 {
                 continue;
             }
+            let is_ram = self.is_ram_c2_block(bid);
             let m = &mut self.c2_blocks[bid as usize];
             if m.ref_count > 0 {
                 m.ref_count -= 1;
                 if m.ref_count == 0 {
-                    self.free_c2_count += 1;
-                    if !m.in_free_queue {
-                        m.in_free_queue = true;
-                        self.c2_free.push_back(bid);
+                    let push = !m.in_free_queue;
+                    m.in_free_queue = true;
+                    self.inc_free_c2(bid);
+                    if push {
+                        if is_ram {
+                            self.c2_ram_free.push_back(bid);
+                        } else {
+                            self.c2_free.push_back(bid);
+                        }
                     }
                 }
             }
@@ -1536,5 +1785,55 @@ mod tests {
         assert!(mgr.directory_entries("dsv41", DSV41_PROFILE_ID).is_empty());
         assert!(mgr.lookup_kdn_chunk(&cids[0]).is_none());
         mgr.free_sequence_blocks(&[], &held, &[]);
+    }
+
+    #[test]
+    fn active_ram_long_kv_spillover_and_force_mode_exact_accounting() {
+        // Normal spillover mode: 4 usable HBM C1 (ids 1..5) + 4 Active RAM C1 (ids 5..9)
+        let mut mgr = PrefixBlockManager::new_3pool_with_ram(5, 5, 4, 3, 2, false);
+        assert_eq!(mgr.usable_hbm_c1_blocks(), 4);
+        assert_eq!(mgr.usable_ram_c1_blocks(), 4);
+        assert_eq!(mgr.usable_c1_blocks(), 8);
+        assert_eq!(mgr.free_hbm_c1_blocks(), 4);
+        assert_eq!(mgr.free_ram_c1_blocks(), 4);
+
+        let mut hbm_ids = Vec::new();
+        for _ in 0..4 {
+            let b = mgr.alloc_c1_block().unwrap();
+            assert!(!mgr.is_ram_c1_block(b), "expected HBM block first, got {b}");
+            hbm_ids.push(b);
+        }
+        assert_eq!(mgr.free_hbm_c1_blocks(), 0);
+        assert_eq!(mgr.free_ram_c1_blocks(), 4);
+
+        // Next 4 allocations seamlessly spill over into Active RAM C1!
+        let mut ram_ids = Vec::new();
+        for _ in 0..4 {
+            let b = mgr.alloc_c1_block().unwrap();
+            assert!(mgr.is_ram_c1_block(b), "expected RAM overflow block, got {b}");
+            ram_ids.push(b);
+        }
+        assert_eq!(mgr.free_c1_blocks(), 0);
+        assert!(mgr.alloc_c1_block().is_err());
+
+        // Release both -> exact separate HBM & RAM free counts restored!
+        mgr.free_sequence_blocks(&[], &hbm_ids, &[]);
+        assert_eq!(mgr.free_hbm_c1_blocks(), 4);
+        assert_eq!(mgr.free_ram_c1_blocks(), 0);
+        mgr.free_sequence_blocks(&[], &ram_ids, &[]);
+        assert_eq!(mgr.free_hbm_c1_blocks(), 4);
+        assert_eq!(mgr.free_ram_c1_blocks(), 4);
+
+        // Force-RAM mode: prefers Active RAM blocks FIRST!
+        let mut fmgr = PrefixBlockManager::new_3pool_with_ram(5, 5, 4, 3, 2, true);
+        let b0 = fmgr.alloc_c1_block().unwrap();
+        let c0 = fmgr.alloc_c2_block().unwrap();
+        assert!(fmgr.is_ram_c1_block(b0));
+        assert!(fmgr.is_ram_c2_block(c0));
+        assert_eq!(fmgr.free_ram_c1_blocks(), 3);
+        assert_eq!(fmgr.free_hbm_c1_blocks(), 4);
+        fmgr.free_sequence_blocks(&[], &[b0], &[c0]);
+        assert_eq!(fmgr.free_ram_c1_blocks(), 4);
+        assert_eq!(fmgr.free_ram_c2_blocks(), 2);
     }
 }

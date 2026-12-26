@@ -12,6 +12,7 @@ use crate::kdn_bridge::{
     scatter_ascend_hbm_chunk, AscendChunkBlocks, AscendHbmIo,
 };
 use crate::kv_cache::{c2_source_slot, kv_source_slot, KvCachePool, KV_BLOCK_SIZE};
+use crate::ram_kv::{build_ram_gather_plan, RamLongKvPool, LONG_KV_ROW_BYTES};
 use lmkdn::adapters::PinnedStagingSlab;
 use crate::rope::RopeTables;
 use crate::safetensors::SafeTensorsStore;
@@ -392,6 +393,8 @@ fn prepare_dp_batch(
 /// Shared lock-step synchronization mailbox across all local NPU worker threads in the same Rust process.
 pub(crate) struct SharedSync {
     pub(crate) barrier_all: Barrier,
+    /// Per-local-DP TP synchronization barriers (used after `tp_rank == 0` writes Active Host RAM Long KV).
+    pub(crate) dp_tp_barriers: Vec<Arc<Barrier>>,
     /// Per-local-rank flag indicating whether an AclGraph capture is needed on this step.
     pub(crate) graph_capture_flags: Mutex<Vec<bool>>,
     /// One-time startup lock serializing CANN custom AICPU `.so` registration (`SMLA + QLI + QSLI`).
@@ -476,6 +479,10 @@ pub struct DeepSeekV41Engine {
     pub num_swa_blocks: usize,
     pub num_c1_blocks: usize,
     pub num_c2_blocks: usize,
+    /// Active Host RAM Long KV C1 block count per DP replica (Plan B sparse-gather).
+    pub num_ram_c1_blocks: usize,
+    /// Active Host RAM Long KV C2 block count per DP replica (Plan B sparse-gather).
+    pub num_ram_c2_blocks: usize,
     pub rope_max_pos: usize,
     pub max_seqs: usize,
     /// Loaded DeepSeek-V4.1 multimodal vision configuration when vision weights are active on Device 0.
@@ -721,8 +728,13 @@ impl DeepSeekV41Engine {
             done_state: Mutex::new((0, 0, (0..local_n).map(|_| None).collect())),
             done_cv: Condvar::new(),
         });
+        let local_dp_count = mode.local_dp_ranks(cluster.node_rank).len().max(1);
+        let dp_tp_barriers: Vec<Arc<Barrier>> = (0..local_dp_count)
+            .map(|_| Arc::new(Barrier::new(mode.tp_size())))
+            .collect();
         let sync = Arc::new(SharedSync {
             barrier_all: Barrier::new(local_n),
+            dp_tp_barriers,
             graph_capture_flags: Mutex::new(vec![false; local_n]),
             aicpu_init_lock: Mutex::new(()),
             logit_shards: Mutex::new(vec![None; local_n]),
@@ -750,11 +762,18 @@ impl DeepSeekV41Engine {
         let rope_max_pos = (target_max_len.min(MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE - 128) + 128)
             .max(131_072 + 128);
 
-        let phase1_done = Arc::new((Mutex::new(Vec::<Result<(usize, (usize, usize, usize))>>::new()), Condvar::new()));
-        let kv_plan_gate = Arc::new((Mutex::new(None::<Result<(usize, usize, usize)>>), Condvar::new()));
+        let phase1_done = Arc::new((
+            Mutex::new(Vec::<Result<(usize, (usize, usize, usize), (usize, usize))>>::new()),
+            Condvar::new(),
+        ));
+        let kv_plan_gate = Arc::new((
+            Mutex::new(None::<Result<(usize, usize, usize, usize, usize, Vec<Arc<RamLongKvPool>>)>>),
+            Condvar::new(),
+        ));
         let phase2_done = Arc::new((Mutex::new(Vec::<Result<(usize, usize, usize)>>::new()), Condvar::new()));
 
         let node_rank = cluster.node_rank;
+        let local_dp_ranks = mode.local_dp_ranks(node_rank);
         let mut workers = Vec::with_capacity(local_n);
         let ep_iter = ep_comms.into_iter();
         let tp_iter = tp_comms.into_iter();
@@ -763,6 +782,11 @@ impl DeepSeekV41Engine {
             ep_iter.zip(tp_iter).zip(dspark_ep_iter).enumerate()
         {
             let global_rank = mode.global_rank(node_rank, local_rank);
+            let dp_rank_for_worker = mode.dp_rank_of(global_rank);
+            let local_dp_idx = local_dp_ranks
+                .iter()
+                .position(|&d| d == dp_rank_for_worker)
+                .unwrap_or(0);
             let store_c = Arc::clone(&store);
             let cfg_c = Arc::clone(&cfg);
             let eng_c = Arc::clone(&engram_tables);
@@ -778,7 +802,7 @@ impl DeepSeekV41Engine {
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     pin_thread_to_numa_node(local_rank);
-                    let phase1_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, Option<VisionEncoder>, usize, (usize, usize, usize), f64, f64, f64, f64)> {
+                    let phase1_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, Option<VisionEncoder>, usize, (usize, usize, usize), (usize, usize), f64, f64, f64, f64)> {
                         let t_r0 = Instant::now();
                         // 512 MiB persistent workspace prevents mid-serving workspace reallocation
                         // during chunked prefill (which would otherwise invalidate all pre-captured AclGraphs!).
@@ -875,25 +899,27 @@ impl DeepSeekV41Engine {
                         }
                         let dt_hccl_warm = t_bar.elapsed().as_secs_f64();
                         let (free_b, _) = ctx.mem_info()?;
-                        let rec_blocks = KvCachePool::recommend_blocks(
-                            free_b,
-                            // Both 512 MiB workspaces + 1.5 GiB arena + 512 MiB graph_arena are already allocated;
-                            // pre-captured AclGraphs need ~480 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
-                            std::env::var("DSV41_RESERVE_HBM_MIB")
-                                .ok()
-                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                .map(|m| m * 1024 * 1024)
-                                .unwrap_or_else(|| if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 }),
-                            target_max_len,
-                            load_mtp,
-                        );
-                        Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm))
+                        let (rec_swa, rec_c1, rec_c2, rec_ram_c1, rec_ram_c2) =
+                            KvCachePool::recommend_blocks_with_ram(
+                                free_b,
+                                // Both 512 MiB workspaces + 1.5 GiB arena + 512 MiB graph_arena are already allocated;
+                                // pre-captured AclGraphs need ~480 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
+                                std::env::var("DSV41_RESERVE_HBM_MIB")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .map(|m| m * 1024 * 1024)
+                                    .unwrap_or_else(|| if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 }),
+                                target_max_len,
+                                load_mtp,
+                                local_dp_count,
+                            );
+                        Ok((ctx, weights, rope, vision_enc, free_b, (rec_swa, rec_c1, rec_c2), (rec_ram_c1, rec_ram_c2), dt_weights, dt_arena, dt_aicpu, dt_hccl_warm))
                     })();
 
                     let (mut ctx, weights, rope, vision_enc, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm) = match phase1_res {
-                        Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, dw, da, dai, dhw)) => {
+                        Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, rec_ram, dw, da, dai, dhw)) => {
                             let mut g = p1_c.0.lock().unwrap();
-                            g.push(Ok((free_b, rec_blocks)));
+                            g.push(Ok((free_b, rec_blocks, rec_ram)));
                             if g.len() == local_n {
                                 p1_c.1.notify_all();
                             }
@@ -909,25 +935,29 @@ impl DeepSeekV41Engine {
                         }
                     };
 
-                    // Wait for cluster-wide agreed 3-pool `(swa, c1, c2)` block counts
-                    let (agreed_swa, agreed_c1, agreed_c2) = {
+                    // Wait for cluster-wide agreed 3-pool `(swa, c1, c2)` + Active RAM `(ram_c1, ram_c2)` plan
+                    let (agreed_swa, agreed_c1, agreed_c2, agreed_ram_c1, agreed_ram_c2, ram_kv) = {
                         let mut g = kv_gate_c.0.lock().unwrap();
                         while g.is_none() {
                             g = kv_gate_c.1.wait(g).unwrap();
                         }
                         match g.as_ref().unwrap() {
-                            Ok(n) => *n,
+                            Ok((s, c1, c2, rc1, rc2, pools)) => {
+                                (*s, *c1, *c2, *rc1, *rc2, Arc::clone(&pools[local_dp_idx]))
+                            }
                             Err(_) => return,
                         }
                     };
 
                     let t_kv = Instant::now();
-                    let kv_res = KvCachePool::allocate(
+                    let kv_res = KvCachePool::allocate_with_ram(
                         &ctx,
                         &cfg_c.text_config,
                         agreed_swa,
                         agreed_c1,
                         agreed_c2,
+                        agreed_ram_c1,
+                        agreed_ram_c2,
                         max_seqs,
                         load_mtp,
                     );
@@ -937,7 +967,7 @@ impl DeepSeekV41Engine {
                                 tracing::info!(
                                     "Node {node_rank} NPU 0 (global_rank={global_rank}) init breakdown: \
                                      weights={dt_weights:.2}s arena={dt_arena:.2}s aicpu_reg={dt_aicpu:.2}s \
-                                     hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s (swa={agreed_swa}, c1={agreed_c1}, c2={agreed_c2}, rope_max_pos={rope_max_pos})",
+                                     hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s (swa={agreed_swa}, hbm_c1={agreed_c1}, hbm_c2={agreed_c2}, ram_c1={agreed_ram_c1}, ram_c2={agreed_ram_c2}, rope_max_pos={rope_max_pos})",
                                     t_kv.elapsed().as_secs_f64()
                                 );
                             }
@@ -969,6 +999,7 @@ impl DeepSeekV41Engine {
                     worker_loop(
                         local_rank,
                         global_rank,
+                        local_dp_idx,
                         &cfg_c,
                         mode,
                         &mut ctx,
@@ -976,6 +1007,7 @@ impl DeepSeekV41Engine {
                         &rope,
                         vision_enc.as_ref(),
                         &mut kv,
+                        &ram_kv,
                         &ep_comm,
                         &tp_comm,
                         dspark_ep_comm,
@@ -991,13 +1023,15 @@ impl DeepSeekV41Engine {
         let mut local_min_swa = usize::MAX;
         let mut local_min_c1 = usize::MAX;
         let mut local_min_c2 = usize::MAX;
+        let mut local_min_ram_c1 = usize::MAX;
+        let mut local_min_ram_c2 = usize::MAX;
         {
             let mut g = phase1_done.0.lock().unwrap();
             while g.len() < local_n {
                 g = phase1_done.1.wait(g).unwrap();
             }
             for r in g.drain(..) {
-                let (free_b, (rec_swa, rec_c1, rec_c2)) = match r {
+                let (free_b, (rec_swa, rec_c1, rec_c2), (rec_rc1, rec_rc2)) = match r {
                     Ok(v) => v,
                     Err(e) => {
                         let mut kg = kv_plan_gate.0.lock().unwrap();
@@ -1010,9 +1044,13 @@ impl DeepSeekV41Engine {
                 local_min_swa = local_min_swa.min(rec_swa);
                 local_min_c1 = local_min_c1.min(rec_c1);
                 local_min_c2 = local_min_c2.min(rec_c2);
+                local_min_ram_c1 = local_min_ram_c1.min(rec_rc1);
+                local_min_ram_c2 = local_min_ram_c2.min(rec_rc2);
             }
         }
         let local_min_blocks = (local_min_swa, local_min_c1, local_min_c2);
+        let agreed_ram_c2 = if local_min_ram_c2 == usize::MAX { 0 } else { local_min_ram_c2 };
+        let agreed_ram_c1 = agreed_ram_c2 * 2;
 
         // Negotiate cluster-wide uniform 3-pool KV plan across all nodes before Phase 2 KV allocation
         let kv_plan: Result<(usize, usize, usize)> = if let Some(ref mut master) = cluster_master {
@@ -1030,11 +1068,14 @@ impl DeepSeekV41Engine {
         };
 
         let agreed_blocks = match kv_plan {
-            Ok(n) => {
+            Ok((s, c1, c2)) => {
+                let dp_ram_pools: Vec<Arc<RamLongKvPool>> = (0..local_dp_count)
+                    .map(|_| Arc::new(RamLongKvPool::new(c1, agreed_ram_c1, c2, agreed_ram_c2)))
+                    .collect();
                 let mut kg = kv_plan_gate.0.lock().unwrap();
-                *kg = Some(Ok(n));
+                *kg = Some(Ok((s, c1, c2, agreed_ram_c1, agreed_ram_c2, dp_ram_pools)));
                 kv_plan_gate.1.notify_all();
-                n
+                (s, c1, c2)
             }
             Err(e) => {
                 let mut kg = kv_plan_gate.0.lock().unwrap();
@@ -1063,7 +1104,7 @@ impl DeepSeekV41Engine {
         drop(store);
         tracing::info!(
             "DeepSeekV41Engine ready in {:.2}s (node={}/{}, mode={}, retained {} zero-FD shard mmaps) \
-             | 3-Pool KV/DP: swa={} ({} SWA-tok), c1={} ({} tok), c2={} ({} tok) | cluster Long-KV={} tokens | rope_max_pos={}",
+             | 3-Pool KV/DP: swa={} ({} SWA-tok), hbm_c1={} ({} tok), hbm_c2={} ({} tok), active_ram_c1={} ({} tok) | cluster Active Long-KV={} tokens | rope_max_pos={}",
             t0.elapsed().as_secs_f64(),
             cluster.node_rank,
             cluster.nnodes,
@@ -1075,7 +1116,9 @@ impl DeepSeekV41Engine {
             num_c1_blocks * KV_BLOCK_SIZE,
             num_c2_blocks,
             num_c2_blocks * 2 * KV_BLOCK_SIZE,
-            num_kv_blocks * KV_BLOCK_SIZE * mode.dp_size(),
+            agreed_ram_c1,
+            agreed_ram_c1 * KV_BLOCK_SIZE,
+            (num_kv_blocks + agreed_ram_c1) * KV_BLOCK_SIZE * mode.dp_size(),
             rope_max_pos
         );
 
@@ -1091,6 +1134,8 @@ impl DeepSeekV41Engine {
             num_swa_blocks,
             num_c1_blocks,
             num_c2_blocks,
+            num_ram_c1_blocks: agreed_ram_c1,
+            num_ram_c2_blocks: agreed_ram_c2,
             rope_max_pos,
             max_seqs,
             vision_config,
@@ -1380,7 +1425,15 @@ impl DeepSeekV41Engine {
             dp_batches.len()
         );
         let tp_size = self.mode.tp_size();
-        let bucket = select_decode_bucket_raw(&dp_batches);
+        let any_ram_long_kv = self.num_ram_c1_blocks > 0
+            && dp_batches
+                .iter()
+                .any(|b| batch_uses_ram_long_kv(b, self.num_c1_blocks, self.num_c2_blocks));
+        let bucket = if any_ram_long_kv {
+            None
+        } else {
+            select_decode_bucket_raw(&dp_batches)
+        };
         let t_local_ep = dp_batches
             .iter()
             .map(|b| (b.token_ids.len() + tp_size - 1) / tp_size)
@@ -2470,10 +2523,151 @@ fn select_decode_bucket_raw(dp_batches: &[StepBatch]) -> Option<(usize, usize)> 
     Some((b_cap, q_len))
 }
 
+/// Returns `true` if any sequence in `batch` references an Active Host RAM Long KV block
+/// (`c1_bid >= num_hbm_c1` or `c2_bid >= num_hbm_c2`).
+#[inline]
+fn batch_uses_ram_long_kv(batch: &StepBatch, num_hbm_c1: usize, num_hbm_c2: usize) -> bool {
+    if batch.is_dummy {
+        return false;
+    }
+    let c1_lim = num_hbm_c1 as i32;
+    let c2_lim = num_hbm_c2 as i32;
+    batch
+        .c1_block_tables
+        .iter()
+        .any(|bt| bt.iter().any(|&b| b >= c1_lim))
+        || batch
+            .c2_block_tables
+            .iter()
+            .any(|bt| bt.iter().any(|&b| b >= c2_lim))
+}
+
+/// Reusable per-worker device + pinned staging buffers for Active Host RAM Sparse-Gather Long KV.
+/// Allocated lazily ONLY when a RAM-backed batch executes (0 bytes overhead on pure-HBM steps)
+/// and completely immune to per-layer `ctx.arena_reset_to(loop_mark)`!
+struct RamGatherWorkspace {
+    pinned_io: Option<PinnedBuf<u8>>,
+    scratch_kv_cap_blocks: usize,
+    scratch_kv: Option<Tensor>,
+    remapped_topk_cap_rows: usize,
+    remapped_topk: Option<Tensor>,
+    scratch_bt_cap_elems: usize,
+    scratch_bt: Option<Tensor>,
+    scratch_sl_cap_b: usize,
+    scratch_sl: Option<Tensor>,
+    scratch_res_cap_b: usize,
+    scratch_res: Option<Tensor>,
+    smla_meta_ram: Option<Tensor>,
+    topk_host: Vec<i32>,
+}
+
+impl RamGatherWorkspace {
+    fn new() -> Self {
+        Self {
+            pinned_io: None,
+            scratch_kv_cap_blocks: 0,
+            scratch_kv: None,
+            remapped_topk_cap_rows: 0,
+            remapped_topk: None,
+            scratch_bt_cap_elems: 0,
+            scratch_bt: None,
+            scratch_sl_cap_b: 0,
+            scratch_sl: None,
+            scratch_res_cap_b: 0,
+            scratch_res: None,
+            smla_meta_ram: None,
+            topk_host: Vec::new(),
+        }
+    }
+
+    fn ensure_pinned(&mut self, bytes: usize) -> Result<&mut PinnedBuf<u8>> {
+        let need = bytes.max(64 * 1024);
+        if self.pinned_io.as_ref().map(|b| b.len()).unwrap_or(0) < need {
+            let alloc_sz = need.next_power_of_two().max(need);
+            self.pinned_io = Some(PinnedBuf::alloc_uninit(alloc_sz)?);
+        }
+        Ok(self.pinned_io.as_mut().unwrap())
+    }
+
+    fn ensure_scratch_kv(&mut self, ctx: &DeviceCtx, n_blocks: usize) -> Result<Tensor> {
+        if self.scratch_kv_cap_blocks < n_blocks {
+            let cap = n_blocks.next_power_of_two().max(4);
+            self.scratch_kv = Some(Tensor::zeros(
+                ctx,
+                &[cap as i64, KV_BLOCK_SIZE as i64, 1, 512],
+                DType::BF16,
+            )?);
+            self.scratch_kv_cap_blocks = cap;
+        }
+        Ok(self
+            .scratch_kv
+            .as_ref()
+            .unwrap()
+            .slice_dim0(0, n_blocks as i64))
+    }
+
+    fn ensure_remapped_topk(&mut self, ctx: &DeviceCtx, t: usize, topk: usize) -> Result<Tensor> {
+        if self.remapped_topk_cap_rows < t {
+            let cap = t.next_power_of_two().max(16);
+            self.remapped_topk = Some(Tensor::zeros(
+                ctx,
+                &[cap as i64, 1, topk as i64],
+                DType::I32,
+            )?);
+            self.remapped_topk_cap_rows = cap;
+        }
+        Ok(self
+            .remapped_topk
+            .as_ref()
+            .unwrap()
+            .slice_dim0(0, t as i64))
+    }
+
+    fn ensure_scratch_bt(&mut self, ctx: &DeviceCtx, b: usize, cols: usize) -> Result<Tensor> {
+        let need = b * cols;
+        if self.scratch_bt_cap_elems < need {
+            let cap = need.next_power_of_two().max(256);
+            self.scratch_bt = Some(Tensor::zeros(ctx, &[cap as i64], DType::I32)?);
+            self.scratch_bt_cap_elems = cap;
+        }
+        Ok(self
+            .scratch_bt
+            .as_ref()
+            .unwrap()
+            .borrowed_view(&[b as i64, cols as i64]))
+    }
+
+    fn ensure_scratch_sl(&mut self, ctx: &DeviceCtx, b: usize) -> Result<Tensor> {
+        if self.scratch_sl_cap_b < b {
+            let cap = b.next_power_of_two().max(32);
+            self.scratch_sl = Some(Tensor::zeros(ctx, &[cap as i64], DType::I32)?);
+            self.scratch_sl_cap_b = cap;
+        }
+        Ok(self.scratch_sl.as_ref().unwrap().slice_dim0(0, b as i64))
+    }
+
+    fn ensure_scratch_res(&mut self, ctx: &DeviceCtx, b: usize) -> Result<Tensor> {
+        if self.scratch_res_cap_b < b {
+            let cap = b.next_power_of_two().max(32);
+            self.scratch_res = Some(Tensor::zeros(ctx, &[cap as i64], DType::I32)?);
+            self.scratch_res_cap_b = cap;
+        }
+        Ok(self.scratch_res.as_ref().unwrap().slice_dim0(0, b as i64))
+    }
+
+    fn ensure_smla_meta(&mut self, ctx: &DeviceCtx) -> Result<Tensor> {
+        if self.smla_meta_ram.is_none() {
+            self.smla_meta_ram = Some(Tensor::zeros(ctx, &[1024], DType::I32)?);
+        }
+        Ok(self.smla_meta_ram.as_ref().unwrap().borrowed_view(&[1024]))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     local_rank: usize,
     global_rank: usize,
+    local_dp_idx: usize,
     cfg: &ModelConfig,
     mode: ParallelPlan,
     ctx: &mut DeviceCtx,
@@ -2481,6 +2675,7 @@ fn worker_loop(
     rope: &RopeTables,
     vision_enc: Option<&VisionEncoder>,
     kv: &mut KvCachePool,
+    ram_kv: &RamLongKvPool,
     ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     dspark_ep_comm: &HcclHandle,
@@ -2493,6 +2688,7 @@ fn worker_loop(
     let mut dspark_mgr = DsparkGraphManager::new();
     let mut last_graph_buf_key: Option<(usize, usize)> = None;
     let mut kdn_pinned: Option<PinnedBuf<u8>> = None;
+    let mut ram_ws = RamGatherWorkspace::new();
     let mut last_gen = 0u64;
     loop {
         enum WorkItem {
@@ -2585,6 +2781,7 @@ fn worker_loop(
                     let r = gather_ascend_hbm_chunk(
                         ctx,
                         kv,
+                        ram_kv.is_enabled().then_some(ram_kv),
                         &mut kdn_pinned,
                         blocks,
                         include_swa,
@@ -2601,7 +2798,20 @@ fn worker_loop(
                 slab,
             } => {
                 if dp_rank == dp_idx {
-                    scatter_ascend_hbm_chunk(ctx, kv, &mut kdn_pinned, blocks, &slab)
+                    let write_ram = mode.tp_rank_of(global_rank) == 0;
+                    let r = scatter_ascend_hbm_chunk(
+                        ctx,
+                        kv,
+                        ram_kv.is_enabled().then_some(ram_kv),
+                        write_ram,
+                        &mut kdn_pinned,
+                        blocks,
+                        &slab,
+                    );
+                    if ram_kv.is_enabled() {
+                        sync.dp_tp_barriers[local_dp_idx].wait();
+                    }
+                    r
                 } else {
                     Ok(())
                 }
@@ -2647,6 +2857,7 @@ fn worker_loop(
                         run_rank_step_eager(
                             local_rank,
                             global_rank,
+                            local_dp_idx,
                             t_local_ep,
                             cfg,
                             mode,
@@ -2654,6 +2865,8 @@ fn worker_loop(
                             weights,
                             rope,
                             kv,
+                            ram_kv,
+                            &mut ram_ws,
                             ep_comm,
                             tp_comm,
                             pb,
@@ -2668,6 +2881,7 @@ fn worker_loop(
                     run_rank_step_eager(
                         local_rank,
                         global_rank,
+                        local_dp_idx,
                         t_local_ep,
                         cfg,
                         mode,
@@ -2675,6 +2889,8 @@ fn worker_loop(
                         weights,
                         rope,
                         kv,
+                        ram_kv,
+                        &mut ram_ws,
                         ep_comm,
                         tp_comm,
                         pb,
@@ -2885,7 +3101,10 @@ struct EagerC2Indices {
     carry_dst_dev: Option<Tensor>,
 }
 
-/// Execute C1 or C2 compression in eager prefill mode (ZERO host H2D inside 40-layer loop!).
+/// Execute C1 or C2 compression in eager prefill/RAM-decode mode.
+/// When a target block resides in Active Host RAM (`slot >= num_hbm_blocks * 128`), `index_k` and
+/// `index_k_scale` scatter directly to HBM while `tp_rank == 0` writes the BF16 `long_kv` rows
+/// into `ram_kv` followed by `dp_tp_barrier.wait()`.
 #[allow(clippy::too_many_arguments)]
 fn run_compressor_eager(
     ctx: &mut DeviceCtx,
@@ -2895,8 +3114,14 @@ fn run_compressor_eager(
     yarn_cos_q: &Tensor,   // [T, 1, 1, 64] F32
     yarn_sin_q: &Tensor,   // [T, 1, 1, 64] F32
     c1_slots_dev: &Tensor, // [T, 1] I32
+    c1_slots_host: &[i32],
     c2_idx: &EagerC2Indices,
+    c2_pairs_host: &[(bool, i32, i32, i32, i32)],
     kv: &mut KvCachePool,
+    ram_kv: &RamLongKvPool,
+    ram_ws: &mut RamGatherWorkspace,
+    tp_rank: usize,
+    dp_tp_barrier: &Barrier,
     eps: f64,
 ) -> Result<()> {
     let comp = layer.compressor.as_ref().unwrap();
@@ -2938,7 +3163,42 @@ fn run_compressor_eager(
 
         let mut lat_3d = latent.borrowed_view(&[t, 1, hd]);
         apply_partial_rope_inplace(ctx, &mut lat_3d, yarn_cos_q, yarn_sin_q, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c1_slots_dev, &latent)?;
+
+        let hbm_slot_lim = (kv.num_c1_blocks * KV_BLOCK_SIZE) as i32;
+        let any_ram = ram_kv.is_enabled() && c1_slots_host.iter().any(|&s| s >= hbm_slot_lim);
+        if !any_ram {
+            scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c1_slots_dev, &latent)?;
+        } else {
+            let masked: Vec<i32> = c1_slots_host
+                .iter()
+                .map(|&s| if s >= hbm_slot_lim { 0 } else { s })
+                .collect();
+            let masked_dev = ctx.arena_from_slice_async(&[t, 1], DType::I32, &masked)?;
+            scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], &masked_dev, &latent)?;
+            if tp_rank == 0 {
+                ctx.sync()?;
+                let nbytes = (t as usize) * LONG_KV_ROW_BYTES;
+                let pinned = ram_ws.ensure_pinned(nbytes)?;
+                latent.buf.copy_to_host(&mut pinned.as_mut_slice()[..nbytes])?;
+                let bytes = pinned.as_slice();
+                for (row_i, &slot) in c1_slots_host.iter().enumerate() {
+                    if slot >= hbm_slot_lim {
+                        let bid = slot / (KV_BLOCK_SIZE as i32);
+                        let row_in_blk = (slot % (KV_BLOCK_SIZE as i32)) as usize;
+                        let off = row_i * LONG_KV_ROW_BYTES;
+                        unsafe {
+                            ram_kv.write_row_bytes(
+                                src_slot,
+                                bid,
+                                row_in_blk,
+                                &bytes[off..off + LONG_KV_ROW_BYTES],
+                            );
+                        }
+                    }
+                }
+            }
+            dp_tp_barrier.wait();
+        }
         return Ok(());
     }
 
@@ -3036,7 +3296,41 @@ fn run_compressor_eager(
 
         let mut lat_3d = latent.borrowed_view(&[mp, 1, hd]);
         apply_partial_rope_inplace(ctx, &mut lat_3d, &src_cos_4d, &src_sin_4d, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], slots_dev, &latent)?;
+        let hbm_slot_lim = (kv.num_c2_blocks * KV_BLOCK_SIZE) as i32;
+        let any_ram = ram_kv.is_enabled() && c2_pairs_host.iter().any(|p| p.3 >= hbm_slot_lim);
+        if !any_ram {
+            scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], slots_dev, &latent)?;
+        } else {
+            let masked: Vec<i32> = c2_pairs_host
+                .iter()
+                .map(|p| if p.3 >= hbm_slot_lim { 0 } else { p.3 })
+                .collect();
+            let masked_dev = ctx.arena_from_slice_async(&[mp, 1], DType::I32, &masked)?;
+            scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], &masked_dev, &latent)?;
+            if tp_rank == 0 {
+                ctx.sync()?;
+                let nbytes = (mp as usize) * LONG_KV_ROW_BYTES;
+                let pinned = ram_ws.ensure_pinned(nbytes)?;
+                latent.buf.copy_to_host(&mut pinned.as_mut_slice()[..nbytes])?;
+                let bytes = pinned.as_slice();
+                for (row_i, &(_, _, _, slot, _)) in c2_pairs_host.iter().enumerate() {
+                    if slot >= hbm_slot_lim {
+                        let bid = slot / (KV_BLOCK_SIZE as i32);
+                        let row_in_blk = (slot % (KV_BLOCK_SIZE as i32)) as usize;
+                        let off = row_i * LONG_KV_ROW_BYTES;
+                        unsafe {
+                            ram_kv.write_row_bytes(
+                                src_slot,
+                                bid,
+                                row_in_blk,
+                                &bytes[off..off + LONG_KV_ROW_BYTES],
+                            );
+                        }
+                    }
+                }
+            }
+            dp_tp_barrier.wait();
+        }
     }
 
     if c2_idx.m_carry > 0 {
@@ -6214,6 +6508,7 @@ fn run_rank_decode_graphed(
 fn run_rank_step_eager(
     local_rank: usize,
     global_rank: usize,
+    local_dp_idx: usize,
     t_local_ep: usize,
     cfg: &ModelConfig,
     mode: ParallelPlan,
@@ -6221,6 +6516,8 @@ fn run_rank_step_eager(
     weights: &RankWeights,
     rope: &RopeTables,
     kv: &mut KvCachePool,
+    ram_kv: &RamLongKvPool,
+    ram_ws: &mut RamGatherWorkspace,
     ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     pb: &PreparedDpBatch,
@@ -6372,7 +6669,7 @@ fn run_rank_step_eager(
     let mut yarn_neg_sin = ctx.arena_alloc(&[t, 1, 1, 64], DType::F32)?;
     ops::neg(ctx, &yarn_sin, &mut yarn_neg_sin)?;
 
-    // Precompute SparseFlashMla metadata buffers ONCE per step
+    // Precompute SparseFlashMla metadata buffers ONCE per step (`24 cores * 9 = 216` i32s used -> `1024` has 4.7x headroom)
     let mut smla_meta_swa = ctx.arena_zeros(&[1024], DType::I32)?;
     ops::sparse_flash_mla_metadata(
         ctx,
@@ -6637,6 +6934,23 @@ fn run_rank_step_eager(
 
     let loop_mark = ctx.arena_mark();
     let mut x_norm_ready = false;
+    let batch_has_ram_c1 = ram_kv.is_enabled()
+        && !pb.batch.is_dummy
+        && pb
+            .batch
+            .c1_block_tables
+            .iter()
+            .any(|bt| bt.iter().any(|&bid| bid >= kv.num_c1_blocks as i32));
+    let batch_has_ram_c2 = ram_kv.is_enabled()
+        && !pb.batch.is_dummy
+        && pb
+            .batch
+            .c2_block_tables
+            .iter()
+            .any(|bt| bt.iter().any(|&bid| bid >= kv.num_c2_blocks as i32));
+    // Cached sparse-gather state reused across consecutive layers sharing the same `(src_slot, shared_topk_idx)`.
+    // `Some((src_slot, total_unique, total_scratch_blocks, max_seq_scratch_blocks))` when valid.
+    let mut cached_ram_gather: Option<(usize, usize, usize, usize)> = None;
 
     // 2. Run all 40 DeepSeek-V4.1-Flash layers
     for (layer_idx, layer) in weights.layers.iter().enumerate() {
@@ -6758,8 +7072,14 @@ fn run_rank_step_eager(
                 &yarn_cos,
                 &yarn_sin,
                 &c1_slots_dev,
+                &pb.c1_flat_slots,
                 &c2_idx,
+                &pb.c2_pairs,
                 kv,
+                ram_kv,
+                ram_ws,
+                tp_rank,
+                &sync.dp_tp_barriers[local_dp_idx],
                 eps,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} compressor"))?;
@@ -6771,6 +7091,7 @@ fn run_rank_step_eager(
             None
         } else {
             if role.is_index_source {
+                cached_ram_gather = None;
                 if role.compress_ratio == 2 {
                     if let Some(ref sc2) = short_c2_dev {
                         ops::inplace_copy_acl(ctx, &shared_topk_idx.to_acl()?, &sc2.to_acl()?)?;
@@ -6956,33 +7277,280 @@ fn run_rank_step_eager(
 
         let smla_res = if let Some(cmp_idx) = active_cmp_indices {
             let src_slot = kv_source_slot(role.kv_source_layer.unwrap()).unwrap();
-            let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
-                (&c2_bt_dev, &c2_seq_lens_dev, Some(&c2_residual_dev), &smla_meta_c2)
+            let use_ram_sparse_gather = if role.compress_ratio == 2 {
+                batch_has_ram_c2
             } else {
-                (&c1_bt_dev, &swa_seq_lens_dev, None, &smla_meta_c1)
+                batch_has_ram_c1
             };
-            ops::sparse_flash_mla(
-                ctx,
-                &q_3d,
-                &kv.swa_kv[layer_idx],
-                Some(&kv.long_kv[src_slot]),
-                Some(cmp_idx),
-                &swa_bt_dev,
-                Some(cmp_bt),
-                &cu_seqlens_q_dev,
-                &swa_seq_lens_dev,
-                Some(cmp_sl),
-                cmp_res_opt,
-                &layer.attn_sink,
-                meta_t,
-                softmax_scale,
-                role.compress_ratio as i64,
-                4,
-                3,
-                127,
-                0,
-                &mut attn_out,
-            )
+            if use_ram_sparse_gather {
+                let (total_unique, total_scratch_blocks, max_seq_scratch_blocks) =
+                    if let Some((_cs, tu, tsb, msb)) =
+                        cached_ram_gather.filter(|&(cs, _, _, _)| cs == src_slot)
+                    {
+                        (tu, tsb, msb)
+                    } else {
+                        let topk_n = tc.index_topk;
+                        let need_i32 = (t as usize) * topk_n;
+                        if ram_ws.topk_host.len() != need_i32 {
+                            ram_ws.topk_host.resize(need_i32, -1);
+                        }
+                        ctx.sync()?;
+                        cmp_idx.buf.copy_to_host(&mut ram_ws.topk_host)?;
+                        let (bt_ref, orig_sl_ref, orig_res_ref, num_hbm_b) =
+                            if role.compress_ratio == 2 {
+                                (
+                                    &pb.batch.c2_block_tables,
+                                    pb.c2_seq_lens.as_slice(),
+                                    pb.c2_residual.as_slice(),
+                                    kv.num_c2_blocks,
+                                )
+                            } else if pb.batch.c1_block_tables.len() == pb.b {
+                                (
+                                    &pb.batch.c1_block_tables,
+                                    pb.batch.seq_lens.as_slice(),
+                                    &[][..],
+                                    kv.num_c1_blocks,
+                                )
+                            } else {
+                                (
+                                    &pb.batch.swa_block_tables,
+                                    pb.batch.seq_lens.as_slice(),
+                                    &[][..],
+                                    kv.num_c1_blocks,
+                                )
+                            };
+                        let plan = build_ram_gather_plan(
+                            &ram_ws.topk_host,
+                            topk_n,
+                            &pb.batch.cu_seqlens_q,
+                            &pb.batch.positions,
+                            orig_sl_ref,
+                            orig_res_ref,
+                            bt_ref,
+                            role.compress_ratio,
+                            num_hbm_b,
+                        );
+                        if plan.total_unique > 0 {
+                            let scratch_kv =
+                                ram_ws.ensure_scratch_kv(ctx, plan.total_scratch_blocks)?;
+                            let mut scratch_flat = scratch_kv.borrowed_view(&[
+                                (plan.total_scratch_blocks * KV_BLOCK_SIZE) as i64,
+                                head_dim,
+                            ]);
+                            let n_ram = plan.ram_coords.len();
+                            let n_hbm = plan.hbm_flat_rows.len();
+                            if n_ram > 0 {
+                                let nbytes = n_ram * LONG_KV_ROW_BYTES;
+                                let pinned = ram_ws.ensure_pinned(nbytes)?;
+                                ram_kv.gather_rows_into_bytes(
+                                    src_slot,
+                                    &plan.ram_coords,
+                                    &mut pinned.as_mut_slice()[..nbytes],
+                                );
+                                if plan.ram_dst_contiguous {
+                                    // Zero-scatter fast path (pure-RAM single-seq or contiguous block 0!)
+                                    scratch_flat
+                                        .slice_dim0(0, n_ram as i64)
+                                        .buf
+                                        .copy_from_host_async(
+                                            &pinned.as_slice()[..nbytes],
+                                            ctx.stream,
+                                        )?;
+                                } else {
+                                    let ram_stage = ctx.arena_alloc(&[n_ram as i64, head_dim], DType::BF16)?;
+                                    ram_stage.buf.copy_from_host_async(
+                                        &pinned.as_slice()[..nbytes],
+                                        ctx.stream,
+                                    )?;
+                                    let dst_ids_dev = ctx.arena_from_slice_async(
+                                        &[n_ram as i64, 1],
+                                        DType::I32,
+                                        &plan.ram_dst_rows,
+                                    )?;
+                                    ops::scatter_nd_update(
+                                        ctx,
+                                        &mut scratch_flat,
+                                        &dst_ids_dev,
+                                        &ram_stage,
+                                    )?;
+                                }
+                            }
+                            if n_hbm > 0 {
+                                let hbm_ids_dev = ctx.arena_from_slice_async(
+                                    &[n_hbm as i64],
+                                    DType::I32,
+                                    &plan.hbm_flat_rows,
+                                )?;
+                                let flat_hbm_kv = kv.long_kv[src_slot].borrowed_view(&[
+                                    (num_hbm_b * KV_BLOCK_SIZE) as i64,
+                                    head_dim,
+                                ]);
+                                let mut hbm_gathered =
+                                    ctx.arena_alloc(&[n_hbm as i64, head_dim], DType::BF16)?;
+                                ops::index_select(
+                                    ctx,
+                                    &flat_hbm_kv,
+                                    0,
+                                    &hbm_ids_dev,
+                                    &mut hbm_gathered,
+                                )?;
+                                let dst_ids_dev = ctx.arena_from_slice_async(
+                                    &[n_hbm as i64, 1],
+                                    DType::I32,
+                                    &plan.hbm_dst_rows,
+                                )?;
+                                ops::scatter_nd_update(
+                                    ctx,
+                                    &mut scratch_flat,
+                                    &dst_ids_dev,
+                                    &hbm_gathered,
+                                )?;
+                            }
+                            let remapped_dev = ram_ws.ensure_remapped_topk(ctx, t as usize, topk_n)?;
+                            remapped_dev.buf.copy_from_host(&plan.remapped_topk)?;
+
+                            let scratch_bt = ram_ws.ensure_scratch_bt(
+                                ctx,
+                                pb.b,
+                                plan.max_seq_scratch_blocks,
+                            )?;
+                            scratch_bt.buf.copy_from_host(&plan.scratch_bt_rect)?;
+
+                            let sl_vec: Vec<i32> =
+                                plan.seq_scratch_lens.iter().map(|&v| v.max(1)).collect();
+                            let scratch_sl = ram_ws.ensure_scratch_sl(ctx, pb.b)?;
+                            scratch_sl.buf.copy_from_host(&sl_vec)?;
+
+                            let scratch_res = if role.compress_ratio == 2 {
+                                let r_dev = ram_ws.ensure_scratch_res(ctx, pb.b)?;
+                                r_dev.buf.copy_from_host(&plan.scratch_cmp_residual)?;
+                                Some(r_dev)
+                            } else {
+                                None
+                            };
+                            let mut smla_meta_ram = ram_ws.ensure_smla_meta(ctx)?;
+                            ops::zero_tensor(ctx, &mut smla_meta_ram)?;
+                            ops::sparse_flash_mla_metadata(
+                                ctx,
+                                &cu_seqlens_q_dev,
+                                &swa_seq_lens_dev,
+                                Some(&scratch_sl),
+                                scratch_res.as_ref(),
+                                n_local_heads,
+                                head_dim,
+                                b,
+                                pb.max_q_len,
+                                pb.max_swa_seq_len,
+                                (plan.max_seq_unique.max(1)) as i64,
+                                tc.index_topk as i64,
+                                role.compress_ratio as i64,
+                                4,
+                                3,
+                                127,
+                                0,
+                                true,
+                                &mut smla_meta_ram,
+                            )?;
+                        }
+                        cached_ram_gather = Some((
+                            src_slot,
+                            plan.total_unique,
+                            plan.total_scratch_blocks,
+                            plan.max_seq_scratch_blocks,
+                        ));
+                        (
+                            plan.total_unique,
+                            plan.total_scratch_blocks,
+                            plan.max_seq_scratch_blocks,
+                        )
+                    };
+
+                if total_unique == 0 {
+                    ops::sparse_flash_mla(
+                        ctx,
+                        &q_3d,
+                        &kv.swa_kv[layer_idx],
+                        None,
+                        None,
+                        &swa_bt_dev,
+                        None,
+                        &cu_seqlens_q_dev,
+                        &swa_seq_lens_dev,
+                        None,
+                        None,
+                        &layer.attn_sink,
+                        &smla_meta_swa,
+                        softmax_scale,
+                        0,
+                        4,
+                        0,
+                        127,
+                        0,
+                        &mut attn_out,
+                    )
+                } else {
+                    let scratch_kv = ram_ws.ensure_scratch_kv(ctx, total_scratch_blocks)?;
+                    let remapped_dev = ram_ws.ensure_remapped_topk(ctx, t as usize, tc.index_topk)?;
+                    let scratch_bt = ram_ws.ensure_scratch_bt(ctx, pb.b, max_seq_scratch_blocks)?;
+                    let scratch_sl = ram_ws.ensure_scratch_sl(ctx, pb.b)?;
+                    let scratch_res = if role.compress_ratio == 2 {
+                        Some(ram_ws.ensure_scratch_res(ctx, pb.b)?)
+                    } else {
+                        None
+                    };
+                    let smla_meta_ram = ram_ws.ensure_smla_meta(ctx)?;
+                    ops::sparse_flash_mla(
+                        ctx,
+                        &q_3d,
+                        &kv.swa_kv[layer_idx],
+                        Some(&scratch_kv),
+                        Some(&remapped_dev),
+                        &swa_bt_dev,
+                        Some(&scratch_bt),
+                        &cu_seqlens_q_dev,
+                        &swa_seq_lens_dev,
+                        Some(&scratch_sl),
+                        scratch_res.as_ref(),
+                        &layer.attn_sink,
+                        &smla_meta_ram,
+                        softmax_scale,
+                        role.compress_ratio as i64,
+                        4,
+                        3,
+                        127,
+                        0,
+                        &mut attn_out,
+                    )
+                }
+            } else {
+                let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
+                    (&c2_bt_dev, &c2_seq_lens_dev, Some(&c2_residual_dev), &smla_meta_c2)
+                } else {
+                    (&c1_bt_dev, &swa_seq_lens_dev, None, &smla_meta_c1)
+                };
+                ops::sparse_flash_mla(
+                    ctx,
+                    &q_3d,
+                    &kv.swa_kv[layer_idx],
+                    Some(&kv.long_kv[src_slot]),
+                    Some(cmp_idx),
+                    &swa_bt_dev,
+                    Some(cmp_bt),
+                    &cu_seqlens_q_dev,
+                    &swa_seq_lens_dev,
+                    Some(cmp_sl),
+                    cmp_res_opt,
+                    &layer.attn_sink,
+                    meta_t,
+                    softmax_scale,
+                    role.compress_ratio as i64,
+                    4,
+                    3,
+                    127,
+                    0,
+                    &mut attn_out,
+                )
+            }
         } else {
             ops::sparse_flash_mla(
                 ctx,

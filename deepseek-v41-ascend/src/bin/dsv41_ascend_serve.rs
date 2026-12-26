@@ -5,6 +5,7 @@ use deepseek_v41_ascend::kv_cache::KV_BLOCK_SIZE;
 use deepseek_v41_ascend::model::DeepSeekV41Engine;
 use deepseek_v41_ascend::scheduler::ContinuousScheduler;
 use deepseek_v41_ascend::server::{build_router, ServerState};
+use deepseek_v41_ascend::tiered_kv::{LocalTieredKvCache, LocalTieredKvConfig};
 use deepseek_v41_ascend::vision::VisionCache;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,7 +39,9 @@ async fn main() -> Result<()> {
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().parse())
         .transpose()?;
-    let l2_ram_gb: usize = env_or("DSV41_L2_RAM_GB", "1024").parse()?;
+    let tiered_cfg = LocalTieredKvConfig::from_env()?;
+    let l2_ram_gb = tiered_cfg.l2_ram_max_bytes / (1024 * 1024 * 1024);
+    let tiered_kv = Arc::new(LocalTieredKvCache::open(tiered_cfg.clone())?);
     let load_mtp = env_or("DSV41_LOAD_MTP", "1") != "0";
     let max_spec_k: usize = if load_mtp {
         env_or("DSV41_SPEC_K", "5").parse()?
@@ -110,8 +113,10 @@ async fn main() -> Result<()> {
             engine.warmup_dspark_graphs(&pairs)?;
         }
     }
-    let physical_c1_max = engine.num_c1_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
-    let physical_c2_max = engine.num_c2_blocks.saturating_sub(1) * 2 * KV_BLOCK_SIZE;
+    let physical_c1_max =
+        (engine.num_c1_blocks.saturating_sub(1) + engine.num_ram_c1_blocks) * KV_BLOCK_SIZE;
+    let physical_c2_max =
+        (engine.num_c2_blocks.saturating_sub(1) + engine.num_ram_c2_blocks) * 2 * KV_BLOCK_SIZE;
     let physical_max_len = physical_c1_max.min(physical_c2_max);
     let model_cfg_max_len = engine.cfg.effective_max_position_embeddings();
     let rope_safe_max_len = engine.rope_max_pos.saturating_sub(KV_BLOCK_SIZE);
@@ -124,6 +129,8 @@ async fn main() -> Result<()> {
     let num_swa_blocks = engine.num_swa_blocks;
     let num_c1_blocks = engine.num_c1_blocks;
     let num_c2_blocks = engine.num_c2_blocks;
+    let num_ram_c1_blocks = engine.num_ram_c1_blocks;
+    let num_ram_c2_blocks = engine.num_ram_c2_blocks;
     let kdn_profile_id = engine.cfg.kdn_profile_id();
     let node_id = std::env::var("DSV41_NODE_ID")
         .ok()
@@ -150,6 +157,8 @@ async fn main() -> Result<()> {
         num_swa_blocks,
         num_c1_blocks,
         num_c2_blocks,
+        num_ram_c1_blocks,
+        num_ram_c2_blocks,
         load_mtp,
         kdn_profile_id: kdn_profile_id.clone(),
         template,
@@ -158,18 +167,17 @@ async fn main() -> Result<()> {
         oasp_ctxs: tokio::sync::RwLock::new(Default::default()),
         vision_config,
         vision_cache: std::sync::Mutex::new(VisionCache::new(256)),
-        l2_ram_kv: Arc::new(lmkdn::store::MemoryKvStore::new(
-            l2_ram_gb.saturating_mul(1024 * 1024 * 1024),
-        )),
-        l2_ram_spills: std::sync::atomic::AtomicU64::new(0),
-        l2_ram_restores: std::sync::atomic::AtomicU64::new(0),
-        l2_ram_restored_chunks: std::sync::atomic::AtomicU64::new(0),
+        tiered_kv: Arc::clone(&tiered_kv),
+        auto_spill_sem: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
-        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, l2_ram_gb={l2_ram_gb}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,reprioritize,kv/stats,kv/directory,kv/export,kv/import,kv/l2_spill,kv/l2_restore}}, /metrics)"
+        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, l2_ram_gb={l2_ram_gb}, l3_ssd_dir={:?}, l3_hydrated={}, auto_spill={}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,reprioritize,kv/stats,kv/directory,kv/export,kv/import,kv/l2_spill,kv/l2_restore,kv/l3_spill,kv/l3_restore,kv/l3_flush}}, /metrics)",
+        tiered_cfg.l3_ssd_dir,
+        tiered_kv.hydrated_on_startup(),
+        tiered_cfg.auto_spill
     );
     axum::serve(listener, app).await?;
     Ok(())

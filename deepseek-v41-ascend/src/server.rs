@@ -1,16 +1,17 @@
 use crate::chat::{thinking_of, ChatRequest, Template, Tokens};
 use crate::config::ParallelPlan;
-use crate::kdn_bridge::{base64_decode, base64_encode, parse_transfer_policy};
+use crate::kdn_bridge::parse_transfer_policy;
 use crate::kv_cache::KV_BLOCK_SIZE;
 use crate::scheduler::{
     ContinuousScheduler, GenerateRequest, KdnExportRequest, KdnImportRequest, SamplingParams,
     StreamEvent,
 };
+use crate::tiered_kv::{encode_dsv41_chunk_bf16_lossless, LocalTieredKvCache};
 use lmkdn::addressing::{ChunkId, KvDirectorySnapshot, PrefixChainHasher};
-use lmkdn::codec::KdnChunkFrame;
 use lmkdn::dsv41::DSV41_DEFAULT_BLOCK_TOKENS;
-use lmkdn::store::{KvObjectStore, MemoryKvStore};
-use std::sync::atomic::{AtomicU64, Ordering};
+use lmkdn::store::KvTier;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use crate::tools::{parse_dsv41_tool_calls, ToolCallStreamFilter};
 use crate::vision::{
     expand_image_tokens, load_image_bytes, preprocess_image_bytes, sha256_bytes, CachedImage,
@@ -23,7 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,6 +89,8 @@ pub struct ServerState {
     pub num_swa_blocks: usize,
     pub num_c1_blocks: usize,
     pub num_c2_blocks: usize,
+    pub num_ram_c1_blocks: usize,
+    pub num_ram_c2_blocks: usize,
     pub load_mtp: bool,
     pub kdn_profile_id: String,
     pub template: Template,
@@ -97,11 +99,10 @@ pub struct ServerState {
     pub oasp_ctxs: RwLock<OaspEngineCtxStore>,
     pub vision_config: Option<VisionConfig>,
     pub vision_cache: std::sync::Mutex<VisionCache>,
-    /// In-process LMKDN L1.5/L2 Host RAM KV cache pool (backed by 1.5 TiB host RAM).
-    pub l2_ram_kv: Arc<MemoryKvStore>,
-    pub l2_ram_spills: AtomicU64,
-    pub l2_ram_restores: AtomicU64,
-    pub l2_ram_restored_chunks: AtomicU64,
+    /// LMKDN-compatible L2 Host RAM (`L15HostRam`) + L3 NVMe SSD (`L2LocalNvme`) lossless KV store.
+    pub tiered_kv: Arc<LocalTieredKvCache>,
+    /// Serializes background auto-spill tasks so DMA/disk I/O never contends with active inference.
+    pub auto_spill_sem: Arc<tokio::sync::Semaphore>,
 }
 
 fn parse_schedule_priority(body: &Value) -> (u8, Option<String>) {
@@ -165,6 +166,9 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/oasp/kv/import", post(oasp_kv_import))
         .route("/v1/oasp/kv/l2_spill", post(oasp_kv_l2_spill))
         .route("/v1/oasp/kv/l2_restore", post(oasp_kv_l2_restore))
+        .route("/v1/oasp/kv/l3_spill", post(oasp_kv_l3_spill))
+        .route("/v1/oasp/kv/l3_restore", post(oasp_kv_l3_restore))
+        .route("/v1/oasp/kv/l3_flush", post(oasp_kv_l3_flush))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
@@ -215,7 +219,7 @@ pub fn build_health_payload(
 }
 
 async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    Json(build_health_payload(
+    let mut v = build_health_payload(
         &st.model_name,
         st.mode,
         st.max_model_len,
@@ -226,7 +230,21 @@ async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
         st.load_mtp,
         st.vision_config.is_some(),
         &st.kdn_profile_id,
-    ))
+    );
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("num_ram_c1_blocks_per_dp".into(), json!(st.num_ram_c1_blocks));
+        obj.insert("num_ram_c2_blocks_per_dp".into(), json!(st.num_ram_c2_blocks));
+        obj.insert(
+            "active_ram_cluster_kv_tokens".into(),
+            json!(st.num_ram_c1_blocks * KV_BLOCK_SIZE * st.mode.dp_size()),
+        );
+        obj.insert("l3_ssd_enabled".into(), json!(st.tiered_kv.ssd_enabled()));
+        obj.insert(
+            "l3_ssd_hydrated_chunks".into(),
+            json!(st.tiered_kv.hydrated_on_startup()),
+        );
+    }
+    Json(v)
 }
 
 async fn list_models(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -531,6 +549,17 @@ async fn chat_completions(
         .unwrap_or(false);
 
     let (priority, task_id) = parse_schedule_priority(&body);
+    let base_cache_key = prepared.cache_key_owned();
+    let restored_dp = try_restore_from_tiered_kv(
+        &st,
+        "chat_auto",
+        &base_cache_key,
+        None,
+        None,
+        false,
+    )
+    .await
+    .map(|r| r.dp_idx);
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.scheduler.submit(GenerateRequest {
         prompt_ids: prepared.prompt_ids,
@@ -540,7 +569,7 @@ async fn chat_completions(
         sampling: sampling.clone(),
         tx,
         warm_only: false,
-        preferred_dp: None,
+        preferred_dp: restored_dp,
         pin_ctx_id: None,
         pin_ttl_ms: None,
         unpin_ctx_id: None,
@@ -558,6 +587,8 @@ async fn chat_completions(
 
     if stream_req {
         let stream = async_stream_sse(
+            Arc::clone(&st),
+            base_cache_key,
             rx,
             req_id,
             created,
@@ -576,6 +607,8 @@ async fn chat_completions(
         let mut completion_tokens = 0usize;
         let mut reasoning_tokens = 0usize;
         let mut cached_tokens = 0usize;
+        let mut done_dp_idx = restored_dp.unwrap_or(0);
+        let mut gen_ids: Vec<i32> = Vec::new();
         let mut lp_steps = Vec::new();
 
         while let Some(ev) = rx.recv().await {
@@ -586,6 +619,9 @@ async fn chat_completions(
                     content_delta,
                     top_logprobs,
                 } => {
+                    if token_id >= 0 {
+                        gen_ids.push(token_id);
+                    }
                     reasoning.push_str(&reasoning_delta);
                     content.push_str(&content_delta);
                     if let Some(tops) = top_logprobs {
@@ -620,13 +656,14 @@ async fn chat_completions(
                     completion_tokens: ct,
                     reasoning_tokens: rt,
                     cached_prompt_tokens: cp,
-                    ..
+                    dp_idx,
                 } => {
                     finish_reason = fr;
                     prompt_tokens = pt;
                     completion_tokens = ct;
                     reasoning_tokens = rt;
                     cached_tokens = cp;
+                    done_dp_idx = dp_idx;
                     break;
                 }
                 StreamEvent::Error(e) => {
@@ -638,6 +675,10 @@ async fn chat_completions(
                 }
             }
         }
+
+        let mut spill_ids = base_cache_key;
+        spill_ids.extend_from_slice(&gen_ids);
+        spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, done_dp_idx);
 
         let (visible_content, tool_calls) = if has_tools {
             parse_dsv41_tool_calls(&content)
@@ -691,7 +732,10 @@ async fn chat_completions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn async_stream_sse(
+    st: Arc<ServerState>,
+    base_cache_key: Vec<i32>,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: String,
     created: u64,
@@ -704,6 +748,7 @@ fn async_stream_sse(
         let mut rx = rx;
         let mut first = true;
         let mut tc_filter = ToolCallStreamFilter::default();
+        let mut gen_ids: Vec<i32> = Vec::new();
 
         loop {
             let ev = tokio::select! {
@@ -716,10 +761,14 @@ fn async_stream_sse(
             };
             match ev {
                 StreamEvent::Token {
+                    token_id,
                     reasoning_delta,
                     content_delta,
                     ..
                 } => {
+                    if token_id >= 0 {
+                        gen_ids.push(token_id);
+                    }
                     let visible = if has_tools {
                         tc_filter.push(&content_delta)
                     } else {
@@ -760,8 +809,11 @@ fn async_stream_sse(
                     completion_tokens,
                     reasoning_tokens,
                     cached_prompt_tokens,
-                    ..
+                    dp_idx,
                 } => {
+                    let mut spill_ids = base_cache_key;
+                    spill_ids.extend_from_slice(&gen_ids);
+                    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx);
                     if has_tools {
                         let (tail, calls) = tc_filter.finish();
                         if !tail.is_empty() {
@@ -869,7 +921,7 @@ fn async_stream_sse(
 async fn oasp_kv_stats(State(st): State<Arc<ServerState>>) -> Json<Value> {
     let replicas = st.scheduler.kv_stats().await;
     let stored_contexts = st.oasp_ctxs.read().await.entries.len();
-    let l2 = st.l2_ram_kv.stats();
+    let (l2_ram_kv, l3_ssd_kv) = st.tiered_kv.stats_json();
     Json(json!({
         "engine": "ominix-ascend-rust",
         "oasp_native": true,
@@ -880,14 +932,8 @@ async fn oasp_kv_stats(State(st): State<Arc<ServerState>>) -> Json<Value> {
         "kdn_profile_id": st.kdn_profile_id,
         "stored_contexts": stored_contexts,
         "replicas": replicas,
-        "l2_ram_kv": {
-            "max_bytes": st.l2_ram_kv.max_bytes(),
-            "stored_chunks": l2.objects,
-            "stored_bytes": l2.total_bytes,
-            "spills": st.l2_ram_spills.load(Ordering::Relaxed),
-            "restores": st.l2_ram_restores.load(Ordering::Relaxed),
-            "restored_chunks": st.l2_ram_restored_chunks.load(Ordering::Relaxed),
-        },
+        "l2_ram_kv": l2_ram_kv,
+        "l3_ssd_kv": l3_ssd_kv,
         "reprioritize_total": st.scheduler.metrics.oasp_reprioritize_total.load(Ordering::Relaxed),
     }))
 }
@@ -921,11 +967,125 @@ async fn oasp_reprioritize(
     .into_response()
 }
 
-/// Spill resident Ascend HBM KV chunks -> in-process 1.5 TiB Host RAM LMKDN L2 store (`MemoryKvStore`),
-/// optionally unpinning from HBM so multimodal engines (e.g. MiniMax-H3) or active sessions can use HBM!
-async fn oasp_kv_l2_spill(
-    State(st): State<Arc<ServerState>>,
-    Json(body): Json<Value>,
+/// Spill resident Ascend HBM KV chunks -> lossless `LMKDN001` (`WireDType::Bf16`) frames in
+/// L2 Host RAM (`L15HostRam`) + L3 NVMe SSD (`L2LocalNvme`), optionally flushing directly to SSD
+/// and/or unpinning from HBM.
+async fn perform_tiered_spill(
+    st: &Arc<ServerState>,
+    prompt_tokens: Vec<i32>,
+    preferred_dp: Option<usize>,
+    demote_to_ssd_only: bool,
+    is_auto: bool,
+) -> Result<(usize, usize, usize, usize, Vec<String>), String> {
+    let hasher = PrefixChainHasher::new(
+        &st.model_name,
+        &st.kdn_profile_id,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+    )
+    .map_err(|e| format!("{e}"))?;
+    let cids = hasher.hash_all_full_blocks(&prompt_tokens);
+    if cids.is_empty() {
+        return Ok((preferred_dp.unwrap_or(0), 0, 0, 0, Vec::new()));
+    }
+
+    // Skip chunks already stored in RAM/SSD; ALWAYS refresh the final chunk if it lacks `SwaWindow`
+    // so restoring this full prefix later is 100% zero-recompute!
+    let last_cid = *cids.last().unwrap();
+    let mut skip_ids = HashSet::new();
+    for &cid in &cids {
+        if let Some((_tier, meta)) = st.tiered_kv.lookup_meta(&cid) {
+            if cid != last_cid || meta.has_swa {
+                skip_ids.insert(cid);
+            }
+        }
+    }
+
+    let gathered = if skip_ids.len() == cids.len() {
+        crate::scheduler::TieredSpillGathered {
+            dp_idx: preferred_dp.unwrap_or(0),
+            total_resident_chunks: cids.len(),
+            gathered: Vec::new(),
+        }
+    } else {
+        st.scheduler
+            .tiered_spill_gather(
+                prompt_tokens,
+                preferred_dp,
+                skip_ids,
+                true,
+                st.model_name.clone(),
+                st.kdn_profile_id.clone(),
+            )
+            .await?
+    };
+
+    let dp_idx = gathered.dp_idx;
+    let total_resident = gathered.total_resident_chunks;
+    let host_chunks = gathered.gathered;
+    let tiered_kv = Arc::clone(&st.tiered_kv);
+    let cids_for_demote = cids.clone();
+
+    let (spilled_chunks, spilled_bytes, chunk_ids_out) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize, Vec<String>), String> {
+            let mut n_chunks = 0usize;
+            let mut n_bytes = 0usize;
+            let mut out_ids = Vec::with_capacity(host_chunks.len());
+            for host in &host_chunks {
+                let frame = encode_dsv41_chunk_bf16_lossless(host)
+                    .map_err(|e| format!("encode lossless BF16 LMKDN001: {e:#}"))?;
+                let written = tiered_kv
+                    .put_frame(&frame)
+                    .map_err(|e| format!("tiered_kv put_frame: {e:#}"))?;
+                n_chunks += 1;
+                n_bytes += written;
+                out_ids.push(host.chunk_id.to_hex());
+            }
+            if demote_to_ssd_only && tiered_kv.ssd_enabled() {
+                for cid in &cids_for_demote {
+                    let _ = tiered_kv.demote_ram_to_ssd(cid);
+                }
+            }
+            Ok((n_chunks, n_bytes, out_ids))
+        })
+        .await
+        .map_err(|e| format!("tiered spill worker join error: {e}"))??;
+
+    if spilled_chunks > 0 {
+        st.tiered_kv.spills.fetch_add(1, Ordering::Relaxed);
+        if is_auto {
+            st.tiered_kv.auto_spills.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok((
+        dp_idx,
+        spilled_chunks,
+        total_resident * DSV41_DEFAULT_BLOCK_TOKENS,
+        spilled_bytes,
+        chunk_ids_out,
+    ))
+}
+
+/// Non-blocking background spillover hook triggered after request completion so evicted or
+/// post-restart prefixes restore transparently from L2 RAM / L3 NVMe SSD without stalling inference.
+fn spawn_auto_tiered_spill(st: Arc<ServerState>, cache_tokens: Vec<i32>, dp_idx: usize) {
+    let cfg = st.tiered_kv.config();
+    if !cfg.auto_spill || cache_tokens.len() < cfg.auto_spill_min_tokens {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(_permit) = Arc::clone(&st.auto_spill_sem).acquire_owned().await else {
+            return;
+        };
+        if let Err(e) = perform_tiered_spill(&st, cache_tokens, Some(dp_idx), false, true).await {
+            tracing::debug!("Background auto tiered KV spill skipped: {e}");
+        }
+    });
+}
+
+async fn oasp_kv_tiered_spill_inner(
+    st: Arc<ServerState>,
+    body: Value,
+    demote_to_ssd_only: bool,
 ) -> Response {
     let t0 = std::time::Instant::now();
     let ctx_id = body
@@ -934,16 +1094,17 @@ async fn oasp_kv_l2_spill(
         .filter(|s| !s.is_empty())
         .map(String::from);
     let unpin_after = body.get("unpin").and_then(Value::as_bool).unwrap_or(false);
-    let preferred_dp = body.get("dp_idx").and_then(Value::as_u64).map(|v| v as usize);
-    let policy = parse_transfer_policy(body.get("policy").and_then(Value::as_str))
-        .unwrap_or(lmkdn::profile::TransferPolicy::FullLossless);
+    let demote = body
+        .get("demote_to_ssd")
+        .and_then(Value::as_bool)
+        .unwrap_or(demote_to_ssd_only);
+    let mut dp_hint = body.get("dp_idx").and_then(Value::as_u64).map(|v| v as usize);
 
     let mut prompt_tokens: Option<Vec<i32>> = body
         .get("prompt_tokens")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect())
         .filter(|v: &Vec<i32>| !v.is_empty());
-    let mut dp_hint = preferred_dp;
     if prompt_tokens.is_none() {
         if let Some(ref cid) = ctx_id {
             if let Some(stored) = st.oasp_ctxs.write().await.get(cid) {
@@ -954,84 +1115,107 @@ async fn oasp_kv_l2_spill(
             }
         }
     }
+    let Some(toks) = prompt_tokens else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": "Provide 'prompt_tokens' or known 'ctx_id'"}})),
+        )
+            .into_response();
+    };
 
-    let req = KdnExportRequest {
-        ctx_id: ctx_id.clone(),
-        prompt_tokens,
-        chunk_ids: None,
-        preferred_dp: dp_hint,
-        policy,
-        bitplane: Some(false),
-        target_tcp_addr: None,
-        target_node_id: None,
-        return_base64: true,
-        model_id: st.model_name.clone(),
-        profile_id: st.kdn_profile_id.clone(),
-        node_id: st.node_id.clone(),
-    };
-    let resp = match st.scheduler.kdn_export(req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"ok": false, "error": {"message": e}})),
-            )
-                .into_response();
-        }
-    };
-    let mut spilled_chunks = 0usize;
-    let mut spilled_bytes = 0usize;
-    let mut chunk_ids_out = Vec::new();
-    for ch in &resp.chunks {
-        if let Some(ref b64) = ch.frame_base64 {
-            if let Ok(raw) = base64_decode(b64) {
-                if let Ok(frame) = KdnChunkFrame::from_bytes(&raw) {
-                    if let Ok(n) = st.l2_ram_kv.put(&frame) {
-                        spilled_chunks += 1;
-                        spilled_bytes += n;
-                        chunk_ids_out.push(ch.chunk_id.clone());
-                    }
-                }
+    let (dp_idx, spilled_chunks, spilled_tokens, spilled_bytes, chunk_ids_out) =
+        match perform_tiered_spill(&st, toks, dp_hint, demote, false).await {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": {"message": e}})),
+                )
+                    .into_response();
             }
-        }
-    }
-    if spilled_chunks > 0 {
-        st.l2_ram_spills.fetch_add(1, Ordering::Relaxed);
-    }
+        };
+
     let mut unpinned = false;
     if unpin_after {
         if let Some(ref cid) = ctx_id {
             unpinned = st.scheduler.unpin_ctx(cid.clone()).await;
         }
     }
-    let l2 = st.l2_ram_kv.stats();
+    let (l2, l3) = st.tiered_kv.stats_json();
     Json(json!({
         "ok": true,
         "ctx_id": ctx_id,
-        "dp_idx": resp.dp_idx,
+        "dp_idx": dp_idx,
         "spilled_chunks": spilled_chunks,
-        "spilled_tokens": resp.exported_tokens,
+        "spilled_tokens": spilled_tokens,
         "spilled_bytes": spilled_bytes,
+        "demoted_to_ssd": demote && st.tiered_kv.ssd_enabled(),
         "unpinned": unpinned,
-        "l2_stored_chunks": l2.objects,
-        "l2_stored_bytes": l2.total_bytes,
+        "l2_stored_chunks": l2["stored_chunks"],
+        "l2_stored_bytes": l2["stored_bytes"],
+        "l3_stored_chunks": l3["stored_chunks"],
+        "l3_stored_bytes": l3["stored_bytes"],
         "chunk_ids": chunk_ids_out,
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
     .into_response()
 }
 
-/// Helper: restore any matching chunks for `prompt_tokens` from 1.5 TiB Host RAM L2 store into HBM APC.
-async fn try_restore_from_l2_ram(
-    st: &ServerState,
+async fn oasp_kv_l2_spill(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
+    oasp_kv_tiered_spill_inner(st, body, false).await
+}
+
+async fn oasp_kv_l3_spill(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
+    oasp_kv_tiered_spill_inner(st, body, true).await
+}
+
+async fn oasp_kv_l3_flush(State(st): State<Arc<ServerState>>) -> Response {
+    let t0 = std::time::Instant::now();
+    let tiered_kv = Arc::clone(&st.tiered_kv);
+    let res = tokio::task::spawn_blocking(move || tiered_kv.flush_ram_to_ssd())
+        .await
+        .map_err(|e| format!("flush task failed: {e}"))
+        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+    match res {
+        Ok(flushed) => {
+            let (l2, l3) = st.tiered_kv.stats_json();
+            Json(json!({
+                "ok": true,
+                "flushed_chunks": flushed,
+                "l2_ram_kv": l2,
+                "l3_ssd_kv": l3,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": {"message": e}})),
+        )
+            .into_response(),
+    }
+}
+
+/// Transparently restore any deeper cached prefix from L2 Host RAM or L3 NVMe SSD into HBM APC
+/// (promoting SSD -> RAM -> HBM automatically). Fast-paths out in O(1) when HBM already holds
+/// the prefix or when the tiered store is empty.
+async fn try_restore_from_tiered_kv(
+    st: &Arc<ServerState>,
     ctx_id: &str,
     prompt_tokens: &[i32],
     preferred_dp: Option<usize>,
     pin_ttl_ms: Option<u64>,
+    allow_exact_end: bool,
 ) -> Option<crate::scheduler::KdnImportResponse> {
-    if st.l2_ram_spills.load(Ordering::Relaxed) == 0 || prompt_tokens.len() < DSV41_DEFAULT_BLOCK_TOKENS {
+    let max_chunks = if allow_exact_end {
+        prompt_tokens.len() / DSV41_DEFAULT_BLOCK_TOKENS
+    } else {
+        prompt_tokens.len().saturating_sub(1) / DSV41_DEFAULT_BLOCK_TOKENS
+    };
+    if max_chunks == 0 || !st.tiered_kv.has_any_objects() {
         return None;
     }
+
     let Ok(hasher) = PrefixChainHasher::new(
         &st.model_name,
         &st.kdn_profile_id,
@@ -1039,46 +1223,113 @@ async fn try_restore_from_l2_ram(
     ) else {
         return None;
     };
-    let mut b64_frames = Vec::new();
-    for cid in hasher.hash_all_full_blocks(prompt_tokens) {
-        match st.l2_ram_kv.get(&cid) {
-            Ok(Some(frame)) => {
-                if let Ok(raw) = frame.to_bytes() {
-                    b64_frames.push(base64_encode(&raw));
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    if b64_frames.is_empty() {
+    let cids = hasher.hash_all_full_blocks(&prompt_tokens[..max_chunks * DSV41_DEFAULT_BLOCK_TOKENS]);
+    if cids.is_empty() {
         return None;
     }
-    let n_restore = b64_frames.len();
-    let req = KdnImportRequest {
-        ctx_id: ctx_id.to_string(),
-        prompt_tokens: Some(prompt_tokens.to_vec()),
-        chunks_base64: b64_frames,
-        source_tcp_addr: None,
-        chunk_ids: Vec::new(),
-        preferred_dp,
-        pin_ttl_ms,
-        model_id: st.model_name.clone(),
-        profile_id: st.kdn_profile_id.clone(),
-        node_id: st.node_id.clone(),
+
+    let (best_hbm_dp, hbm_hit_tokens) = st
+        .scheduler
+        .probe_hbm_prefix(prompt_tokens.to_vec(), preferred_dp)
+        .await;
+    let hbm_chunks = hbm_hit_tokens / DSV41_DEFAULT_BLOCK_TOKENS;
+
+    // Find deepest contiguous prefix `0..target_chunks` available across `HBM ∪ RAM ∪ SSD`
+    // whose trailing chunk carries a live `SwaWindow` so HBM APC resume is 100% zero-recompute!
+    let mut target_chunks = 0usize;
+    for (idx, &cid) in cids.iter().enumerate() {
+        if let Some((_tier, meta)) = st.tiered_kv.lookup_meta(&cid) {
+            if meta.has_swa {
+                target_chunks = idx + 1;
+            }
+        } else if idx < hbm_chunks {
+            // Chunk is already resident in HBM; keep scanning deeper chunks
+        } else {
+            break;
+        }
+    }
+    if target_chunks <= hbm_chunks {
+        return None;
+    }
+
+    // Load only the missing suffix chunks (`start_chunk..target_chunks`) on blocking pool!
+    let start_chunk = if hbm_chunks > 0 { hbm_chunks } else { 0 };
+    let target_dp = if hbm_chunks > 0 {
+        Some(best_hbm_dp)
+    } else {
+        preferred_dp
     };
-    match st.scheduler.kdn_import(req).await {
+    let load_cids: Vec<ChunkId> = cids[start_chunk..target_chunks].to_vec();
+    let tiered_kv = Arc::clone(&st.tiered_kv);
+
+    let loaded = tokio::task::spawn_blocking(move || {
+        let mut frames = Vec::with_capacity(load_cids.len());
+        let mut from_ram = 0u64;
+        let mut from_ssd = 0u64;
+        for cid in load_cids {
+            match tiered_kv.get_frame(&cid) {
+                Ok(Some((frame, src_tier))) => {
+                    match src_tier {
+                        KvTier::L2LocalNvme => from_ssd += 1,
+                        _ => from_ram += 1,
+                    }
+                    frames.push(frame);
+                }
+                _ => return (Vec::new(), 0u64, 0u64),
+            }
+        }
+        (frames, from_ram, from_ssd)
+    })
+    .await
+    .ok()?;
+
+    let (frames, from_ram, from_ssd) = loaded;
+    if frames.is_empty() {
+        return None;
+    }
+
+    match st
+        .scheduler
+        .tiered_restore_frames(
+            ctx_id.to_string(),
+            prompt_tokens.to_vec(),
+            frames,
+            target_dp,
+            pin_ttl_ms,
+            st.model_name.clone(),
+            st.kdn_profile_id.clone(),
+            st.node_id.clone(),
+        )
+        .await
+    {
         Ok(resp) => {
             if resp.hydrated_chunks > 0 {
-                st.l2_ram_restores.fetch_add(1, Ordering::Relaxed);
-                st.l2_ram_restored_chunks
+                st.tiered_kv.restores.fetch_add(1, Ordering::Relaxed);
+                st.tiered_kv
+                    .restored_chunks
                     .fetch_add(resp.hydrated_chunks as u64, Ordering::Relaxed);
+                st.tiered_kv
+                    .restored_from_ram_chunks
+                    .fetch_add(from_ram, Ordering::Relaxed);
+                st.tiered_kv
+                    .restored_from_ssd_chunks
+                    .fetch_add(from_ssd, Ordering::Relaxed);
+                tracing::info!(
+                    "Auto-restored {} KV chunks ({} tokens, ram={}, ssd={}) -> HBM dp={} in {}ms",
+                    resp.hydrated_chunks,
+                    resp.hydrated_tokens,
+                    from_ram,
+                    from_ssd,
+                    resp.dp_idx,
+                    resp.elapsed_ms
+                );
             }
-            let _ = n_restore;
             Some(resp)
         }
-        Err(_) => None,
+        Err(e) => {
+            tracing::warn!("Tiered KV auto-restore failed: {e}");
+            None
+        }
     }
 }
 
@@ -1117,7 +1368,7 @@ async fn oasp_kv_l2_restore(
         )
             .into_response();
     };
-    match try_restore_from_l2_ram(&st, &ctx_id, &toks, dp_hint, pin_ttl_ms).await {
+    match try_restore_from_tiered_kv(&st, &ctx_id, &toks, dp_hint, pin_ttl_ms, true).await {
         Some(resp) => Json(json!({
             "ok": true,
             "ctx_id": resp.ctx_id,
@@ -1139,6 +1390,13 @@ async fn oasp_kv_l2_restore(
     }
 }
 
+async fn oasp_kv_l3_restore(
+    State(st): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    oasp_kv_l2_restore(State(st), Json(body)).await
+}
+
 /// Builds the canonical `GET /v1/oasp/kv/directory` payload: compatible with direct
 /// `lmkdn::KvDirectorySnapshot` deserialization AND exposes top-level `kdn_profile_id`.
 pub fn build_kdn_directory_payload(snap: &KvDirectorySnapshot, kdn_profile_id: &str) -> Value {
@@ -1150,7 +1408,7 @@ pub fn build_kdn_directory_payload(snap: &KvDirectorySnapshot, kdn_profile_id: &
 }
 
 async fn oasp_kv_directory(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    let snap = st
+    let mut snap = st
         .scheduler
         .kdn_directory(
             st.node_id.clone(),
@@ -1158,6 +1416,20 @@ async fn oasp_kv_directory(State(st): State<Arc<ServerState>>) -> Json<Value> {
             st.kdn_profile_id.clone(),
         )
         .await;
+    let mut seen: HashSet<ChunkId> = snap.entries.iter().map(|e| e.chunk_id).collect();
+    for entry in st
+        .tiered_kv
+        .directory_entries(&st.model_name, &st.kdn_profile_id)
+    {
+        if seen.insert(entry.chunk_id) {
+            snap.entries.push(entry);
+        }
+    }
+    snap.entries.sort_by(|a, b| {
+        a.prefix_tokens
+            .cmp(&b.prefix_tokens)
+            .then(a.chunk_id.cmp(&b.chunk_id))
+    });
     Json(build_kdn_directory_payload(&snap, &st.kdn_profile_id))
 }
 
@@ -1621,6 +1893,17 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let is_async = body.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (priority, task_id) = parse_schedule_priority(&body);
+    let restored_dp = try_restore_from_tiered_kv(
+        &st,
+        &ctx_id,
+        &stored_ids,
+        preferred_dp,
+        pin_ttl_ms,
+        true,
+    )
+    .await
+    .map(|r| r.dp_idx)
+    .or(preferred_dp);
     let (tx, mut rx) = mpsc::unbounded_channel();
     st.scheduler.submit(GenerateRequest {
         prompt_ids,
@@ -1633,7 +1916,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         },
         tx,
         warm_only: true,
-        preferred_dp,
+        preferred_dp: restored_dp,
         pin_ctx_id: pin_ttl_ms.map(|_| ctx_id.clone()),
         pin_ttl_ms,
         unpin_ctx_id: None,
@@ -1648,6 +1931,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 if let StreamEvent::Done { dp_idx, .. } = ev {
+                    let spill_ids = stored_ids.clone();
                     st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
                         ctx_id: cid_c,
                         dp_idx,
@@ -1658,6 +1942,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                         token_ids: stored_ids,
                         last_used_ms: unix_ms(),
                     });
+                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx);
                     break;
                 }
             }
@@ -1671,7 +1956,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         .into_response();
     }
 
-    let mut dp_idx_out = preferred_dp.unwrap_or(0);
+    let mut dp_idx_out = restored_dp.unwrap_or(0);
     let mut prompt_tokens = stored_ids.len();
     let mut cached_tokens = 0usize;
     while let Some(ev) = rx.recv().await {
@@ -1698,6 +1983,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         }
     }
 
+    let spill_ids = stored_ids.clone();
     st.oasp_ctxs.write().await.insert(StoredEngineCtx {
         ctx_id: ctx_id.clone(),
         dp_idx: dp_idx_out,
@@ -1708,6 +1994,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         token_ids: stored_ids,
         last_used_ms: unix_ms(),
     });
+    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx_out);
     if let Some(pid) = parent_id {
         let _ = pid; // parent stays untouched on fork
     }
@@ -1769,8 +2056,18 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 
     let (priority, task_id) = parse_schedule_priority(&body);
     let base_prompt_ids = prepared.cache_key_owned();
-    // Transparently restore any matching KV chunks from 1.5 TiB Host RAM L2 store if present!
-    let _ = try_restore_from_l2_ram(&st, &out_ctx_id, &base_prompt_ids, preferred_dp, sched_pin_ttl).await;
+    // Transparently restore any matching KV chunks from L2 Host RAM / L3 NVMe SSD into HBM APC!
+    let effective_dp = try_restore_from_tiered_kv(
+        &st,
+        &out_ctx_id,
+        &base_prompt_ids,
+        preferred_dp,
+        sched_pin_ttl,
+        false,
+    )
+    .await
+    .map(|r| r.dp_idx)
+    .or(preferred_dp);
     let (tx, rx) = mpsc::unbounded_channel();
     st.scheduler.submit(GenerateRequest {
         prompt_ids: prepared.prompt_ids,
@@ -1780,7 +2077,7 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         sampling,
         tx,
         warm_only: false,
-        preferred_dp,
+        preferred_dp: effective_dp,
         pin_ctx_id: sched_pin_ttl.map(|_| out_ctx_id.clone()),
         pin_ttl_ms: sched_pin_ttl,
         unpin_ctx_id: parent_id,
@@ -1962,6 +2259,7 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 
                     let mut all_ids = base_prompt_ids;
                     all_ids.extend_from_slice(&gen_ids);
+                    let spill_ids = all_ids.clone();
                     st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
                         ctx_id: out_ctx_id.clone(),
                         dp_idx,
@@ -1972,6 +2270,7 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                         token_ids: all_ids,
                         last_used_ms: unix_ms(),
                     });
+                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx);
 
                     let final_chunk = json!({
                         "id": req_id,
