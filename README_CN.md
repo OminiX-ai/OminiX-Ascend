@@ -41,7 +41,7 @@
 
 | 引擎目录 | 支持模型家族 | 技术栈 | 硬件拓扑 | 核心能力与实测性能 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`deepseek-v41-ascend/`** | **DeepSeek-V4.1-Flash**（`W4A8/BF16` + CPU Engram） | 纯 Rust + Ascend C（零 `ggml`） | 8× & 16× 910B1/910B2（`DP1/2`, `TP4/8`, `EP8/16`） | **`2,453.4 t/s`**（`C=64`，**`3.30–3.53×`** vs vLLM）、**`138.2 t/s`**（`C=1`，**`3.29×`**）、**真无损 1M 上下文**、**三级 HBM/RAM/SSD KV**、**14.76M 活跃 RAM KV**、原生 OASP（[架构文档](docs/deepseek_v41_architecture.md)） |
+| **`deepseek-v41-ascend/`** | **DeepSeek-V4.1-Flash**（`W4A8/BF16` + CPU Engram） | 纯 Rust + Ascend C（零 `ggml`） | 8× & 16× 910B1/910B2（`DP1/2`, `TP4/8`, `EP8/16`） | **`2,453.4 t/s`**（`C=64`，**`3.30–3.53×`** vs vLLM）、**`138.2 t/s`**（`C=1`，**`3.29×`**）、**真无损 1M 上下文**、**三级 HBM/RAM/SSD KV**、**14.76M（8 卡）/ 27.76M（16 卡）活跃 KV**、原生 OASP（[架构文档](docs/deepseek_v41_architecture.md)） |
 | **`glm53-ascend/`** | **GLM-5.3 753B**（`GlmMoeDsaForCausalLM`） | 纯 Rust + Ascend C（零 `ggml`） | 8× 910B1（`DP1/2`, `TP4/8`, `EP8`） | 原生 FP16 Group-128 W4A16 MoE + IndexShare DSA + Layer-78 MTP `AclGraph`：**`48.63 t/s`**（`K=3` 字节无损）、**`765.3 t/s`**（`C=128`）、5K OASP **`10.97×` TTFT**（[架构文档](docs/glm53_architecture.md)） |
 | **`mistral5-ascend/`** | **Mistral-5 / NemoChonk-Flash-422B-A24B** | 纯 Rust + Ascend C（零 `ggml`） | 8× 910B1/910B2（`TP8/EP8`） | 混合 Mamba2/GDP/MQA + 512 专家 MXFP4 MoE + MTP + 11 个共享 AIV 算子 + 7 项 `cann-bench-ops` 规格（`GDP 12.8 µs/L`、`MXFP4 反量化 630 GB/s`）（[算子文档](mistral5-ascend/cann-bench-ops/README.md)） |
 | **`minimax_h3/`** | **MiniMax-H3 33B**（音视频联合生成） | 原生 C++ CANN 9.3（零 `ggml`） | 8× 910B1/910B2（`Ulysses SP=8`） | W8A8 FRACTAL_NZ + INT8 All-to-All + SolH3DWDHead + 32 kHz AudioVAE + `AclGraph`：**124 帧（5.17 s）1344×768 暖态端到端 `2.895 s`**（DiT `2.243 s`、DWD `550.5 ms`、Audio `101.3 ms`） |
@@ -64,7 +64,8 @@
 | **方案 B 硬件算子探针（`49f731d08`）** | `dsv41-ascend-smoke --ram-smla-probe`（`ratio ∈ {1,2}`, `ql ∈ {1..2048}`, `sl ∈ {256..2049}`） | **32 / 32 用例全部通过** | **`max_diff = 0.000000`**，`mismatches = 0`，`nans = 0` |
 | **方案 B 强制全 RAM 压测（`49f731d08`）** | `DSV41_FORCE_RAM_LONG_KV=1`, `DSV41_ACTIVE_RAM_KV_GB=32`（`+12.57M` 活跃集群 tok） | `20.4K`（`1,882 tok/s`）、**`81.6K`**（`1,593 tok/s`）、`81.4K` APC **`1.65 s`** | `ALPHA`/`BETA` 精确召回（`min_lp = -0.0000`），`411` 块自动落盘，0 泄漏 |
 | **HBM → RAM 自动溢出混合并发** | `DSV41_C1_BLOCKS=128`（`16.2K` HBM 上限），`37.5K` 单路溢出 + 3 路并发 `24K`（`72.1K` 总量） | `37.5K` 速率 **`2,107 tok/s`**，`37.4K` 混合 APC **`1.33 s`**，3 路并发零抢占 | HBM 与 RAM 区域针均精确召回（`min_lp = -0.0000`），0 泄漏 |
-| **三级 KV 冷重启 NVMe 持久化** | `1 TB` L2 RAM + `2 TB` L3 NVMe（`/data/kv_cache_l3`），`36.3K` 冷写 → 自动落盘 → `l3_flush` → **彻底重启** → 查询 `BETA` | 冷跑 `8.24 s`（`4,403 tok/s`）→ 启动水合 `141` 块 `.kdn`（`tier="ssd"`）→ **透明回迁 `1.97 s`**（`36,096` 命中） | 精确输出 `'ASTRAL-4821-QUASAR'`（`min_lp = -0.0000`），`l3_ssd_kv.hits = 141`，晋升 `tier="hbm"`，0 泄漏 |
+| **三级 KV 冷重启 NVMe 持久化（8× 910B2）** | `1 TB` L2 RAM + `2 TB` L3 NVMe（`/data/kv_cache_l3`），`36.3K` 冷写 → 自动落盘 → `l3_flush` → **彻底重启** → 查询 `BETA` | 冷跑 `8.24 s`（`4,403 tok/s`）→ 启动水合 `141` 块 `.kdn`（`tier="ssd"`）→ **透明回迁 `1.97 s`**（`36,096` 命中） | 精确输出 `'ASTRAL-4821-QUASAR'`（`min_lp = -0.0000`），`l3_ssd_kv.hits = 141`，晋升 `tier="hbm"`，0 泄漏 |
+| **双机 16× 910B1 RoCE 集群（`cluster-throughput`）** | `DP2/TP8/EP16`，**`27.76M` 活跃集群 KV**（`14.55M` HBM + `13.21M` RAM），`768 GiB` L2 RAM + `2 TB` L3 SSD，**彻底重启** → `47.6K` `GAMMA`/`DELTA` | `47.6K` 冷跑 **`7.82 s`（`6,089 tok/s`）** → 水合 `526` 块 `.kdn` → **跨节点 SSD→RAM→DP1 HBM 自动回迁 `1.58 s`**（端到端 `3.62 s`，`47,616` 命中）· `:8088` 网关 **`0.31 s`** | 910B1 实机 **32/32** 探针 `max_diff = 0.000000`，精确召回 `'EMERALD-9041-VORTEX'`（`min_lp = -3.1e-5`）与 `'OBSIDIAN-5529-NOVA'`，`l3_ssd_kv.hits = 186`，0 泄漏 |
 
 ### 2. DeepSeek-V4.1-Flash 对比 `vLLM-Ascend` 与智能体全量基准（8× Ascend 910B1）
 
