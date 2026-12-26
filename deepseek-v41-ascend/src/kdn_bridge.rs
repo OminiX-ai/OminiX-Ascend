@@ -6,12 +6,12 @@
 //! `PagedPinnedBridge`, `NVFP4_GS16`, `Bitplane Stage-2`, `MXFP4_GS32`, `Int2Asymmetric`,
 //! `ElideSwaTailLossless`, `SwaRecomputeHint`, and `TcpKvTransport` / `TcpKvServer`).
 //!
-//! Mapping of one canonical 256-token APC chunk `(swa_b0, swa_b1, c2_b)` on Ascend 910B:
+//! Mapping of one canonical 256-token APC chunk `(c1_b0, c1_b1, c2_b, swa_b1)` on Ascend 910B:
 //! - C2 compressed layers `[2, 8, 14]` (`src_slot 0..3`): `128` rows in physical block `c2_b`.
-//! - C1 full-resolution layer `[20]` (`src_slot 3`): `256` rows across blocks `swa_b0` (`0..128`)
-//!   and `swa_b1` (`128..256`).
-//! - Trailing SWA-128 window (`0..40`): `128` rows in physical block `swa_b1` (included only when
-//!   `TransferPolicy::FullLossless`; elided under `ElideSwaTailLossless` / `AsymmetricWan`).
+//! - C1 full-resolution layer `[20]` (`src_slot 3`): `256` rows across blocks `c1_b0` (`0..128`)
+//!   and `c1_b1` (`128..256`).
+//! - Trailing SWA-128 window (`0..40`): `128` rows in optional physical block `swa_b1` (included
+//!   only when `TransferPolicy::FullLossless`; elided under `ElideSwaTailLossless` / `AsymmetricWan`).
 
 use crate::cann::ffi::{
     aclrtMemcpy, ACL_MEMCPY_DEVICE_TO_HOST, ACL_MEMCPY_HOST_TO_DEVICE,
@@ -46,25 +46,38 @@ const IDX_SCALE_BLOCK_BYTES: usize = IDX_SCALE_BLOCK_ELEMS * 2; // 256 B
 const PINNED_DMA_BYTES: usize = LONG_BLOCK_BYTES; // 128 KiB reusable host-pinned DMA slab
 
 /// Physical Ascend 910B paged KV-cache block IDs backing one canonical 256-token APC/KDN chunk.
+/// Decoupled 3-pool layout:
+/// - `c1_b0`, `c1_b1`: C1 Long KV pool (Layer 20, `src_slot = 3`, 2 × 128 tokens)
+/// - `c2_b`: C2 Long KV pool (Layers 2, 8, 14, `src_slot = 0..3`, 128 compressed rows = 256 tokens)
+/// - `swa_b1`: Optional trailing 128-token SWA block (`[128..256)` of this 256-token chunk across
+///   the 40 SWA + 3 DSpark layers); `0` when SWA tail was elided/recycled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AscendChunkBlocks {
-    pub swa_b0: i32,
-    pub swa_b1: i32,
+    pub c1_b0: i32,
+    pub c1_b1: i32,
     pub c2_b: i32,
+    #[serde(default)]
+    pub swa_b1: i32,
 }
 
 impl AscendChunkBlocks {
-    pub fn validate(&self, total_blocks: usize) -> Result<()> {
-        for (name, bid) in [
-            ("swa_b0", self.swa_b0),
-            ("swa_b1", self.swa_b1),
-            ("c2_b", self.c2_b),
-        ] {
+    pub fn validate(&self, num_swa_blocks: usize, num_c1_blocks: usize, num_c2_blocks: usize) -> Result<()> {
+        for (name, bid) in [("c1_b0", self.c1_b0), ("c1_b1", self.c1_b1)] {
             ensure!(
-                bid > 0 && (bid as usize) < total_blocks,
-                "invalid physical KV block {name}={bid} (expected 1..{total_blocks})"
+                bid > 0 && (bid as usize) < num_c1_blocks,
+                "invalid physical C1 KV block {name}={bid} (expected 1..{num_c1_blocks})"
             );
         }
+        ensure!(
+            self.c2_b > 0 && (self.c2_b as usize) < num_c2_blocks,
+            "invalid physical C2 KV block c2_b={} (expected 1..{num_c2_blocks})",
+            self.c2_b
+        );
+        ensure!(
+            self.swa_b1 == 0 || (self.swa_b1 > 0 && (self.swa_b1 as usize) < num_swa_blocks),
+            "invalid physical SWA KV block swa_b1={} (expected 0 or 1..{num_swa_blocks})",
+            self.swa_b1
+        );
         Ok(())
     }
 }
@@ -236,7 +249,7 @@ fn u16_slice_to_bytes(src: &[u16], dst: &mut [u8]) {
     }
 }
 
-/// Copies one sealed 256-token paged chunk `(swa_b0, swa_b1, c2_b)` from Ascend 910B HBM
+/// Copies one sealed 256-token paged chunk `(c1_b0, c1_b1, c2_b, swa_b1)` from Ascend 910B HBM
 /// (`KvCachePool`) via `aclrtMemcpy` through a reusable host-pinned staging buffer into `dst`.
 pub fn gather_ascend_hbm_chunk(
     ctx: &DeviceCtx,
@@ -246,7 +259,7 @@ pub fn gather_ascend_hbm_chunk(
     include_swa: bool,
     dst: &mut PinnedStagingSlab,
 ) -> Result<()> {
-    blocks.validate(kv.num_swa_blocks.min(kv.num_long_blocks))?;
+    blocks.validate(kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks)?;
     ctx.set_current()?;
     ctx.sync()?;
     let pinned = ensure_pinned_dma(pinned_opt)?;
@@ -258,7 +271,7 @@ pub fn gather_ascend_hbm_chunk(
         let phys_blocks: &[usize] = if is_c2 {
             &[blocks.c2_b as usize]
         } else {
-            &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+            &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
         };
         let rows = phys_blocks.len() * KV_BLOCK_SIZE;
 
@@ -326,7 +339,7 @@ pub fn gather_ascend_hbm_chunk(
     }
 
     // 2) Optional SWA-128 trailing window across all 40 layers (physical block `swa_b1`)
-    if include_swa {
+    if include_swa && blocks.swa_b1 > 0 {
         let bid = blocks.swa_b1 as usize;
         for layer_idx in 0..(kv.swa_kv.len().min(DSV41_SWA_LAYER_COUNT as usize)) {
             let swa_tensor = &kv.swa_kv[layer_idx];
@@ -356,7 +369,7 @@ pub fn gather_ascend_hbm_chunk(
 }
 
 /// Scatters a decoded `PinnedStagingSlab` into Ascend 910B HBM (`KvCachePool`) physical blocks
-/// `(swa_b0, swa_b1, c2_b)` via `aclrtMemcpy` through a reusable host-pinned staging buffer.
+/// `(c1_b0, c1_b1, c2_b, swa_b1)` via `aclrtMemcpy` through a reusable host-pinned staging buffer.
 pub fn scatter_ascend_hbm_chunk(
     ctx: &DeviceCtx,
     kv: &mut KvCachePool,
@@ -364,7 +377,7 @@ pub fn scatter_ascend_hbm_chunk(
     blocks: AscendChunkBlocks,
     src: &PinnedStagingSlab,
 ) -> Result<()> {
-    blocks.validate(kv.num_swa_blocks.min(kv.num_long_blocks))?;
+    blocks.validate(kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks)?;
     ctx.set_current()?;
     ctx.sync()?;
     let pinned = ensure_pinned_dma(pinned_opt)?;
@@ -379,7 +392,7 @@ pub fn scatter_ascend_hbm_chunk(
         let phys_blocks: &[usize] = if is_c2 {
             &[blocks.c2_b as usize]
         } else {
-            &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+            &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
         };
         let l_tensor = &kv.long_kv[src_slot];
         for (bi, &bid) in phys_blocks.iter().enumerate() {
@@ -412,7 +425,7 @@ pub fn scatter_ascend_hbm_chunk(
         let phys_blocks: &[usize] = if is_c2 {
             &[blocks.c2_b as usize]
         } else {
-            &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+            &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
         };
         let ik_tensor = &kv.index_k[src_slot];
         let is_tensor = &kv.index_k_scale[src_slot];
@@ -456,24 +469,26 @@ pub fn scatter_ascend_hbm_chunk(
     }
 
     // 3) Optional SwaWindow BF16 -> `kv.swa_kv[layer]` block `swa_b1`
-    for t in &src.swa_window {
-        let li = t.layer_idx as usize;
-        if li >= kv.swa_kv.len() {
-            continue;
+    if blocks.swa_b1 > 0 {
+        for t in &src.swa_window {
+            let li = t.layer_idx as usize;
+            if li >= kv.swa_kv.len() {
+                continue;
+            }
+            let swa_tensor = &kv.swa_kv[li];
+            let copy_elems = t.bf16_data.len().min(LONG_BLOCK_ELEMS);
+            let dst_slice = &mut pinned.as_mut_slice()[..LONG_BLOCK_BYTES];
+            dst_slice.fill(0);
+            // Right-align trailing SWA rows when `t.rows < 128`? No: rows are sequential 0..t.rows in swa_b1
+            u16_slice_to_bytes(&t.bf16_data[..copy_elems], &mut dst_slice[..copy_elems * 2]);
+            h2d_block_bytes(
+                swa_tensor.buf.ptr,
+                swa_tensor.buf.bytes,
+                blocks.swa_b1 as usize,
+                LONG_BLOCK_BYTES,
+                pinned,
+            )?;
         }
-        let swa_tensor = &kv.swa_kv[li];
-        let copy_elems = t.bf16_data.len().min(LONG_BLOCK_ELEMS);
-        let dst_slice = &mut pinned.as_mut_slice()[..LONG_BLOCK_BYTES];
-        dst_slice.fill(0);
-        // Right-align trailing SWA rows when `t.rows < 128`? No: rows are sequential 0..t.rows in swa_b1
-        u16_slice_to_bytes(&t.bf16_data[..copy_elems], &mut dst_slice[..copy_elems * 2]);
-        h2d_block_bytes(
-            swa_tensor.buf.ptr,
-            swa_tensor.buf.bytes,
-            blocks.swa_b1 as usize,
-            LONG_BLOCK_BYTES,
-            pinned,
-        )?;
     }
 
     Ok(())
@@ -593,7 +608,7 @@ pub trait AscendHbmIo: Send + Sync {
 }
 
 /// Ascend 910B [`PagedDeviceBackend`] bridging logical `PagedPinnedBridge` slots to physical
-/// Ascend 910B KV-cache triples `(swa_b0, swa_b1, c2_b)` on a target DP replica.
+/// Ascend 910B 3-pool KV-cache descriptors `(c1_b0, c1_b1, c2_b, swa_b1)` on a target DP replica.
 pub struct AscendHbmPagedBackend<I: AscendHbmIo> {
     model_id: String,
     dp_idx: usize,
@@ -741,7 +756,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
         include_swa: bool,
         dst: &mut PinnedStagingSlab,
     ) -> Result<()> {
-        blocks.validate(self.num_blocks)?;
+        blocks.validate(self.num_blocks, self.num_blocks, self.num_blocks)?;
         dst.clear();
         let long_g = self.long_kv.read().unwrap();
         let ik_g = self.index_k.read().unwrap();
@@ -752,7 +767,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
             let phys_blocks: &[usize] = if is_c2 {
                 &[blocks.c2_b as usize]
             } else {
-                &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+                &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
             };
             let rows = phys_blocks.len() * KV_BLOCK_SIZE;
 
@@ -792,7 +807,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
             );
         }
 
-        if include_swa {
+        if include_swa && blocks.swa_b1 > 0 {
             let swa_g = self.swa_kv.read().unwrap();
             let bid = blocks.swa_b1 as usize;
             let off = bid * LONG_BLOCK_ELEMS;
@@ -818,7 +833,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
         blocks: AscendChunkBlocks,
         src: &PinnedStagingSlab,
     ) -> Result<()> {
-        blocks.validate(self.num_blocks)?;
+        blocks.validate(self.num_blocks, self.num_blocks, self.num_blocks)?;
         {
             let mut long_g = self.long_kv.write().unwrap();
             for t in &src.long_kv {
@@ -830,7 +845,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
                 let phys_blocks: &[usize] = if is_c2 {
                     &[blocks.c2_b as usize]
                 } else {
-                    &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+                    &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
                 };
                 for (bi, &bid) in phys_blocks.iter().enumerate() {
                     let start = bi * LONG_BLOCK_ELEMS;
@@ -859,7 +874,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
                 let phys_blocks: &[usize] = if is_c2 {
                     &[blocks.c2_b as usize]
                 } else {
-                    &[blocks.swa_b0 as usize, blocks.swa_b1 as usize]
+                    &[blocks.c1_b0 as usize, blocks.c1_b1 as usize]
                 };
                 for (bi, &bid) in phys_blocks.iter().enumerate() {
                     let k_start = bi * IDX_K_BLOCK_ELEMS;
@@ -884,7 +899,7 @@ impl AscendHbmIo for HostAscendPagedHbmIo {
                 }
             }
         }
-        if !src.swa_window.is_empty() {
+        if !src.swa_window.is_empty() && blocks.swa_b1 > 0 {
             let mut swa_g = self.swa_kv.write().unwrap();
             let bid = blocks.swa_b1 as usize;
             let off = bid * LONG_BLOCK_ELEMS;
@@ -1292,9 +1307,10 @@ mod tests {
         let mut ground_truth = Vec::new();
         for (idx, &cid) in cids.iter().enumerate() {
             let blocks = AscendChunkBlocks {
-                swa_b0: (idx * 2 + 1) as i32,
-                swa_b1: (idx * 2 + 2) as i32,
+                c1_b0: (idx * 2 + 1) as i32,
+                c1_b1: (idx * 2 + 2) as i32,
                 c2_b: (idx + 1) as i32,
+                swa_b1: if idx == 2 { (idx * 2 + 2) as i32 } else { 0 },
             };
             let chunk = make_synthetic_dsv41_chunk(
                 cid,
@@ -1419,9 +1435,10 @@ mod tests {
             PagedPinnedBridge::new("ascend-910b-import", 16, Arc::clone(&dest_backend)).unwrap();
         let pulled = xport.pull_chunk("mlx-ms003-tp4", &cids[0]).unwrap().unwrap();
         let import_blocks = AscendChunkBlocks {
-            swa_b0: 7,
-            swa_b1: 8,
+            c1_b0: 7,
+            c1_b1: 8,
             c2_b: 4,
+            swa_b1: 0,
         };
         let slot = dest_bridge
             .register_prefilled_chunk(cids[0], 0, DSV41_DEFAULT_BLOCK_TOKENS)

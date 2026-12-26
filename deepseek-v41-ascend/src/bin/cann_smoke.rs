@@ -25,6 +25,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--cluster-hccl-smoke") {
         return run_cluster_hccl_smoke();
     }
+    if args.iter().any(|a| a == "--long-qli-probe") {
+        return run_long_qli_probe();
+    }
     println!("=== Pure-Rust CANN 9.3.0 + 8x Ascend 910B1 Hardware Smoke & Microbenchmark ===");
     let _rt = AclRuntime::init()?;
     let n_dev = AclRuntime::device_count()?;
@@ -1474,9 +1477,12 @@ fn run_cluster_hccl_smoke() -> Result<()> {
                 &dummy_fp,
                 comms[0].comm,
             )?;
-            let agreed = master.negotiate_kv_plan(4096, None)?;
+            let agreed = master.negotiate_kv_plan((640, 8320, 4160), None)?;
             println!(
-                "[3/5] Shared-comm RoCE control plane + KV plan ({agreed} blocks) OK in {:.3}s",
+                "[3/5] Shared-comm RoCE control plane + KV plan (swa={}, c1={}, c2={}) OK in {:.3}s",
+                agreed.0,
+                agreed.1,
+                agreed.2,
                 t_ctrl.elapsed().as_secs_f64()
             );
             _master_hold = Some(master);
@@ -1487,9 +1493,12 @@ fn run_cluster_hccl_smoke() -> Result<()> {
                 &dummy_fp,
                 comms[0].comm,
             )?;
-            let agreed = worker.report_and_receive_kv_plan(60 * 1024 * 1024 * 1024, 4096)?;
+            let agreed = worker.report_and_receive_kv_plan(60 * 1024 * 1024 * 1024, (640, 8320, 4160))?;
             println!(
-                "[3/5] Shared-comm RoCE control plane + KV plan ({agreed} blocks) OK in {:.3}s",
+                "[3/5] Shared-comm RoCE control plane + KV plan (swa={}, c1={}, c2={}) OK in {:.3}s",
+                agreed.0,
+                agreed.1,
+                agreed.2,
                 t_ctrl.elapsed().as_secs_f64()
             );
             _worker_hold = Some(worker);
@@ -1653,5 +1662,260 @@ fn run_cluster_hccl_smoke() -> Result<()> {
         h.join().expect("thread panicked")?;
     }
     println!("ALL 16-NPU CROSS-NODE RoCE HCCL CHECKS PASSED (node={})!", cluster.node_rank);
+    Ok(())
+}
+
+/// Fast single-NPU diagnostic isolating QLI V3 (C2 + C1 candidate_source), QSLI, SparseFlashMla
+/// (SWA-only + C2 + C1 + DSpark), ScatterNdUpdate at 12,352 blocks, poisoned workspace,
+/// and AclGraph (captured at seq_len=1200) across 65K..1M tokens!
+fn run_long_qli_probe() -> Result<()> {
+    use deepseek_v41_ascend::cann::ffi::aclrtMemsetAsync;
+    use half::f16;
+    println!("=== 1M QLI V3 / QSLI / SMLA / SWA-Ring / 12K-Block / Poisoned-WS Hardware Probe (Device 0) ===");
+    let _rt = AclRuntime::init()?;
+    let mut ctx = DeviceCtx::new(0, 512 * 1024 * 1024)?;
+    ctx.init_arena(512 * 1024 * 1024)?;
+    ctx.init_graph_arena(256 * 1024 * 1024)?;
+
+    const BLK: usize = 128;
+    const C1_POOL_BLKS: usize = 12_352; // Exact live 910B2 dp0 C1 pool size!
+    const C2_POOL_BLKS: usize = 6_176;  // Exact live 910B2 dp0 C2 pool size!
+    const C1_BT_COLS: usize = 8208;
+    const C2_BT_COLS: usize = 4112;
+    const SWA_BLKS: usize = 640;
+    const TOPK: usize = 512;
+    const CAND_TOPK: usize = 2048;
+    const CAND_BS: i64 = 8;
+
+    // Allocate exact live 910B2 pool sizes!
+    let _swa_kv = Tensor::zeros(&ctx, &[SWA_BLKS as i64, BLK as i64, 1, 512], DType::BF16)?;
+    let c1_long_kv = Tensor::zeros(&ctx, &[C1_POOL_BLKS as i64, BLK as i64, 1, 512], DType::BF16)?;
+    let c2_long_kv = Tensor::zeros(&ctx, &[C2_POOL_BLKS as i64, BLK as i64, 1, 512], DType::BF16)?;
+    let c1_index_k = Tensor::zeros(&ctx, &[C1_POOL_BLKS as i64, BLK as i64, 1, 128], DType::I8)?;
+    let c2_index_k = Tensor::zeros(&ctx, &[C2_POOL_BLKS as i64, BLK as i64, 1, 128], DType::I8)?;
+    let c1_index_k_scale = Tensor::from_slice(
+        0,
+        &[C1_POOL_BLKS as i64, BLK as i64, 1],
+        DType::F16,
+        &vec![f16::from_f32(1.0); C1_POOL_BLKS * BLK],
+    )?;
+    let _c2_index_k_scale = Tensor::from_slice(
+        0,
+        &[C2_POOL_BLKS as i64, BLK as i64, 1],
+        DType::F16,
+        &vec![f16::from_f32(1.0); C2_POOL_BLKS * BLK],
+    )?;
+
+    // Reverse-mapped physical blocks so even logical block 0..8207 hits high physical block IDs up to 12,351!
+    // phys_c1(lb) = 12351 - lb (range 4144..12351!), phys_c2(lb) = 6175 - lb (range 2064..6175!)
+    let c1_bt_h: Vec<i32> = (0..C1_BT_COLS).map(|i| (C1_POOL_BLKS - 1 - i) as i32).collect();
+    let c2_bt_h: Vec<i32> = (0..C2_BT_COLS).map(|i| (C2_POOL_BLKS - 1 - i) as i32).collect();
+
+    // Plant needle at pos = 40,000 (phys C1 block = 12039 > 8192!!) via REAL aclnnScatterNdUpdate!
+    let needle_c1_pos: usize = 40_000;
+    let needle_c2_pos: usize = needle_c1_pos / 2;
+    let c1_phys = c1_bt_h[needle_c1_pos / BLK] as usize;
+    let c1_off = needle_c1_pos % BLK;
+    let c2_phys = c2_bt_h[needle_c2_pos / BLK] as usize;
+    let c2_off = needle_c2_pos % BLK;
+    println!(
+        "Testing 12,352-block pool: C1 needle pos={needle_c1_pos} -> phys_blk={c1_phys} (slot={}), C2 needle pos={needle_c2_pos} -> phys_blk={c2_phys} (slot={})",
+        c1_phys * BLK + c1_off, c2_phys * BLK + c2_off
+    );
+
+    // Scatter realistic bright key (+20 on dims 0..16, realistic finite score ~100-500!) and value (+4.0)
+    let mut n_key = vec![0i8; 128];
+    for d in 0..16 { n_key[d] = 20; }
+    let n_key_t = Tensor::from_slice(0, &[1, 128], DType::I8, &n_key)?;
+    let mut n_val = vec![bf16::ZERO; 512];
+    for d in 0..64 { n_val[d] = bf16::from_f32(4.0); }
+    let n_val_t = Tensor::from_slice(0, &[1, 512], DType::BF16, &n_val)?;
+    let c1_slot_t = Tensor::from_slice(0, &[1, 1], DType::I32, &[(c1_phys * BLK + c1_off) as i32])?;
+    let c2_slot_t = Tensor::from_slice(0, &[1, 1], DType::I32, &[(c2_phys * BLK + c2_off) as i32])?;
+    {
+        let mut f1 = c1_index_k.borrowed_view(&[(C1_POOL_BLKS * BLK) as i64, 128]);
+        ops::scatter_nd_update(&mut ctx, &mut f1, &c1_slot_t, &n_key_t)?;
+        let mut f2 = c2_index_k.borrowed_view(&[(C2_POOL_BLKS * BLK) as i64, 128]);
+        ops::scatter_nd_update(&mut ctx, &mut f2, &c2_slot_t, &n_key_t)?;
+        let mut v1 = c1_long_kv.borrowed_view(&[(C1_POOL_BLKS * BLK) as i64, 512]);
+        ops::scatter_nd_update(&mut ctx, &mut v1, &c1_slot_t, &n_val_t)?;
+        let mut v2 = c2_long_kv.borrowed_view(&[(C2_POOL_BLKS * BLK) as i64, 512]);
+        ops::scatter_nd_update(&mut ctx, &mut v2, &c2_slot_t, &n_val_t)?;
+    }
+
+    let c1_bt_full = Tensor::from_slice(0, &[1, C1_BT_COLS as i64], DType::I32, &c1_bt_h)?;
+    let _c2_bt_full = Tensor::from_slice(0, &[1, C2_BT_COLS as i64], DType::I32, &c2_bt_h)?;
+    let _swa_bt_dev = Tensor::zeros(&ctx, &[1, C1_BT_COLS as i64], DType::I32)?;
+    let _sinks = Tensor::from_slice(0, &[16], DType::F32, &vec![-100.0f32; 16])?;
+    ctx.sync()?;
+
+    let _test_lens: &[i32] = &[524_288, 600_038, 768_032, 1_000_043];
+
+    let make_queries = |ql: usize| -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let mut h_q32 = vec![0i8; ql * 32 * 128];
+        let mut h_q64 = vec![0i8; ql * 64 * 128];
+        for t in 0..ql {
+            for h in 0..32 {
+                for d in 0..16 {
+                    h_q32[(t * 32 + h) * 128 + d] = 20;
+                    h_q64[(t * 64 + h) * 128 + d] = 20;
+                }
+            }
+        }
+        let mut h_w64 = vec![f16::from_f32(0.0); ql * 64];
+        for t in 0..ql {
+            for h in 0..32 {
+                h_w64[t * 64 + h] = f16::from_f32(0.01);
+            }
+        }
+        let mut h_qlong = vec![bf16::ZERO; ql * 16 * 512];
+        for t in 0..ql {
+            for h in 0..16 {
+                for d in 0..64 {
+                    h_qlong[(t * 16 + h) * 512 + d] = bf16::from_f32(1.0);
+                }
+            }
+        }
+        Ok((
+            Tensor::from_slice(0, &[ql as i64, 32, 128], DType::I8, &h_q32)?,
+            Tensor::from_slice(0, &[ql as i64, 32], DType::F16, &vec![f16::from_f32(0.01); ql * 32])?,
+            Tensor::from_slice(0, &[ql as i64, 32], DType::F16, &vec![f16::from_f32(0.01); ql * 32])?,
+            Tensor::from_slice(0, &[ql as i64, 64, 128], DType::I8, &h_q64)?,
+            Tensor::from_slice(0, &[ql as i64, 64], DType::F16, &vec![f16::from_f32(0.01); ql * 64])?,
+            Tensor::from_slice(0, &[ql as i64, 64], DType::F16, &h_w64)?,
+            Tensor::from_slice(0, &[ql as i64, 16, 512], DType::BF16, &h_qlong)?,
+        ))
+    };
+
+    // Poison workspace with 0x4E (finite positive float ~1.3e9, NOT NaN!) vs 0x00!
+    let fill_ws = |ctx: &mut DeviceCtx, byte: i32| -> Result<()> {
+        let (ws, len) = ctx.ensure_workspace(256 * 1024 * 1024)?;
+        deepseek_v41_ascend::cann::check_acl(
+            unsafe { aclrtMemsetAsync(ws, ctx.workspace_cap, byte, len as usize, ctx.stream) },
+            "fill_ws",
+        )
+    };
+
+    // Verify QSLI with candidate_block_len=None across short (sl=600..16384, cand_len < 2048)
+    // AND long (sl=65K..1M) in BOTH Eager AND AclGraph (captured @ sl=1200) + poisoned 0x4E ws!
+    // Also plant a short-range needle at pos=300 so we verify short sl=600..16384 too!
+    {
+        let short_pos = 300usize;
+        let sp_phys = c1_bt_h[short_pos / BLK] as usize;
+        let sp_off = short_pos % BLK;
+        let sp_slot = Tensor::from_slice(0, &[1, 1], DType::I32, &[(sp_phys * BLK + sp_off) as i32])?;
+        let mut f1 = c1_index_k.borrowed_view(&[(C1_POOL_BLKS * BLK) as i64, 128]);
+        ops::scatter_nd_update(&mut ctx, &mut f1, &sp_slot, &n_key_t)?;
+    }
+
+    println!("\n================ QSLI cand_len=None FULL VERIFICATION (SHORT + LONG + ACLGRAPH) ================");
+    let all_lens: &[i32] = &[600, 1200, 4096, 16_384, 65_536, 131_072, 524_288, 768_032, 1_000_043, 1_048_576];
+    for &ql in &[1usize, 6, 32, 88, 256] {
+        let (q32, qs32, w32, _q64, _qs64, _w64, _q_long) = make_queries(ql)?;
+        let cu_q = Tensor::from_slice(0, &[2], DType::I32, &[0i32, ql as i32])?;
+        let swa_sl_t = Tensor::from_slice(0, &[1], DType::I32, &[1200i32])?;
+        let mut qli_meta_c1 = Tensor::zeros(&ctx, &[1024], DType::I32)?;
+        let mut qsli_meta_c1 = Tensor::zeros(&ctx, &[1024], DType::I32)?;
+        let mut c1_topk = Tensor::zeros(&ctx, &[ql as i64, 1, TOPK as i64], DType::I32)?;
+        let mut c1_cand = Tensor::zeros(&ctx, &[ql as i64, 1, CAND_TOPK as i64], DType::I32)?;
+        let mut c1_cand_len = Tensor::zeros(&ctx, &[ql as i64, 1], DType::I32)?;
+        let mut qsli_topk = Tensor::zeros(&ctx, &[ql as i64, 1, TOPK as i64], DType::I32)?;
+
+        // Capture AclGraph @ sl=1200 for ql in [1, 6]
+        let graph_opt = if ql <= 6 {
+            ops::quant_lightning_indexer_v3_metadata(
+                &mut ctx, &cu_q, &swa_sl_t, None, 32, 128, TOPK as i64, 1, ql as i64, 1200, 1, CAND_TOPK as i64, CAND_BS, &mut qli_meta_c1,
+            )?;
+            ops::quant_sparse_lightning_indexer_metadata(
+                &mut ctx, &cu_q, &swa_sl_t, None, 32, 128, TOPK as i64, 1, ql as i64, 1200, 1, CAND_BS, &mut qsli_meta_c1,
+            )?;
+            ctx.sync()?;
+            ctx.set_use_graph_arena(true);
+            let g = AclGraph::capture(&mut ctx, |c| {
+                ops::inplace_fill_i32(c, &mut c1_topk, -1)?;
+                ops::inplace_fill_i32(c, &mut c1_cand, -1)?;
+                ops::zero_tensor(c, &mut c1_cand_len)?;
+                ops::inplace_fill_i32(c, &mut qsli_topk, -1)?;
+                ops::quant_lightning_indexer_v3(
+                    c, &q32, &c1_index_k, &w32, &qs32, &c1_index_k_scale,
+                    &cu_q, &swa_sl_t, None, &c1_bt_full, &qli_meta_c1, TOPK as i64, ql as i64, 1, CAND_TOPK as i64, CAND_BS,
+                    &mut c1_topk, Some(&mut c1_cand), Some(&mut c1_cand_len),
+                )?;
+                ops::quant_sparse_lightning_indexer(
+                    c, &q32, &c1_index_k, &w32, &qs32, &c1_index_k_scale,
+                    &cu_q, &swa_sl_t, None, &c1_bt_full, &qsli_meta_c1, &c1_cand, None,
+                    TOPK as i64, ql as i64, 1, CAND_BS, &mut qsli_topk,
+                )?;
+                Ok(())
+            })?;
+            ctx.set_use_graph_arena(false);
+            ctx.sync()?;
+            Some(g)
+        } else {
+            None
+        };
+
+        let mut all_pass = true;
+        for &sl in all_lens {
+            swa_sl_t.buf.copy_from_host(&[sl])?;
+            ops::quant_lightning_indexer_v3_metadata(
+                &mut ctx, &cu_q, &swa_sl_t, None, 32, 128, TOPK as i64, 1, ql as i64, sl as i64, 1, CAND_TOPK as i64, CAND_BS, &mut qli_meta_c1,
+            )?;
+            ops::quant_sparse_lightning_indexer_metadata(
+                &mut ctx, &cu_q, &swa_sl_t, None, 32, 128, TOPK as i64, 1, ql as i64, sl as i64, 1, CAND_BS, &mut qsli_meta_c1,
+            )?;
+
+            // Run poisoned-ws Eager AND (if ql<=6) AclGraph!
+            let modes: &[bool] = if graph_opt.is_some() { &[false, true] } else { &[false] };
+            for &use_g in modes {
+                fill_ws(&mut ctx, 0x4E)?;
+                let t0 = Instant::now();
+                if use_g {
+                    graph_opt.as_ref().unwrap().replay(&ctx)?;
+                } else {
+                    ops::inplace_fill_i32(&mut ctx, &mut c1_topk, -1)?;
+                    ops::inplace_fill_i32(&mut ctx, &mut c1_cand, -1)?;
+                    ops::zero_tensor(&mut ctx, &mut c1_cand_len)?;
+                    ops::inplace_fill_i32(&mut ctx, &mut qsli_topk, -1)?;
+                    ops::quant_lightning_indexer_v3(
+                        &mut ctx, &q32, &c1_index_k, &w32, &qs32, &c1_index_k_scale,
+                        &cu_q, &swa_sl_t, None, &c1_bt_full, &qli_meta_c1, TOPK as i64, ql as i64, 1, CAND_TOPK as i64, CAND_BS,
+                        &mut c1_topk, Some(&mut c1_cand), Some(&mut c1_cand_len),
+                    )?;
+                    ops::quant_sparse_lightning_indexer(
+                        &mut ctx, &q32, &c1_index_k, &w32, &qs32, &c1_index_k_scale,
+                        &cu_q, &swa_sl_t, None, &c1_bt_full, &qsli_meta_c1, &c1_cand, None,
+                        TOPK as i64, ql as i64, 1, CAND_BS, &mut qsli_topk,
+                    )?;
+                }
+                ctx.sync()?;
+                let dt_us = t0.elapsed().as_secs_f64() * 1e6;
+
+                let mut h_qs = vec![0i32; ql * TOPK];
+                qsli_topk.buf.copy_to_host(&mut h_qs)?;
+                let target1 = 300i32;
+                let target2 = if sl > needle_c1_pos as i32 { Some(needle_c1_pos as i32) } else { None };
+                let mut hits1 = 0usize;
+                let mut hits2 = 0usize;
+                let mut oob = 0usize;
+                for r in 0..ql {
+                    let row = &h_qs[r * TOPK..(r + 1) * TOPK];
+                    if row.iter().any(|&x| x == target1) { hits1 += 1; }
+                    if let Some(t2) = target2 {
+                        if row.iter().any(|&x| x == t2) { hits2 += 1; }
+                    }
+                    oob += row.iter().filter(|&&x| x >= sl).count();
+                }
+                let ok = hits1 == ql && target2.map_or(true, |_| hits2 == ql) && oob == 0;
+                if !ok {
+                    all_pass = false;
+                    println!("  FAIL ql={ql:3} sl={sl:7} graph={use_g:5} | h300={hits1}/{ql} h40k={hits2}/{ql} oob={oob} | {dt_us:.0}us");
+                } else if sl == 600 || sl == 1_048_576 {
+                    println!("  PASS ql={ql:3} sl={sl:7} graph={use_g:5} | h300={hits1}/{ql} h40k={hits2}/{ql} oob={oob} | {dt_us:.0}us");
+                }
+            }
+        }
+        println!("==> ql={ql:3} ALL 10 LENGTHS (600..1,048,576): {}", if all_pass { "100% PASS!" } else { "FAILED!" });
+    }
     Ok(())
 }

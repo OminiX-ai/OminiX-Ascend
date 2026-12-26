@@ -111,10 +111,15 @@ pub struct PinResult {
 pub struct DpKvStats {
     pub dp_idx: usize,
     pub usable_blocks: usize,
+    pub usable_swa_blocks: usize,
+    pub usable_c1_blocks: usize,
+    pub usable_c2_blocks: usize,
     pub free_swa_blocks: usize,
+    pub free_c1_blocks: usize,
     pub free_c2_blocks: usize,
     pub pinned_contexts: usize,
     pub pinned_swa_blocks: usize,
+    pub pinned_c1_blocks: usize,
     pub apc_chunks: usize,
     pub active_seqs: usize,
     pub waiting_seqs: usize,
@@ -478,6 +483,28 @@ fn adaptive_spec_k(max_b_dp: usize, max_spec_k: usize) -> usize {
     max_spec_k.min(cap)
 }
 
+#[inline]
+fn adaptive_prefill_chunk_cap(max_batched_tokens: usize, current_computed_len: usize) -> usize {
+    if current_computed_len < 131_072 {
+        return max_batched_tokens;
+    }
+    static LONG_CHUNK_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let ov = *LONG_CHUNK_OVERRIDE.get_or_init(|| {
+        std::env::var("DSV41_LONG_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 128)
+    });
+    if let Some(c) = ov {
+        return max_batched_tokens.min(c);
+    }
+    if current_computed_len < 262_144 {
+        max_batched_tokens.min(1024)
+    } else {
+        max_batched_tokens.min(512)
+    }
+}
+
 struct ActiveSeq {
     seq_slot: usize,
     all_ids: Vec<i32>,
@@ -496,6 +523,7 @@ struct ActiveSeq {
     last_apc_hash: u64,
     kdn_hasher: PrefixChainHasher,
     swa_blocks: Vec<i32>,
+    c1_blocks: Vec<i32>,
     c2_blocks: Vec<i32>,
     sampling: SamplingParams,
     rng: Rng64,
@@ -800,12 +828,40 @@ struct DpReplicaState {
 impl DpReplicaState {
     #[allow(dead_code)]
     fn new(num_blocks: usize, max_seqs: usize) -> Self {
-        Self::new_with_dp(0, num_blocks, max_seqs, "dsv41".into(), DSV41_PROFILE_ID.into())
+        Self::new_with_dp(
+            0,
+            num_blocks,
+            num_blocks,
+            num_blocks,
+            max_seqs,
+            "dsv41".into(),
+            DSV41_PROFILE_ID.into(),
+        )
+    }
+
+    #[allow(dead_code)]
+    fn new_3pool(
+        num_swa_blocks: usize,
+        num_c1_blocks: usize,
+        num_c2_blocks: usize,
+        max_seqs: usize,
+    ) -> Self {
+        Self::new_with_dp(
+            0,
+            num_swa_blocks,
+            num_c1_blocks,
+            num_c2_blocks,
+            max_seqs,
+            "dsv41".into(),
+            DSV41_PROFILE_ID.into(),
+        )
     }
 
     fn new_with_dp(
         dp_idx: usize,
-        num_blocks: usize,
+        num_swa_blocks: usize,
+        num_c1_blocks: usize,
+        num_c2_blocks: usize,
         max_seqs: usize,
         kdn_model_id: String,
         kdn_profile_id: String,
@@ -818,7 +874,7 @@ impl DpReplicaState {
             dp_idx,
             kdn_model_id,
             kdn_profile_id,
-            blk_mgr: PrefixBlockManager::new(num_blocks),
+            blk_mgr: PrefixBlockManager::new_3pool(num_swa_blocks, num_c1_blocks, num_c2_blocks),
             free_seq_slots,
             waiting: VecDeque::new(),
             active: Vec::new(),
@@ -826,6 +882,66 @@ impl DpReplicaState {
             tick: 0,
             admit_blocked_by_kv: false,
         }
+    }
+
+    /// Ensure `active[idx]` holds live physical blocks across all 3 pools for `[start_pos .. end_pos)`:
+    /// - `c1_blocks`: `0..ceil(end_pos / 128)`
+    /// - `c2_blocks`: `0..(end_pos / 2 / 128 + 1)`
+    /// - `swa_blocks`: live (`> 0`) for active window `start_pos / 128 .. ceil(end_pos / 128)` (older retired slots stay `0`!).
+    fn ensure_seq_blocks_for_range(&mut self, idx: usize, start_pos: usize, end_pos: usize) -> bool {
+        let need_c1 = (end_pos + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+        let need_c2 = ((end_pos / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+        let start_swa_blk = start_pos / KV_BLOCK_SIZE;
+
+        while self.active[idx].c1_blocks.len() < need_c1 {
+            match self.blk_mgr.alloc_c1_block() {
+                Ok(b) => self.active[idx].c1_blocks.push(b),
+                Err(_) => {
+                    if self.blk_mgr.evict_oldest_pin() {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        }
+        while self.active[idx].c2_blocks.len() < need_c2 {
+            match self.blk_mgr.alloc_c2_block() {
+                Ok(b) => self.active[idx].c2_blocks.push(b),
+                Err(_) => {
+                    if self.blk_mgr.evict_oldest_pin() {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+        }
+        if self.active[idx].swa_blocks.len() < start_swa_blk {
+            self.active[idx].swa_blocks.resize(start_swa_blk, 0);
+        }
+        for slot_i in start_swa_blk..need_c1 {
+            let needs_alloc = slot_i >= self.active[idx].swa_blocks.len()
+                || self.active[idx].swa_blocks[slot_i] <= 0;
+            if !needs_alloc {
+                continue;
+            }
+            let blk = loop {
+                match self.blk_mgr.alloc_swa_block() {
+                    Ok(b) => break b,
+                    Err(_) => {
+                        if self.blk_mgr.evict_oldest_pin() {
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+            };
+            if slot_i < self.active[idx].swa_blocks.len() {
+                self.active[idx].swa_blocks[slot_i] = blk;
+            } else {
+                self.active[idx].swa_blocks.push(blk);
+            }
+        }
+        true
     }
 
     /// Insert into `waiting` ordered by descending OASP `priority` (FIFO within equal priority).
@@ -884,7 +1000,7 @@ impl DpReplicaState {
             if self.active[idx].tx.is_closed() {
                 let seq = self.active.swap_remove(idx);
                 self.blk_mgr
-                    .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                    .free_sequence_blocks(&seq.swa_blocks, &seq.c1_blocks, &seq.c2_blocks);
                 self.free_seq_slots.push_back(seq.seq_slot);
                 freed_active += 1;
             }
@@ -927,7 +1043,8 @@ impl DpReplicaState {
         if self.admit_blocked_by_kv {
             return;
         }
-        let usable = self.blk_mgr.usable_blocks();
+        let usable_c1 = self.blk_mgr.usable_c1_blocks();
+        let usable_c2 = self.blk_mgr.usable_c2_blocks();
         while self.active.len() < max_seqs_per_dp && !self.waiting.is_empty() {
             if self.waiting.front().unwrap().tx().is_closed() {
                 self.waiting.pop_front();
@@ -976,18 +1093,19 @@ impl DpReplicaState {
                 WaitingItem::New(r) if r.warm_only => (r.prompt_ids.len() / 256) * 256,
                 other => other.ids().len(),
             };
-            let need_swa = (ids_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+            let need_c1 = (ids_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             let need_c2 = ((ids_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
 
             // Reject / terminate oversized single requests immediately so they never head-of-line block!
-            if need_swa > usable || need_c2 > usable {
+            if need_c1 > usable_c1 || need_c2 > usable_c2 {
                 match self.waiting.pop_front().unwrap() {
                     WaitingItem::New(req) => {
                         let _ = req.tx.send(StreamEvent::Error(format!(
-                            "Prompt length {} exceeds per-DP KV cache capacity ({} tokens / {} blocks)",
+                            "Prompt length {} exceeds per-DP KV cache capacity ({} tokens / c1={} c2={})",
                             ids_len,
-                            usable * KV_BLOCK_SIZE,
-                            usable
+                            usable_c1.min(usable_c2 * 2) * KV_BLOCK_SIZE,
+                            usable_c1,
+                            usable_c2,
                         )));
                     }
                     WaitingItem::Preempted(mut seq) => {
@@ -998,9 +1116,14 @@ impl DpReplicaState {
             }
 
             // Leave decode headroom when admitting a 2nd+ concurrent sequence to avoid immediate thrash-preemption
-            let (headroom_swa, headroom_c2) = if self.active.is_empty() { (0, 0) } else { (4, 2) };
+            let (headroom_swa, headroom_c1, headroom_c2) = if self.active.is_empty() {
+                (0, 0, 0)
+            } else {
+                (4, 4, 2)
+            };
             while !self.active.is_empty()
                 && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c1_blocks() < headroom_c1
                     || self.blk_mgr.free_c2_blocks() < headroom_c2)
             {
                 if !self.blk_mgr.evict_oldest_pin() {
@@ -1009,6 +1132,7 @@ impl DpReplicaState {
             }
             if !self.active.is_empty()
                 && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c1_blocks() < headroom_c1
                     || self.blk_mgr.free_c2_blocks() < headroom_c2)
             {
                 self.admit_blocked_by_kv = true;
@@ -1031,13 +1155,15 @@ impl DpReplicaState {
             };
             let prev_apc_q = self.blk_mgr.prefix_cache_queries;
             let prev_apc_h = self.blk_mgr.prefix_cache_hits;
-            let (mut swa_blocks, mut c2_blocks, matched_tokens, last_hash) =
+            let (swa_blocks, mut c1_blocks, mut c2_blocks, matched_tokens, last_hash) =
                 self.blk_mgr.match_prefix(item.cache_key());
 
+            // Pre-reserve C1 + C2 Long KV for the full prompt; SWA ring blocks are allocated lazily
+            // per prefill chunk & recycled immediately after each step (enabling 1M context!).
             let mut alloc_ok = true;
-            while swa_blocks.len() < need_swa {
-                match self.blk_mgr.alloc_swa_block() {
-                    Ok(b) => swa_blocks.push(b),
+            while c1_blocks.len() < need_c1 {
+                match self.blk_mgr.alloc_c1_block() {
+                    Ok(b) => c1_blocks.push(b),
                     Err(_) => {
                         if self.blk_mgr.evict_oldest_pin() {
                             continue;
@@ -1062,6 +1188,7 @@ impl DpReplicaState {
             while alloc_ok
                 && !self.active.is_empty()
                 && (self.blk_mgr.free_swa_blocks() < headroom_swa
+                    || self.blk_mgr.free_c1_blocks() < headroom_c1
                     || self.blk_mgr.free_c2_blocks() < headroom_c2)
             {
                 if !self.blk_mgr.evict_oldest_pin() {
@@ -1070,7 +1197,8 @@ impl DpReplicaState {
                 }
             }
             if !alloc_ok {
-                self.blk_mgr.free_sequence_blocks(&swa_blocks, &c2_blocks);
+                self.blk_mgr
+                    .free_sequence_blocks(&swa_blocks, &c1_blocks, &c2_blocks);
                 self.blk_mgr.prefix_cache_queries = prev_apc_q;
                 self.blk_mgr.prefix_cache_hits = prev_apc_h;
                 self.free_seq_slots.push_front(seq_slot);
@@ -1117,6 +1245,7 @@ impl DpReplicaState {
                         last_apc_hash: last_hash,
                         kdn_hasher,
                         swa_blocks,
+                        c1_blocks,
                         c2_blocks,
                         sampling: req.sampling,
                         rng: Rng64::new(seed),
@@ -1138,6 +1267,7 @@ impl DpReplicaState {
                 WaitingItem::Preempted(mut seq) => {
                     seq.seq_slot = seq_slot;
                     seq.swa_blocks = swa_blocks;
+                    seq.c1_blocks = c1_blocks;
                     seq.c2_blocks = c2_blocks;
                     seq.computed_len = matched_tokens;
                     seq.sealed_chunks = matched_tokens / 256;
@@ -1163,44 +1293,19 @@ impl DpReplicaState {
     ) {
         'retry: loop {
             for idx in 0..self.active.len() {
-                let target_end = {
+                let (start_pos, target_end) = {
                     let seq = &self.active[idx];
-                    if seq.computed_len + 1 == seq.all_ids.len() && !seq.draft_tokens.is_empty() {
-                        seq.computed_len + 1 + seq.draft_tokens.len()
+                    let sp = seq.computed_len;
+                    let te = if sp + 1 == seq.all_ids.len() && !seq.draft_tokens.is_empty() {
+                        sp + 1 + seq.draft_tokens.len()
                     } else {
-                        seq.all_ids
-                            .len()
-                            .min(seq.computed_len + max_batched_tokens)
-                    }
+                        let cap = adaptive_prefill_chunk_cap(max_batched_tokens, sp);
+                        seq.all_ids.len().min(sp + cap)
+                    };
+                    (sp, te)
                 };
-                let need_swa = (target_end + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-                let need_c2 = ((target_end / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
 
-                let mut oom = false;
-                while self.active[idx].swa_blocks.len() < need_swa {
-                    match self.blk_mgr.alloc_swa_block() {
-                        Ok(blk) => self.active[idx].swa_blocks.push(blk),
-                        Err(_) => {
-                            if self.blk_mgr.evict_oldest_pin() {
-                                continue;
-                            }
-                            oom = true;
-                            break;
-                        }
-                    }
-                }
-                while !oom && self.active[idx].c2_blocks.len() < need_c2 {
-                    match self.blk_mgr.alloc_c2_block() {
-                        Ok(blk) => self.active[idx].c2_blocks.push(blk),
-                        Err(_) => {
-                            if self.blk_mgr.evict_oldest_pin() {
-                                continue;
-                            }
-                            oom = true;
-                            break;
-                        }
-                    }
-                }
+                let oom = !self.ensure_seq_blocks_for_range(idx, start_pos, target_end);
                 if oom {
                     if self.active.len() > 1 {
                         // Priority-aware lossless preemption: evict the lowest-priority active
@@ -1209,13 +1314,17 @@ impl DpReplicaState {
                             .min_by_key(|&i| (self.active[i].priority, usize::MAX - i))
                             .unwrap_or(self.active.len() - 1);
                         let mut victim = self.active.remove(victim_idx);
-                        self.blk_mgr
-                            .free_sequence_blocks(&victim.swa_blocks, &victim.c2_blocks);
+                        self.blk_mgr.free_sequence_blocks(
+                            &victim.swa_blocks,
+                            &victim.c1_blocks,
+                            &victim.c2_blocks,
+                        );
                         self.free_seq_slots.push_back(victim.seq_slot);
                         let v_len = victim.all_ids.len();
                         let v_gen = victim.generated_tokens;
                         let v_prio = victim.priority;
                         victim.swa_blocks.clear();
+                        victim.c1_blocks.clear();
                         victim.c2_blocks.clear();
                         victim.draft_tokens.clear();
                         victim.computed_len = 0;
@@ -1225,10 +1334,11 @@ impl DpReplicaState {
                         self.admit_blocked_by_kv = true;
                         metrics.kv_preemptions_total.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
-                            "DP {dp_rank} KV cache pressure (free_swa={}, free_c2={}): \
+                            "DP {dp_rank} KV cache pressure (free_swa={}, free_c1={}, free_c2={}): \
                              preempted seq (priority={v_prio}, total_len={v_len}, generated={v_gen}); \
                              remaining active={}, waiting={}",
                             self.blk_mgr.free_swa_blocks(),
+                            self.blk_mgr.free_c1_blocks(),
                             self.blk_mgr.free_c2_blocks(),
                             self.active.len(),
                             self.waiting.len()
@@ -1244,14 +1354,19 @@ impl DpReplicaState {
                         let mut seq = self.active.pop().unwrap();
                         tracing::warn!(
                             "DP {dp_rank} single sequence reached physical KV capacity \
-                             (total_len={}, generated={}, usable_blocks={}); finishing with finish_reason=length",
+                             (total_len={}, generated={}, usable_swa={}, usable_c1={}, usable_c2={}); finishing with finish_reason=length",
                             seq.all_ids.len(),
                             seq.generated_tokens,
-                            self.blk_mgr.usable_blocks()
+                            self.blk_mgr.usable_swa_blocks(),
+                            self.blk_mgr.usable_c1_blocks(),
+                            self.blk_mgr.usable_c2_blocks(),
                         );
                         finish_seq_with_reason(&mut seq, "length");
-                        self.blk_mgr
-                            .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                        self.blk_mgr.free_sequence_blocks(
+                            &seq.swa_blocks,
+                            &seq.c1_blocks,
+                            &seq.c2_blocks,
+                        );
                         self.free_seq_slots.push_back(seq.seq_slot);
                         self.admit_blocked_by_kv = false;
                         break 'retry;
@@ -1300,32 +1415,19 @@ impl DpReplicaState {
         cu_seqlens_q.push(0);
         let mut seq_lens = Vec::with_capacity(b);
         let mut swa_block_tables = Vec::with_capacity(b);
+        let mut c1_block_tables = Vec::with_capacity(b);
         let mut c2_block_tables = Vec::with_capacity(b);
         let mut need_top_lp = 0usize;
         let mut need_full_logits = false;
         let mut entries = Vec::with_capacity(b);
 
-        for (idx, seq) in self.active.iter_mut().enumerate() {
-            let start_pos = seq.computed_len;
+        for idx in 0..b {
+            let start_pos = self.active[idx].computed_len;
             let end_pos = start_pos + q_len;
-            let need_swa = (end_pos + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-            let need_c2 = ((end_pos / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
-            let mut oom = false;
-            while seq.swa_blocks.len() < need_swa {
-                match self.blk_mgr.alloc_swa_block() {
-                    Ok(blk) => seq.swa_blocks.push(blk),
-                    Err(_) => { oom = true; break; }
-                }
-            }
-            while !oom && seq.c2_blocks.len() < need_c2 {
-                match self.blk_mgr.alloc_c2_block() {
-                    Ok(blk) => seq.c2_blocks.push(blk),
-                    Err(_) => { oom = true; break; }
-                }
-            }
-            if oom {
+            if !self.ensure_seq_blocks_for_range(idx, start_pos, end_pos) {
                 continue;
             }
+            let seq = &self.active[idx];
             let anchor = seq.all_ids[start_pos];
             let mut cand = Vec::with_capacity(q_len);
             cand.push(anchor);
@@ -1354,6 +1456,7 @@ impl DpReplicaState {
             cu_seqlens_q.push(token_ids.len() as i32);
             seq_lens.push(end_pos as i32);
             swa_block_tables.push(seq.swa_blocks.clone());
+            c1_block_tables.push(seq.c1_blocks.clone());
             c2_block_tables.push(seq.c2_blocks.clone());
             if seq.sampling.top_logprobs > need_top_lp {
                 need_top_lp = seq.sampling.top_logprobs;
@@ -1376,6 +1479,7 @@ impl DpReplicaState {
             cu_seqlens_q,
             seq_lens,
             swa_block_tables,
+            c1_block_tables,
             c2_block_tables,
             logit_token_indices: (0..t_tot).collect(),
             return_top_logprobs: need_top_lp,
@@ -1403,6 +1507,7 @@ impl DpReplicaState {
         let mut cu_seqlens_q = vec![0i32];
         let mut seq_lens = Vec::new();
         let mut swa_block_tables = Vec::new();
+        let mut c1_block_tables = Vec::new();
         let mut c2_block_tables = Vec::new();
         let mut logit_token_indices = Vec::new();
         let mut vision_row_indices = Vec::new();
@@ -1430,15 +1535,18 @@ impl DpReplicaState {
         });
 
         for idx in order {
-            let seq = &mut self.active[idx];
-            let remaining = seq.all_ids.len().saturating_sub(seq.computed_len);
+            let (start, remaining) = {
+                let seq = &self.active[idx];
+                (seq.computed_len, seq.all_ids.len().saturating_sub(seq.computed_len))
+            };
             if remaining == 0 {
                 continue;
             }
             let chunk = if remaining == 1 {
                 1
             } else {
-                let take = remaining.min(prefill_budget);
+                let cap = adaptive_prefill_chunk_cap(prefill_budget, start);
+                let take = remaining.min(cap);
                 if take == 0 {
                     continue;
                 }
@@ -1446,27 +1554,11 @@ impl DpReplicaState {
                 take
             };
 
-            let start = seq.computed_len;
             let end = start + chunk;
-            // Ensure enough KV blocks allocated for `end`
-            let need_swa = (end + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-            let need_c2 = ((end / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
-            let mut oom = false;
-            while seq.swa_blocks.len() < need_swa {
-                match self.blk_mgr.alloc_swa_block() {
-                    Ok(b) => seq.swa_blocks.push(b),
-                    Err(_) => { oom = true; break; }
-                }
-            }
-            while !oom && seq.c2_blocks.len() < need_c2 {
-                match self.blk_mgr.alloc_c2_block() {
-                    Ok(b) => seq.c2_blocks.push(b),
-                    Err(_) => { oom = true; break; }
-                }
-            }
-            if oom {
+            if !self.ensure_seq_blocks_for_range(idx, start, end) {
                 continue;
             }
+            let seq = &self.active[idx];
 
             let batch_tok_base = token_ids.len();
             for pos in start..end {
@@ -1501,6 +1593,7 @@ impl DpReplicaState {
             cu_seqlens_q.push(token_ids.len() as i32);
             seq_lens.push(end as i32);
             swa_block_tables.push(seq.swa_blocks.clone());
+            c1_block_tables.push(seq.c1_blocks.clone());
             c2_block_tables.push(seq.c2_blocks.clone());
 
             let produces_token = end == seq.all_ids.len() && !seq.warm_only;
@@ -1532,6 +1625,7 @@ impl DpReplicaState {
             cu_seqlens_q,
             seq_lens,
             swa_block_tables,
+            c1_block_tables,
             c2_block_tables,
             logit_token_indices,
             return_top_logprobs: need_top_lp,
@@ -2026,12 +2120,12 @@ fn handle_kdn_import(
         );
     }
 
-    // 2) Pick target DP replica (explicit dp_idx, or DP with most free SWA blocks)
+    // 2) Pick target DP replica (explicit dp_idx, or DP with most free C1 Long-KV blocks)
     let target_dp = if let Some(p) = req.preferred_dp.filter(|&d| d < dp_size) {
         p
     } else {
         (0..dp_size)
-            .max_by_key(|&d| replicas[d].blk_mgr.free_swa_blocks())
+            .max_by_key(|&d| replicas[d].blk_mgr.free_c1_blocks())
             .unwrap_or(0)
     };
 
@@ -2081,6 +2175,7 @@ fn handle_kdn_import(
             any_swa_elided = true;
         }
         let prefix_tokens = frame.token_start + frame.token_count;
+        let need_swa_b1 = !decoded.host.swa_window.is_empty();
         let (blocks, fresh) = replicas[target_dp]
             .blk_mgr
             .allocate_and_seal_kdn_chunk(
@@ -2088,6 +2183,7 @@ fn handle_kdn_import(
                 apc_hashes[idx],
                 prefix_tokens,
                 *wire_len as u64,
+                need_swa_b1,
                 now_ms,
             )
             .map_err(|e| format!("allocate Ascend KV blocks for {}: {e:#}", frame.chunk_id.short_hex()))?;
@@ -2183,7 +2279,9 @@ fn scheduler_loop(
         .map(|dp| {
             DpReplicaState::new_with_dp(
                 dp,
-                engine.num_kv_blocks,
+                engine.num_swa_blocks,
+                engine.num_c1_blocks,
+                engine.num_c2_blocks,
                 engine.max_seqs,
                 model_name.clone(),
                 kdn_profile_id.clone(),
@@ -2284,10 +2382,15 @@ fn scheduler_loop(
                             .map(|(dp, rep)| DpKvStats {
                                 dp_idx: dp,
                                 usable_blocks: rep.blk_mgr.usable_blocks(),
+                                usable_swa_blocks: rep.blk_mgr.usable_swa_blocks(),
+                                usable_c1_blocks: rep.blk_mgr.usable_c1_blocks(),
+                                usable_c2_blocks: rep.blk_mgr.usable_c2_blocks(),
                                 free_swa_blocks: rep.blk_mgr.free_swa_blocks(),
+                                free_c1_blocks: rep.blk_mgr.free_c1_blocks(),
                                 free_c2_blocks: rep.blk_mgr.free_c2_blocks(),
                                 pinned_contexts: rep.blk_mgr.pinned_context_count(),
                                 pinned_swa_blocks: rep.blk_mgr.pinned_swa_block_count(),
+                                pinned_c1_blocks: rep.blk_mgr.pinned_c1_block_count(),
                                 apc_chunks: rep.blk_mgr.apc_chunk_count(),
                                 active_seqs: rep.active.len(),
                                 waiting_seqs: rep.waiting.len(),
@@ -2397,12 +2500,12 @@ fn scheduler_loop(
                     .iter()
                     .map(|r| r.blk_mgr.probe_prefix_hit_tokens(ckey))
                     .collect();
-                let free_swa: Vec<usize> = replicas
+                let free_c1: Vec<usize> = replicas
                     .iter()
-                    .map(|r| r.blk_mgr.free_swa_blocks())
+                    .map(|r| r.blk_mgr.free_c1_blocks())
                     .collect();
-                let need_swa = (req.prompt_ids.len() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-                select_target_dp(&loads, &hits, &free_swa, need_swa, req.preferred_dp)
+                let need_c1 = (req.prompt_ids.len() + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                select_target_dp(&loads, &hits, &free_c1, need_c1, req.preferred_dp)
             };
             if replicas[target_dp].waiting.is_empty() {
                 replicas[target_dp].admit_blocked_by_kv = false;
@@ -2413,7 +2516,7 @@ fn scheduler_loop(
         // Update live OASP pin metrics
         let total_pinned_blocks: usize = replicas
             .iter()
-            .map(|r| r.blk_mgr.pinned_swa_block_count())
+            .map(|r| r.blk_mgr.pinned_c1_block_count())
             .sum();
         let total_pinned_ctxs: usize = replicas
             .iter()
@@ -2563,7 +2666,11 @@ fn scheduler_loop(
                 for rep in &mut replicas {
                     for seq in rep.active.drain(..) {
                         let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
-                        rep.blk_mgr.free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                        rep.blk_mgr.free_sequence_blocks(
+                            &seq.swa_blocks,
+                            &seq.c1_blocks,
+                            &seq.c2_blocks,
+                        );
                         rep.free_seq_slots.push_back(seq.seq_slot);
                     }
                 }
@@ -2895,8 +3002,14 @@ fn scheduler_loop(
                             all_decode = false;
                             break;
                         }
-                        let need_swa = (s.computed_len + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-                        extra_swa_needed += need_swa.saturating_sub(s.swa_blocks.len());
+                        let ap = s.computed_len;
+                        let start_blk = ap / KV_BLOCK_SIZE;
+                        let need_swa = (ap + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
+                        for bi in start_blk..need_swa {
+                            if bi >= s.swa_blocks.len() || s.swa_blocks[bi] <= 0 {
+                                extra_swa_needed += 1;
+                            }
+                        }
                     }
                     let all_decode = surviving > 0
                         && all_decode
@@ -2913,13 +3026,23 @@ fn scheduler_loop(
                                 continue;
                             }
                             let ap = seq.computed_len;
+                            let start_blk = ap / KV_BLOCK_SIZE;
                             let need_swa = (ap + k_next + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-                            while seq.swa_blocks.len() < need_swa {
-                                let blk = rep
-                                    .blk_mgr
-                                    .alloc_swa_block()
-                                    .expect("pre-checked free_swa_blocks");
-                                seq.swa_blocks.push(blk);
+                            if seq.swa_blocks.len() < start_blk {
+                                seq.swa_blocks.resize(start_blk, 0);
+                            }
+                            for bi in start_blk..need_swa {
+                                if bi >= seq.swa_blocks.len() || seq.swa_blocks[bi] <= 0 {
+                                    let blk = rep
+                                        .blk_mgr
+                                        .alloc_swa_block()
+                                        .expect("pre-checked free_swa_blocks");
+                                    if bi < seq.swa_blocks.len() {
+                                        seq.swa_blocks[bi] = blk;
+                                    } else {
+                                        seq.swa_blocks.push(blk);
+                                    }
+                                }
                             }
                             anchors.push(seq.all_ids[ap]);
                             anchor_pos.push(ap as i32);
@@ -2982,21 +3105,23 @@ fn scheduler_loop(
                     let ckey = seq.cache_ids.as_deref().unwrap_or(&seq.all_ids);
                     let chunk_toks = &ckey[c * 256..(c + 1) * 256];
                     let h = PrefixBlockManager::hash_256(seq.last_apc_hash, chunk_toks);
-                    let b0 = seq.swa_blocks[c * 2];
-                    let b1 = seq.swa_blocks[c * 2 + 1];
+                    let c1_b0 = seq.c1_blocks[c * 2];
+                    let c1_b1 = seq.c1_blocks[c * 2 + 1];
                     let c2 = seq.c2_blocks[c];
+                    let swa_b1 = seq.swa_blocks.get(c * 2 + 1).copied().unwrap_or(0);
                     if let Ok(cid) = seq.kdn_hasher.push_block(chunk_toks) {
                         rep.blk_mgr.seal_256_chunk_with_kdn(
-                            b0,
-                            b1,
+                            c1_b0,
+                            c1_b1,
                             c2,
+                            swa_b1,
                             h,
                             cid,
                             (c + 1) * 256,
                             seal_now_ms,
                         );
                     } else {
-                        rep.blk_mgr.seal_256_chunk(b0, b1, c2, h);
+                        rep.blk_mgr.seal_256_chunk(c1_b0, c1_b1, c2, swa_b1, h);
                     }
                     seq.last_apc_hash = h;
                     seq.sealed_chunks += 1;
@@ -3054,13 +3179,30 @@ fn scheduler_loop(
                             );
                         }
                     }
-                    rep.blk_mgr
-                        .free_sequence_blocks(&seq.swa_blocks, &seq.c2_blocks);
+                    rep.blk_mgr.free_sequence_blocks(
+                        &seq.swa_blocks,
+                        &seq.c1_blocks,
+                        &seq.c2_blocks,
+                    );
                     rep.free_seq_slots.push_back(seq.seq_slot);
                     retired_any = true;
                 }
             }
-            if retired_any {
+            // SWA sliding-window ring recycling: immediately return all SWA blocks strictly older
+            // than the trailing 256-token window back to `swa_free` AFTER DSpark & APC sealing!
+            // Target SWA (`pre_tokens=127`) and DSpark (`window_size=128`) only ever read within
+            // `[computed_len - 128 .. computed_len)`, so recycling `< (computed_len - 256) / 128`
+            // is 100% lossless and bounds a 1M-token sequence to just 2-3 live SWA blocks!
+            let mut recycled_any = false;
+            for seq in &mut rep.active {
+                let keep_from = seq.computed_len.saturating_sub(256) / KV_BLOCK_SIZE;
+                if keep_from > 0
+                    && rep.blk_mgr.recycle_seq_swa_before(&mut seq.swa_blocks, keep_from) > 0
+                {
+                    recycled_any = true;
+                }
+            }
+            if retired_any || recycled_any {
                 rep.admit_blocked_by_kv = false;
             }
         }
@@ -3207,21 +3349,21 @@ mod tests {
 
     #[test]
     fn kv_oom_lifo_preemption_and_lossless_resume() {
-        // 13 total blocks = 12 usable SWA blocks (1536 tokens)
+        // 13 total blocks = 12 usable blocks (1536 tokens)
         let mut rep = DpReplicaState::new(13, 8);
         let metrics = EngineMetrics::default();
 
-        // Seq A: 4 blocks (512 tokens), Seq B: 4 blocks (512 tokens) -> leaves 4 headroom blocks!
+        // Seq A: 4 C1 blocks (512 tokens), Seq B: 4 C1 blocks (512 tokens) -> leaves 4 headroom C1 blocks!
         let (req_a, _rx_a) = make_req(512);
         let (req_b, _rx_b) = make_req(512);
         rep.waiting.push_back(WaitingItem::New(req_a));
         rep.waiting.push_back(WaitingItem::New(req_b));
         rep.admit_waiting(8);
         assert_eq!(rep.active.len(), 2);
-        assert_eq!(rep.blk_mgr.free_swa_blocks(), 4);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 4);
 
-        // Simulate both seqs decoding until all 12 blocks are consumed:
-        // Grow Seq A by 256 tokens (needs 2 more blocks -> 6 total) and Seq B by 256 tokens (needs 2 more -> 6 total)
+        // Simulate both seqs decoding until all 12 C1 blocks are consumed:
+        // Grow Seq A by 256 tokens (needs 2 more C1 blocks -> 6 total) and Seq B by 256 tokens (needs 2 more -> 6 total)
         for s in &mut rep.active {
             for t in 0..256 {
                 s.all_ids.push(1000 + t);
@@ -3231,7 +3373,7 @@ mod tests {
         }
         rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
         assert_eq!(rep.active.len(), 2);
-        assert_eq!(rep.blk_mgr.free_swa_blocks(), 0);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 0);
         assert_eq!(metrics.kv_preemptions_total.load(Ordering::Relaxed), 0);
 
         // Now Seq A generates 1 more token crossing a 128-token block boundary -> OOM triggers LIFO preemption of B!
@@ -3252,7 +3394,7 @@ mod tests {
         // Retire seq A -> frees its blocks -> preempted seq B resumes with full state preserved!
         let seq_a = rep.active.pop().unwrap();
         rep.blk_mgr
-            .free_sequence_blocks(&seq_a.swa_blocks, &seq_a.c2_blocks);
+            .free_sequence_blocks(&seq_a.swa_blocks, &seq_a.c1_blocks, &seq_a.c2_blocks);
         rep.free_seq_slots.push_back(seq_a.seq_slot);
         rep.admit_waiting(8);
         assert_eq!(rep.active.len(), 1);
@@ -3272,7 +3414,7 @@ mod tests {
         rep.waiting.push_back(WaitingItem::New(req));
         rep.admit_waiting(4);
         assert_eq!(rep.active.len(), 1);
-        assert_eq!(rep.blk_mgr.free_swa_blocks(), 0);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 0);
 
         // Attach drafts that would push over 512 -> ensure_active_kv_or_preempt first clears drafts!
         rep.active[0].computed_len = 511;
@@ -3288,6 +3430,7 @@ mod tests {
         rep.ensure_active_kv_or_preempt(0, 2048, &metrics);
         assert_eq!(rep.active.len(), 0);
         assert_eq!(rep.blk_mgr.free_swa_blocks(), 4);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 4);
         assert_eq!(rep.blk_mgr.free_c2_blocks(), 4);
 
         match rx.try_recv().unwrap() {
@@ -3306,7 +3449,7 @@ mod tests {
         rep.waiting.push_back(WaitingItem::New(req2));
         assert_eq!(rep.active.len(), 1);
         assert_eq!(rep.waiting.len(), 1);
-        assert_eq!(rep.blk_mgr.free_swa_blocks(), 6);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 6);
 
         // Drop BOTH receivers (simulating HTTP disconnect!)
         drop(rx1);
@@ -3316,7 +3459,45 @@ mod tests {
         assert_eq!(rep.active.len(), 0);
         assert_eq!(rep.waiting.len(), 0);
         assert_eq!(rep.blk_mgr.free_swa_blocks(), 8);
+        assert_eq!(rep.blk_mgr.free_c1_blocks(), 8);
         assert_eq!(rep.blk_mgr.free_c2_blocks(), 8);
+    }
+
+    #[test]
+    fn swa_ring_scheduler_prefills_16k_prompt_with_only_16_swa_blocks() {
+        // Tiny SWA pool (17 = 16 usable = 2048 SWA tokens) vs 256 C1 + 128 C2 (32K Long KV!)
+        let mut rep = DpReplicaState::new_3pool(17, 257, 129, 4);
+        let metrics = EngineMetrics::default();
+        let (req, _rx) = make_req(16_384);
+        rep.waiting.push_back(WaitingItem::New(req));
+        rep.admit_waiting(4);
+        assert_eq!(rep.active.len(), 1);
+        assert_eq!(rep.active[0].c1_blocks.len(), 128);
+        assert_eq!(rep.active[0].c2_blocks.len(), 65);
+        assert_eq!(rep.blk_mgr.free_swa_blocks(), 16); // SWA not pre-allocated!
+
+        // Chunked prefill 1024 tokens per step (8 blocks/step) + SWA ring recycle after every step!
+        while rep.active[0].computed_len < 16_384 {
+            rep.ensure_active_kv_or_preempt(0, 1024, &metrics);
+            let (batch, sched) = rep.build_step_batch(1024);
+            assert!(!batch.is_dummy);
+            assert_eq!(sched.len(), 1);
+            let new_len = sched[0].2;
+            assert_eq!(batch.c1_block_tables[0].len(), 128);
+            // Verify every token in the active chunk has a live (>0) SWA block!
+            for &pos in &batch.positions {
+                let bid = batch.swa_block_tables[0][(pos as usize) / KV_BLOCK_SIZE];
+                assert!(bid > 0, "pos={pos} had non-live SWA block {bid}");
+            }
+            rep.active[0].computed_len = new_len;
+            let keep_from = new_len.saturating_sub(256) / KV_BLOCK_SIZE;
+            rep.blk_mgr
+                .recycle_seq_swa_before(&mut rep.active[0].swa_blocks, keep_from);
+            // Only trailing 2 blocks remain live after recycle!
+            assert!(rep.blk_mgr.free_swa_blocks() >= 14);
+        }
+        assert_eq!(rep.active[0].computed_len, 16_384);
+        assert_eq!(metrics.kv_preemptions_total.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -3353,12 +3534,14 @@ mod tests {
 
         // Seal chunk 0 of req_a so req_b hits APC before rolling back on KV headroom!
         let h0 = PrefixBlockManager::hash_256(0, &rep.active[0].all_ids[..256]);
-        let (b0, b1, c2) = (
-            rep.active[0].swa_blocks[0],
-            rep.active[0].swa_blocks[1],
+        let swa_b1 = rep.blk_mgr.alloc_swa_block().unwrap();
+        rep.active[0].swa_blocks = vec![0, swa_b1];
+        let (c1_0, c1_1, c2) = (
+            rep.active[0].c1_blocks[0],
+            rep.active[0].c1_blocks[1],
             rep.active[0].c2_blocks[0],
         );
-        rep.blk_mgr.seal_256_chunk(b0, b1, c2, h0);
+        rep.blk_mgr.seal_256_chunk(c1_0, c1_1, c2, swa_b1, h0);
 
         // Waiting seq shares chunk 0 (256 tokens) and needs 4 more blocks (768 tokens total),
         // which would leave 0 < 4 headroom -> fails admission and rolls back queries & hits!

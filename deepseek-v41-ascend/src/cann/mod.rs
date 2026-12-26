@@ -3578,17 +3578,43 @@ pub mod ops {
         // CANN 9.3.0.P257 `QuantSparseLightningIndexer` reads uninitialized scratch /
         // Ascend C SysWorkspace state from `ws` during split-K (>65,536-token, i.e. >512 blocks)
         // Top-K merges, deterministically faulting `VMS4V2.f32` (`retCode=0x26`, `errcode:(0,0x1000,0)`)
-        // when reusing a persistent workspace buffer written by preceding ops. Gate strictly on
-        // `block_table.shape[1] > 512` so `<=65,536`-token eager prefills incur zero memset overhead.
-        if !ctx.use_graph_arena
-            && block_table.shape.get(1).copied().unwrap_or(0) > 512
-            && !ws.is_null()
-            && len > 0
-        {
-            check_acl(
-                unsafe { aclrtMemsetAsync(ws, ctx.workspace_cap, 0, len as usize, ctx.stream) },
-                "aclrtMemsetAsync(qsli_workspace)",
+        // when reusing a persistent workspace buffer written by preceding ops.
+        // Use fast AIV `aclnnInplaceFillScalar(0)` (1,200 GB/s HBM -> ~0.1 ms for 115 MiB!) instead of
+        // SDMA `aclrtMemsetAsync` (~15 GB/s -> 7.7 ms!), and cover both eager & graphed paths up to 1M.
+        if block_table.shape.get(1).copied().unwrap_or(0) > 512 && !ws.is_null() && len > 0 {
+            let n_u32 = ((len as usize) + 3) / 4;
+            let ws_tensor = Tensor {
+                buf: DeviceBuf {
+                    ptr: ws,
+                    bytes: ctx.workspace_cap,
+                    device_id: ctx.device_id,
+                    owned: false,
+                },
+                shape: vec![n_u32 as i64],
+                strides: vec![1],
+                storage_shape: vec![n_u32 as i64],
+                dtype: DType::I32,
+                format: ACL_FORMAT_ND,
+            };
+            let tws = ws_tensor.to_acl()?;
+            let sc0 = AclScalarGuard::i32(0)?;
+            let mut z_ws = 0u64;
+            let mut z_exec = ptr::null_mut();
+            check_aclnn(
+                unsafe { aclnnInplaceFillScalarGetWorkspaceSize(tws.0, sc0.0, &mut z_ws, &mut z_exec) },
+                "aclnnInplaceFillScalarGetWorkspaceSize(qsli_ws)",
             )?;
+            if z_ws == 0 {
+                check_aclnn(
+                    unsafe { aclnnInplaceFillScalar(ptr::null_mut(), 0, z_exec, ctx.stream) },
+                    "aclnnInplaceFillScalar(qsli_ws)",
+                )?;
+            } else {
+                check_acl(
+                    unsafe { aclrtMemsetAsync(ws, ctx.workspace_cap, 0, len as usize, ctx.stream) },
+                    "aclrtMemsetAsync(qsli_workspace)",
+                )?;
+            }
         }
         check_aclnn(
             unsafe { aclnnQuantSparseLightningIndexer(ws, len, exec, ctx.stream) },

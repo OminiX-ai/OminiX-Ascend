@@ -500,6 +500,10 @@ fn encode_step_batch_bin(dst: &mut Vec<u8>, dp_rank: usize, b: &StepBatch) {
     for bt in &b.swa_block_tables {
         append_i32_slice_le(dst, bt);
     }
+    append_u32_le(dst, b.c1_block_tables.len() as u32);
+    for bt in &b.c1_block_tables {
+        append_i32_slice_le(dst, bt);
+    }
     append_u32_le(dst, b.c2_block_tables.len() as u32);
     for bt in &b.c2_block_tables {
         append_i32_slice_le(dst, bt);
@@ -548,6 +552,11 @@ fn decode_step_batch_bin(bin: &[u8], off: &mut usize) -> Result<(usize, StepBatc
     for _ in 0..n_swa {
         swa_block_tables.push(take_i32_slice_le(bin, off)?);
     }
+    let n_c1 = take_u32_le(bin, off)? as usize;
+    let mut c1_block_tables = Vec::with_capacity(n_c1);
+    for _ in 0..n_c1 {
+        c1_block_tables.push(take_i32_slice_le(bin, off)?);
+    }
     let n_c2 = take_u32_le(bin, off)? as usize;
     let mut c2_block_tables = Vec::with_capacity(n_c2);
     for _ in 0..n_c2 {
@@ -582,6 +591,7 @@ fn decode_step_batch_bin(bin: &[u8], off: &mut usize) -> Result<(usize, StepBatc
             cu_seqlens_q,
             seq_lens,
             swa_block_tables,
+            c1_block_tables,
             c2_block_tables,
             logit_token_indices,
             return_top_logprobs,
@@ -730,12 +740,16 @@ enum MasterBootstrap {
 struct WorkerMemReport {
     node_rank: usize,
     min_free_hbm: usize,
-    recommended_blocks: usize,
+    recommended_swa_blocks: usize,
+    recommended_c1_blocks: usize,
+    recommended_c2_blocks: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct MasterKvPlan {
-    num_kv_blocks: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MasterKvPlan {
+    pub num_swa_blocks: usize,
+    pub num_c1_blocks: usize,
+    pub num_c2_blocks: usize,
 }
 
 // =============================================================================
@@ -1303,33 +1317,43 @@ impl ClusterMaster {
         })
     }
 
-    /// Collect each worker's local free-HBM-recommended KV block count, take the cluster-wide
-    /// minimum (or `override_kv_blocks`), and broadcast the agreed `num_kv_blocks` to all workers.
+    /// Collect each worker's local free-HBM-recommended 3-pool KV block counts `(swa, c1, c2)`,
+    /// take the cluster-wide minimum (or `override_c1_blocks`), and broadcast the agreed plan to all workers.
     pub fn negotiate_kv_plan(
         &mut self,
-        local_blocks: usize,
-        override_kv_blocks: Option<usize>,
-    ) -> Result<usize> {
+        local_blocks: (usize, usize, usize),
+        override_c1_blocks: Option<usize>,
+    ) -> Result<(usize, usize, usize)> {
         let reports: Vec<(usize, WorkerMemReport, Vec<u8>)> = self
             .transport
             .read_all("read KV memory report")?;
 
-        let mut min_blocks = local_blocks;
+        let (mut min_swa, mut min_c1, mut min_c2) = local_blocks;
         for (_rank, rep, _) in &reports {
             tracing::info!(
-                "Worker node {} HBM report: min_free={:.2} GiB, recommended_kv_blocks={}",
+                "Worker node {} HBM report: min_free={:.2} GiB, recommended_blocks=(swa={}, c1={}, c2={})",
                 rep.node_rank,
                 rep.min_free_hbm as f64 / (1024.0 * 1024.0 * 1024.0),
-                rep.recommended_blocks
+                rep.recommended_swa_blocks,
+                rep.recommended_c1_blocks,
+                rep.recommended_c2_blocks,
             );
-            min_blocks = min_blocks.min(rep.recommended_blocks);
+            min_swa = min_swa.min(rep.recommended_swa_blocks);
+            min_c1 = min_c1.min(rep.recommended_c1_blocks);
+            min_c2 = min_c2.min(rep.recommended_c2_blocks);
         }
-        let agreed_blocks = override_kv_blocks.unwrap_or(min_blocks);
+        if let Some(ov_c1) = override_c1_blocks {
+            let aligned_c2 = ((ov_c1 / 2) / 16).max(2) * 16;
+            min_c2 = min_c2.min(aligned_c2);
+            min_c1 = min_c2 * 2;
+        }
         let plan = MasterKvPlan {
-            num_kv_blocks: agreed_blocks,
+            num_swa_blocks: min_swa,
+            num_c1_blocks: min_c1,
+            num_c2_blocks: min_c2,
         };
         self.transport.write_all(&plan, &[], "send KV plan")?;
-        Ok(agreed_blocks)
+        Ok((plan.num_swa_blocks, plan.num_c1_blocks, plan.num_c2_blocks))
     }
 
     /// Broadcast a lockstep `ClusterStepCmd` to every worker node BEFORE executing locally so all
@@ -1558,16 +1582,18 @@ impl ClusterWorker {
     pub fn report_and_receive_kv_plan(
         &mut self,
         min_free_hbm: usize,
-        recommended_blocks: usize,
-    ) -> Result<usize> {
+        recommended_blocks: (usize, usize, usize),
+    ) -> Result<(usize, usize, usize)> {
         let rep = WorkerMemReport {
             node_rank: self.node_rank,
             min_free_hbm,
-            recommended_blocks,
+            recommended_swa_blocks: recommended_blocks.0,
+            recommended_c1_blocks: recommended_blocks.1,
+            recommended_c2_blocks: recommended_blocks.2,
         };
         self.transport.write_frame(&rep, &[])?;
         let (plan, _): (MasterKvPlan, Vec<u8>) = self.transport.read_frame()?;
-        Ok(plan.num_kv_blocks)
+        Ok((plan.num_swa_blocks, plan.num_c1_blocks, plan.num_c2_blocks))
     }
 
     pub fn recv_cmd(&mut self) -> Result<ClusterStepCmd> {
@@ -1625,8 +1651,8 @@ mod tests {
                 &root_clone,
             )?;
 
-            let kv_blocks = master.negotiate_kv_plan(3200, None)?;
-            assert_eq!(kv_blocks, 3040);
+            let kv_blocks = master.negotiate_kv_plan((640, 8320, 4160), None)?;
+            assert_eq!(kv_blocks, (512, 8192, 4096));
 
             let mut b1 = StepBatch::dummy();
             b1.is_dummy = false;
@@ -1634,6 +1660,7 @@ mod tests {
             b1.positions = vec![10, 11];
             b1.lookbacks = vec![[1, 2, 3], [2, 3, 101]];
             b1.swa_block_tables = vec![vec![5, 6, 7]];
+            b1.c1_block_tables = vec![vec![15, 16, 17]];
             b1.c2_block_tables = vec![vec![8, 9]];
             master.broadcast_forward_step(
                 ParallelPlan::cluster_throughput(),
@@ -1694,9 +1721,9 @@ mod tests {
         assert_eq!(got_root.internal, expected_root.internal);
 
         let kv_blocks = worker
-            .report_and_receive_kv_plan(34 * 1024 * 1024 * 1024, 3040)
+            .report_and_receive_kv_plan(34 * 1024 * 1024 * 1024, (512, 8192, 4096))
             .unwrap();
-        assert_eq!(kv_blocks, 3040);
+        assert_eq!(kv_blocks, (512, 8192, 4096));
 
         match worker.recv_cmd().unwrap() {
             ClusterStepCmd::ForwardStep {
@@ -1709,6 +1736,7 @@ mod tests {
                 assert_eq!(local_dp_batches[0].0, 1);
                 assert_eq!(local_dp_batches[0].1.token_ids, vec![101, 202]);
                 assert_eq!(local_dp_batches[0].1.swa_block_tables, vec![vec![5, 6, 7]]);
+                assert_eq!(local_dp_batches[0].1.c1_block_tables, vec![vec![15, 16, 17]]);
                 assert_eq!(bucket, Some((1, 2)));
                 assert_eq!(t_local_ep, 1);
                 assert!(force_graph_capture);
@@ -1804,8 +1832,8 @@ mod tests {
             };
             let mut master =
                 ClusterMaster::accept_and_bootstrap(&cfg, plan, &dummy_model(true), &root_clone)?;
-            let kv_blocks = master.negotiate_kv_plan(4000, None)?;
-            assert_eq!(kv_blocks, 3500);
+            let kv_blocks = master.negotiate_kv_plan((640, 9600, 4800), None)?;
+            assert_eq!(kv_blocks, (512, 8320, 4160));
 
             let mut batches = Vec::with_capacity(4);
             for dp in 0..4usize {
@@ -1852,11 +1880,11 @@ mod tests {
                 let (mut worker, got_root) =
                     ClusterWorker::connect_and_bootstrap(&wcfg, plan, &dummy_model(true)).unwrap();
                 assert_eq!(got_root.internal, exp_root.internal);
-                let my_blocks = if node_rank == 2 { 3500 } else { 3800 };
+                let my_blocks = if node_rank == 2 { (512, 8320, 4160) } else { (640, 9000, 4500) };
                 let agreed = worker
                     .report_and_receive_kv_plan(40 * 1024 * 1024 * 1024, my_blocks)
                     .unwrap();
-                assert_eq!(agreed, 3500);
+                assert_eq!(agreed, (512, 8320, 4160));
                 match worker.recv_cmd().unwrap() {
                     ClusterStepCmd::ForwardStep {
                         local_dp_batches, ..
@@ -1917,11 +1945,15 @@ mod tests {
 
     #[test]
     fn roce_packet_encode_decode_roundtrip() {
-        let msg = MasterKvPlan { num_kv_blocks: 4591 };
+        let msg = MasterKvPlan {
+            num_swa_blocks: 640,
+            num_c1_blocks: 12128,
+            num_c2_blocks: 6064,
+        };
         let payload = vec![0xDEu8, 0xAD, 0xBE, 0xEF, 0x42];
         let pkt = encode_packet(&msg, &payload).unwrap();
         let (dec, bin): (MasterKvPlan, Vec<u8>) = decode_packet(&pkt).unwrap();
-        assert_eq!(dec.num_kv_blocks, 4591);
+        assert_eq!(dec, msg);
         assert_eq!(bin, payload);
         assert!(decode_packet::<MasterKvPlan>(&pkt[..11]).is_err());
         assert!(decode_packet::<MasterKvPlan>(&pkt[..pkt.len() - 1]).is_err());

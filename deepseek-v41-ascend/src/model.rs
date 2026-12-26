@@ -27,8 +27,10 @@ use std::time::Instant;
 
 /// Static batch-size buckets captured as full 40-layer `AclGraph`s for decode/verify (`FULL_DECODE_ONLY`).
 const DECODE_BUCKETS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
-/// Fixed block-table width inside captured decode graphs (`1024 * 128 = 131,072` tokens = full 131K context!).
-pub(crate) const MAX_GRAPH_BT_COLS: usize = 1024;
+/// Fixed SWA/C1 block-table width inside captured decode graphs (`8208 * 128 = 1,050,624` tokens > 1M + 128!).
+pub(crate) const MAX_GRAPH_BT_COLS: usize = 8208;
+/// Fixed C2 block-table width inside captured decode graphs (`4112 * 256 = 1,052,672` tokens > 1M + 128!).
+pub(crate) const MAX_GRAPH_C2_BT_COLS: usize = 4112;
 /// Maximum global EP8 tokens (`8 * t_local_ep`) for eager zero-sync AllGather+MoeInitRoutingV3+ReduceScatter MoE.
 /// Hardware-measured on 8× Ascend 910B1 (`dsv41-ascend-smoke --sw-mc2-bench`): ZeroSync beats `AlltoAllV`
 /// (which requires 40 host syncs + D2H count exchanges) by -8.0 to -21.5 ms all the way up to `t_ep = 2048`
@@ -73,9 +75,12 @@ pub struct StepBatch {
     pub cu_seqlens_q: Vec<i32>,
     /// Total sequence lengths INCLUDING the tokens processed in this step (`[B]`).
     pub seq_lens: Vec<i32>,
-    /// Physical SWA/C1 block tables per request (`[B]`, block_size = 128).
+    /// Physical SWA ring block tables per request (`[B]`, block_size = 128; retired older blocks = 0).
     pub swa_block_tables: Vec<Vec<i32>>,
-    /// Physical C2 block tables per request (`[B]`, block_size = 128 compressed rows = 256 tokens).
+    /// Physical C1 (Layer 20) Long KV block tables per request (`[B]`, block_size = 128, full 1M history).
+    #[serde(default)]
+    pub c1_block_tables: Vec<Vec<i32>>,
+    /// Physical C2 (Layers 2, 8, 14) Long KV block tables per request (`[B]`, block_size = 128 compressed rows = 256 tokens).
     pub c2_block_tables: Vec<Vec<i32>>,
     /// Row indices in `0..T` for which to compute LM head logits (typically last token of each request).
     pub logit_token_indices: Vec<usize>,
@@ -104,6 +109,7 @@ impl StepBatch {
             cu_seqlens_q: vec![0, 1],
             seq_lens: vec![1],
             swa_block_tables: vec![vec![0]],
+            c1_block_tables: vec![vec![0]],
             c2_block_tables: vec![vec![0]],
             logit_token_indices: vec![0],
             return_top_logprobs: 0,
@@ -140,6 +146,9 @@ struct PreparedDpBatch {
     swa_flat_slots: Vec<i32>,
     swa_bt_rect: Vec<i32>,
     swa_bt_cols: usize,
+    c1_flat_slots: Vec<i32>,
+    c1_bt_rect: Vec<i32>,
+    c1_bt_cols: usize,
     c2_bt_rect: Vec<i32>,
     c2_bt_cols: usize,
     c2_seq_lens: Vec<i32>,
@@ -192,6 +201,24 @@ fn prepare_dp_batch(
         }
     }
 
+    let c1_source: &[Vec<i32>] = if batch.c1_block_tables.len() == b {
+        &batch.c1_block_tables
+    } else {
+        &batch.swa_block_tables
+    };
+    let c1_bt_cols = c1_source
+        .iter()
+        .map(|v| v.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut c1_bt_rect = vec![0i32; b * c1_bt_cols];
+    for (req_i, bt) in c1_source.iter().enumerate() {
+        for (c, &bid) in bt.iter().enumerate() {
+            c1_bt_rect[req_i * c1_bt_cols + c] = bid;
+        }
+    }
+
     let c2_bt_cols = batch
         .c2_block_tables
         .iter()
@@ -207,6 +234,7 @@ fn prepare_dp_batch(
     }
 
     let mut swa_flat_slots = vec![0i32; t];
+    let mut c1_flat_slots = vec![0i32; t];
     let mut c2_pairs = Vec::new();
     let mut c2_carries = Vec::new();
 
@@ -218,10 +246,23 @@ fn prepare_dp_batch(
             let pos = batch.positions[row] as usize;
             if batch.is_dummy {
                 swa_flat_slots[row] = 0;
+                c1_flat_slots[row] = 0;
                 continue;
             }
-            let swa_bid = batch.swa_block_tables[req_i][pos / KV_BLOCK_SIZE];
-            swa_flat_slots[row] = swa_bid * (KV_BLOCK_SIZE as i32) + (pos % KV_BLOCK_SIZE) as i32;
+            let blk_idx = pos / KV_BLOCK_SIZE;
+            let blk_off = (pos % KV_BLOCK_SIZE) as i32;
+            let swa_bid = batch.swa_block_tables[req_i].get(blk_idx).copied().unwrap_or(0);
+            swa_flat_slots[row] = if swa_bid > 0 {
+                swa_bid * (KV_BLOCK_SIZE as i32) + blk_off
+            } else {
+                0
+            };
+            let c1_bid = c1_source[req_i].get(blk_idx).copied().unwrap_or(0);
+            c1_flat_slots[row] = if c1_bid > 0 {
+                c1_bid * (KV_BLOCK_SIZE as i32) + blk_off
+            } else {
+                0
+            };
 
             if pos % 2 == 0 {
                 if row + 1 < row_end {
@@ -332,6 +373,9 @@ fn prepare_dp_batch(
         swa_flat_slots,
         swa_bt_rect,
         swa_bt_cols,
+        c1_flat_slots,
+        c1_bt_rect,
+        c1_bt_cols,
         c2_bt_rect,
         c2_bt_cols,
         c2_seq_lens,
@@ -429,6 +473,10 @@ pub struct DeepSeekV41Engine {
     pub hasher: Arc<EngramHasher>,
     pub engram_tables: Arc<EngramTables>,
     pub num_kv_blocks: usize,
+    pub num_swa_blocks: usize,
+    pub num_c1_blocks: usize,
+    pub num_c2_blocks: usize,
+    pub rope_max_pos: usize,
     pub max_seqs: usize,
     /// Loaded DeepSeek-V4.1 multimodal vision configuration when vision weights are active on Device 0.
     pub vision_config: Option<VisionConfig>,
@@ -694,9 +742,17 @@ impl DeepSeekV41Engine {
         };
         let model_dir_owned = model_dir.to_string();
 
-        let phase1_done = Arc::new((Mutex::new(Vec::<Result<(usize, usize)>>::new()), Condvar::new()));
-        let kv_plan_gate = Arc::new((Mutex::new(None::<Result<usize>>), Condvar::new()));
-        let phase2_done = Arc::new((Mutex::new(Vec::<Result<usize>>::new()), Condvar::new()));
+        let target_max_len = std::env::var("DSV41_MAX_MODEL_LEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| cfg.effective_max_position_embeddings());
+        let rope_max_pos = (target_max_len.min(MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE - 128) + 128)
+            .max(131_072 + 128);
+
+        let phase1_done = Arc::new((Mutex::new(Vec::<Result<(usize, (usize, usize, usize))>>::new()), Condvar::new()));
+        let kv_plan_gate = Arc::new((Mutex::new(None::<Result<(usize, usize, usize)>>), Condvar::new()));
+        let phase2_done = Arc::new((Mutex::new(Vec::<Result<(usize, usize, usize)>>::new()), Condvar::new()));
 
         let node_rank = cluster.node_rank;
         let mut workers = Vec::with_capacity(local_n);
@@ -722,7 +778,7 @@ impl DeepSeekV41Engine {
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     pin_thread_to_numa_node(local_rank);
-                    let phase1_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, Option<VisionEncoder>, usize, usize, f64, f64, f64, f64)> {
+                    let phase1_res = (|| -> Result<(DeviceCtx, RankWeights, RopeTables, Option<VisionEncoder>, usize, (usize, usize, usize), f64, f64, f64, f64)> {
                         let t_r0 = Instant::now();
                         // 512 MiB persistent workspace prevents mid-serving workspace reallocation
                         // during chunked prefill (which would otherwise invalidate all pre-captured AclGraphs!).
@@ -751,10 +807,8 @@ impl DeepSeekV41Engine {
                         };
                         let dt_weights = t_r0.elapsed().as_secs_f64();
                         let t_arena = Instant::now();
-                        // Pad RoPE tables by +128 entries beyond MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE (131,072)
-                        // so DSpark speculative verification (pos..pos+K+1) near max_model_len never triggers
-                        // GatherV3 out-of-range AIV assertions on multi-node clusters where KV > 128K.
-                        let rope_max_pos = MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE + 128;
+                        // Build F32 RoPE tables covering full `rope_max_pos` (e.g. 1,048,576 + 128 = 1,048,704)
+                        // so DSpark speculative verification near max_model_len never triggers GatherV3 OOB!
                         let rope = RopeTables::build(local_rank as i32, &cfg_c.text_config, rope_max_pos)?;
                         let (free_before_arena, _) = ctx.mem_info()?;
                         let eager_arena_bytes = compute_eager_arena_bytes(mode.ep_size(), free_before_arena);
@@ -821,14 +875,18 @@ impl DeepSeekV41Engine {
                         }
                         let dt_hccl_warm = t_bar.elapsed().as_secs_f64();
                         let (free_b, _) = ctx.mem_info()?;
-                        let (rec_swa, rec_long) = KvCachePool::recommend_blocks(
+                        let rec_blocks = KvCachePool::recommend_blocks(
                             free_b,
                             // Both 512 MiB workspaces + 1.5 GiB arena + 512 MiB graph_arena are already allocated;
-                            // pre-captured AclGraphs need ~460 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
-                            std::env::var("DSV41_RESERVE_HBM_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|m| m * 1024 * 1024).unwrap_or_else(|| if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 }),
+                            // pre-captured AclGraphs need ~480 MiB total, leaving >1.5 GiB free headroom at 2.0 GiB reserve!
+                            std::env::var("DSV41_RESERVE_HBM_MIB")
+                                .ok()
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .map(|m| m * 1024 * 1024)
+                                .unwrap_or_else(|| if load_mtp { 2048 * 1024 * 1024 } else { 1536 * 1024 * 1024 }),
+                            target_max_len,
                             load_mtp,
                         );
-                        let rec_blocks = (rec_swa.min(rec_long) / 16) * 16;
                         Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm))
                     })();
 
@@ -851,8 +909,8 @@ impl DeepSeekV41Engine {
                         }
                     };
 
-                    // Wait for cluster-wide agreed `num_kv_blocks`
-                    let agreed_blocks = {
+                    // Wait for cluster-wide agreed 3-pool `(swa, c1, c2)` block counts
+                    let (agreed_swa, agreed_c1, agreed_c2) = {
                         let mut g = kv_gate_c.0.lock().unwrap();
                         while g.is_none() {
                             g = kv_gate_c.1.wait(g).unwrap();
@@ -867,8 +925,9 @@ impl DeepSeekV41Engine {
                     let kv_res = KvCachePool::allocate(
                         &ctx,
                         &cfg_c.text_config,
-                        agreed_blocks,
-                        agreed_blocks,
+                        agreed_swa,
+                        agreed_c1,
+                        agreed_c2,
                         max_seqs,
                         load_mtp,
                     );
@@ -878,11 +937,11 @@ impl DeepSeekV41Engine {
                                 tracing::info!(
                                     "Node {node_rank} NPU 0 (global_rank={global_rank}) init breakdown: \
                                      weights={dt_weights:.2}s arena={dt_arena:.2}s aicpu_reg={dt_aicpu:.2}s \
-                                     hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s (blocks={agreed_blocks})",
+                                     hccl_warm={dt_hccl_warm:.2}s kv_alloc={:.2}s (swa={agreed_swa}, c1={agreed_c1}, c2={agreed_c2}, rope_max_pos={rope_max_pos})",
                                     t_kv.elapsed().as_secs_f64()
                                 );
                             }
-                            let nb = kv.num_swa_blocks;
+                            let nb = (kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks);
                             let mut g = p2_c.0.lock().unwrap();
                             g.push(Ok(nb));
                             if g.len() == local_n {
@@ -929,14 +988,16 @@ impl DeepSeekV41Engine {
 
         // Wait for Phase 1 on all 8 local NPUs
         let mut local_min_free = usize::MAX;
-        let mut local_min_blocks = usize::MAX;
+        let mut local_min_swa = usize::MAX;
+        let mut local_min_c1 = usize::MAX;
+        let mut local_min_c2 = usize::MAX;
         {
             let mut g = phase1_done.0.lock().unwrap();
             while g.len() < local_n {
                 g = phase1_done.1.wait(g).unwrap();
             }
             for r in g.drain(..) {
-                let (free_b, rec_b) = match r {
+                let (free_b, (rec_swa, rec_c1, rec_c2)) = match r {
                     Ok(v) => v,
                     Err(e) => {
                         let mut kg = kv_plan_gate.0.lock().unwrap();
@@ -946,17 +1007,26 @@ impl DeepSeekV41Engine {
                     }
                 };
                 local_min_free = local_min_free.min(free_b);
-                local_min_blocks = local_min_blocks.min(rec_b);
+                local_min_swa = local_min_swa.min(rec_swa);
+                local_min_c1 = local_min_c1.min(rec_c1);
+                local_min_c2 = local_min_c2.min(rec_c2);
             }
         }
+        let local_min_blocks = (local_min_swa, local_min_c1, local_min_c2);
 
-        // Negotiate cluster-wide uniform `num_kv_blocks` across all nodes before Phase 2 KV allocation
-        let kv_plan: Result<usize> = if let Some(ref mut master) = cluster_master {
+        // Negotiate cluster-wide uniform 3-pool KV plan across all nodes before Phase 2 KV allocation
+        let kv_plan: Result<(usize, usize, usize)> = if let Some(ref mut master) = cluster_master {
             master.negotiate_kv_plan(local_min_blocks, max_kv_blocks_override)
         } else if let Some(ref mut worker) = cluster_worker {
             worker.report_and_receive_kv_plan(local_min_free, local_min_blocks)
         } else {
-            Ok(max_kv_blocks_override.unwrap_or(local_min_blocks))
+            let (swa, mut c1, mut c2) = local_min_blocks;
+            if let Some(ov_c1) = max_kv_blocks_override {
+                let aligned_c2 = ((ov_c1 / 2) / 16).max(2) * 16;
+                c2 = c2.min(aligned_c2);
+                c1 = c2 * 2;
+            }
+            Ok((swa, c1, c2))
         };
 
         let agreed_blocks = match kv_plan {
@@ -975,30 +1045,38 @@ impl DeepSeekV41Engine {
         };
 
         // Wait for Phase 2 KV allocation across all 8 local NPUs
-        let mut num_kv_blocks = agreed_blocks;
+        let (mut num_swa_blocks, mut num_c1_blocks, mut num_c2_blocks) = agreed_blocks;
         {
             let mut g = phase2_done.0.lock().unwrap();
             while g.len() < local_n {
                 g = phase2_done.1.wait(g).unwrap();
             }
             for r in g.drain(..) {
-                let nb = r?;
-                num_kv_blocks = num_kv_blocks.min(nb);
+                let (ns, nc1, nc2) = r?;
+                num_swa_blocks = num_swa_blocks.min(ns);
+                num_c1_blocks = num_c1_blocks.min(nc1);
+                num_c2_blocks = num_c2_blocks.min(nc2);
             }
         }
+        let num_kv_blocks = num_c1_blocks.min(num_c2_blocks * 2);
         let retained_shards = store.take_all_shards();
         drop(store);
         tracing::info!(
             "DeepSeekV41Engine ready in {:.2}s (node={}/{}, mode={}, retained {} zero-FD shard mmaps) \
-             | KV blocks/DP={} ({} tokens/DP, {} total cluster KV tokens)",
+             | 3-Pool KV/DP: swa={} ({} SWA-tok), c1={} ({} tok), c2={} ({} tok) | cluster Long-KV={} tokens | rope_max_pos={}",
             t0.elapsed().as_secs_f64(),
             cluster.node_rank,
             cluster.nnodes,
             mode.name(),
             retained_shards.len(),
-            num_kv_blocks,
-            num_kv_blocks * KV_BLOCK_SIZE,
-            num_kv_blocks * KV_BLOCK_SIZE * mode.dp_size()
+            num_swa_blocks,
+            num_swa_blocks * KV_BLOCK_SIZE,
+            num_c1_blocks,
+            num_c1_blocks * KV_BLOCK_SIZE,
+            num_c2_blocks,
+            num_c2_blocks * 2 * KV_BLOCK_SIZE,
+            num_kv_blocks * KV_BLOCK_SIZE * mode.dp_size(),
+            rope_max_pos
         );
 
         let (graph_disabled, tbo_enabled, tbo_min_b) = read_graph_env_flags();
@@ -1010,6 +1088,10 @@ impl DeepSeekV41Engine {
             hasher,
             engram_tables,
             num_kv_blocks,
+            num_swa_blocks,
+            num_c1_blocks,
+            num_c2_blocks,
+            rope_max_pos,
             max_seqs,
             vision_config,
             cmd,
@@ -1566,6 +1648,7 @@ impl DeepSeekV41Engine {
                     cu_seqlens_q: cu_q,
                     seq_lens: vec![seq_len; b_cap],
                     swa_block_tables: vec![vec![0; n_swa_bt]; b_cap],
+                    c1_block_tables: vec![vec![0; n_swa_bt]; b_cap],
                     c2_block_tables: vec![vec![0; n_c2_bt]; b_cap],
                     logit_token_indices: (0..t).collect(),
                     return_top_logprobs: 0,
@@ -1791,6 +1874,7 @@ impl DeepSeekV41Engine {
                     cu_seqlens_q: (0..=(b_cap as i32)).collect(),
                     seq_lens: vec![seq_len; b_cap],
                     swa_block_tables: vec![vec![0; n_swa_bt]; b_cap],
+                    c1_block_tables: vec![vec![0; n_swa_bt]; b_cap],
                     c2_block_tables: vec![vec![0; n_c2_bt]; b_cap],
                     logit_token_indices: (0..b_cap).collect(),
                     return_top_logprobs: 0,
@@ -1888,9 +1972,11 @@ struct DecodeGraphBufs {
     swa_seq_lens: Tensor,      // [b_cap] I32
     swa_bt: Tensor,            // [b_cap, MAX_GRAPH_BT_COLS] I32
     swa_slots: Tensor,         // [t_cap, 1] I32
+    c1_bt: Tensor,             // [b_cap, MAX_GRAPH_BT_COLS] I32
+    c1_slots: Tensor,          // [t_cap, 1] I32
     c2_seq_lens: Tensor,       // [b_cap] I32
     c2_residual: Tensor,       // [b_cap] I32
-    c2_bt: Tensor,             // [b_cap, MAX_GRAPH_BT_COLS] I32
+    c2_bt: Tensor,             // [b_cap, MAX_GRAPH_C2_BT_COLS] I32
     // Static zero-branch C2 compressor inputs (`[t_cap]`)
     c2_carry_read_idx: Tensor,     // [t_cap] I32
     c2_out_slots: Tensor,          // [t_cap, 1] I32 (real C2 slot or 0)
@@ -1932,6 +2018,8 @@ struct DecodeGraphBufs {
     h_swa_seq_lens: PinnedBuf<i32>,
     h_swa_bt: PinnedBuf<i32>,
     h_swa_slots: PinnedBuf<i32>,
+    h_c1_bt: PinnedBuf<i32>,
+    h_c1_slots: PinnedBuf<i32>,
     h_c2_seq_lens: PinnedBuf<i32>,
     h_c2_residual: PinnedBuf<i32>,
     h_c2_bt: PinnedBuf<i32>,
@@ -2005,9 +2093,11 @@ impl DecodeGraphBufs {
             swa_seq_lens: Tensor::zeros(ctx, &[bc], DType::I32)?,
             swa_bt: Tensor::zeros(ctx, &[bc, MAX_GRAPH_BT_COLS as i64], DType::I32)?,
             swa_slots: Tensor::zeros(ctx, &[tc_i, 1], DType::I32)?,
+            c1_bt: Tensor::zeros(ctx, &[bc, MAX_GRAPH_BT_COLS as i64], DType::I32)?,
+            c1_slots: Tensor::zeros(ctx, &[tc_i, 1], DType::I32)?,
             c2_seq_lens: Tensor::zeros(ctx, &[bc], DType::I32)?,
             c2_residual: Tensor::zeros(ctx, &[bc], DType::I32)?,
-            c2_bt: Tensor::zeros(ctx, &[bc, MAX_GRAPH_BT_COLS as i64], DType::I32)?,
+            c2_bt: Tensor::zeros(ctx, &[bc, MAX_GRAPH_C2_BT_COLS as i64], DType::I32)?,
             c2_carry_read_idx: Tensor::zeros(ctx, &[tc_i], DType::I32)?,
             c2_out_slots: Tensor::zeros(ctx, &[tc_i, 1], DType::I32)?,
             c2_rope_pos: Tensor::zeros(ctx, &[tc_i], DType::I32)?,
@@ -2041,9 +2131,11 @@ impl DecodeGraphBufs {
             h_swa_seq_lens: PinnedBuf::alloc_filled(b_cap, q_len as i32)?,
             h_swa_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
             h_swa_slots: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_c1_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
+            h_c1_slots: PinnedBuf::alloc_zeroed(t_cap)?,
             h_c2_seq_lens: PinnedBuf::alloc_zeroed(b_cap)?,
             h_c2_residual: PinnedBuf::alloc_zeroed(b_cap)?,
-            h_c2_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_BT_COLS)?,
+            h_c2_bt: PinnedBuf::alloc_zeroed(b_cap * MAX_GRAPH_C2_BT_COLS)?,
             h_c2_carry_read_idx: PinnedBuf::alloc_zeroed(t_cap)?,
             h_c2_out_slots: PinnedBuf::alloc_zeroed(t_cap)?,
             h_c2_rope_pos: PinnedBuf::alloc_zeroed(t_cap)?,
@@ -2107,8 +2199,14 @@ impl DecodeGraphBufs {
 
         // 2. Full-DP attention & static C2 compressor inputs (`b_cap` reqs × `q_len` tokens)
         let carry_base = if self.q_len > 1 { bc_h as i32 } else { 0 };
+        let c1_source: &[Vec<i32>] = if pb.batch.c1_block_tables.len() == b_real {
+            &pb.batch.c1_block_tables
+        } else {
+            &pb.batch.swa_block_tables
+        };
         for r in 0..self.b_cap {
             let bt_base = r * MAX_GRAPH_BT_COLS;
+            let c2_bt_base = r * MAX_GRAPH_C2_BT_COLS;
             if r < b_real {
                 let seq_slot = pb.batch.seq_slots[r] as i32;
                 self.h_swa_seq_lens[r] = pb.batch.seq_lens[r];
@@ -2116,9 +2214,14 @@ impl DecodeGraphBufs {
                 self.h_c2_residual[r] = pb.c2_residual[r];
 
                 let swa_bt_row = &pb.batch.swa_block_tables[r];
-                self.h_swa_bt[bt_base..bt_base + swa_bt_row.len()].copy_from_slice(swa_bt_row);
+                let swa_n = swa_bt_row.len().min(MAX_GRAPH_BT_COLS);
+                self.h_swa_bt[bt_base..bt_base + swa_n].copy_from_slice(&swa_bt_row[..swa_n]);
+                let c1_bt_row = &c1_source[r];
+                let c1_n = c1_bt_row.len().min(MAX_GRAPH_BT_COLS);
+                self.h_c1_bt[bt_base..bt_base + c1_n].copy_from_slice(&c1_bt_row[..c1_n]);
                 let c2_bt_row = &pb.batch.c2_block_tables[r];
-                self.h_c2_bt[bt_base..bt_base + c2_bt_row.len()].copy_from_slice(c2_bt_row);
+                let c2_n = c2_bt_row.len().min(MAX_GRAPH_C2_BT_COLS);
+                self.h_c2_bt[c2_bt_base..c2_bt_base + c2_n].copy_from_slice(&c2_bt_row[..c2_n]);
 
                 for j in 0..self.q_len {
                     let row = r * self.q_len + j;
@@ -2126,6 +2229,7 @@ impl DecodeGraphBufs {
                     let pos = pb.batch.positions[row];
                     self.h_positions[row] = pos;
                     self.h_swa_slots[row] = pb.swa_flat_slots[row];
+                    self.h_c1_slots[row] = pb.c1_flat_slots[row];
 
                     if pos % 2 == 0 {
                         // Even token: discard C2 pair output to null block 0; if q_len==1 save carry directly
@@ -2153,13 +2257,15 @@ impl DecodeGraphBufs {
                 let pad_ql = self.q_len as i32;
                 self.h_swa_seq_lens[r] = pad_ql;
                 self.h_swa_bt[bt_base] = 0;
+                self.h_c1_bt[bt_base] = 0;
                 self.h_c2_seq_lens[r] = if key.has_c2 { (pad_ql / 2).max(1) } else { 0 };
                 self.h_c2_residual[r] = if key.has_c2 { pad_ql % 2 } else { 0 };
-                self.h_c2_bt[bt_base] = 0;
+                self.h_c2_bt[c2_bt_base] = 0;
                 for j in 0..self.q_len {
                     let row = r * self.q_len + j;
                     self.h_positions[row] = j as i32;
                     self.h_swa_slots[row] = 0;
+                    self.h_c1_slots[row] = 0;
                     self.h_c2_carry_read_idx[row] = carry_base + null_carry;
                     self.h_c2_out_slots[row] = 0;
                     self.h_c2_rope_pos[row] = 0;
@@ -2177,6 +2283,8 @@ impl DecodeGraphBufs {
         self.swa_seq_lens.buf.copy_from_host_async(&self.h_swa_seq_lens, stream)?;
         self.swa_bt.buf.copy_from_host_async(&self.h_swa_bt, stream)?;
         self.swa_slots.buf.copy_from_host_async(&self.h_swa_slots, stream)?;
+        self.c1_bt.buf.copy_from_host_async(&self.h_c1_bt, stream)?;
+        self.c1_slots.buf.copy_from_host_async(&self.h_c1_slots, stream)?;
         self.c2_seq_lens.buf.copy_from_host_async(&self.h_c2_seq_lens, stream)?;
         self.c2_residual.buf.copy_from_host_async(&self.h_c2_residual, stream)?;
         self.c2_bt.buf.copy_from_host_async(&self.h_c2_bt, stream)?;
@@ -2331,8 +2439,12 @@ fn select_decode_bucket_raw(dp_batches: &[StepBatch]) -> Option<(usize, usize)> 
             }
         }
         let swa_bt_cols = batch.swa_block_tables.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
+        let c1_bt_cols = batch.c1_block_tables.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
         let c2_bt_cols = batch.c2_block_tables.iter().map(|v| v.len()).max().unwrap_or(1).max(1);
-        if swa_bt_cols > MAX_GRAPH_BT_COLS || c2_bt_cols > MAX_GRAPH_BT_COLS {
+        if swa_bt_cols > MAX_GRAPH_BT_COLS
+            || c1_bt_cols > MAX_GRAPH_BT_COLS
+            || c2_bt_cols > MAX_GRAPH_C2_BT_COLS
+        {
             return None;
         }
         if batch.logit_token_indices.len() != t {
@@ -2780,9 +2892,9 @@ fn run_compressor_eager(
     x_bf16: &Tensor, // [T, 5120] BF16
     layer: &LayerWeights,
     rope: &RopeTables,
-    yarn_cos_q: &Tensor,    // [T, 1, 1, 64] F32
-    yarn_sin_q: &Tensor,    // [T, 1, 1, 64] F32
-    swa_slots_dev: &Tensor, // [T, 1] I32
+    yarn_cos_q: &Tensor,   // [T, 1, 1, 64] F32
+    yarn_sin_q: &Tensor,   // [T, 1, 1, 64] F32
+    c1_slots_dev: &Tensor, // [T, 1] I32
     c2_idx: &EagerC2Indices,
     kv: &mut KvCachePool,
     eps: f64,
@@ -2821,12 +2933,12 @@ fn run_compressor_eager(
         let mut idx_k_sc_f16 = ctx.arena_alloc(&[t, 1], DType::F16)?;
         ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
         ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[t, 1]), &mut idx_k_sc_f16)?;
-        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], swa_slots_dev, &idx_k_i8)?;
-        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], swa_slots_dev, &idx_k_sc_f16)?;
+        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], c1_slots_dev, &idx_k_i8)?;
+        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], c1_slots_dev, &idx_k_sc_f16)?;
 
         let mut lat_3d = latent.borrowed_view(&[t, 1, hd]);
         apply_partial_rope_inplace(ctx, &mut lat_3d, yarn_cos_q, yarn_sin_q, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], swa_slots_dev, &latent)?;
+        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c1_slots_dev, &latent)?;
         return Ok(());
     }
 
@@ -2950,7 +3062,7 @@ fn run_compressor_decode_static_views(
     rope: &RopeTables,
     yarn_cos_q: &Tensor, // [bc, 1, 1, 64] F32
     yarn_sin_q: &Tensor, // [bc, 1, 1, 64] F32
-    swa_slots: &Tensor,
+    c1_slots: &Tensor,
     c2_carry_read_idx: &Tensor,
     c2_out_slots: &Tensor,
     c2_rope_pos: &Tensor,
@@ -2995,12 +3107,12 @@ fn run_compressor_decode_static_views(
         let mut idx_k_sc_f16 = ctx.arena_alloc(&[bc, 1], DType::F16)?;
         ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
         ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[bc, 1]), &mut idx_k_sc_f16)?;
-        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], swa_slots, &idx_k_i8)?;
-        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], swa_slots, &idx_k_sc_f16)?;
+        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], c1_slots, &idx_k_i8)?;
+        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], c1_slots, &idx_k_sc_f16)?;
 
         let mut lat_3d = latent.borrowed_view(&[bc, 1, hd]);
         apply_partial_rope_inplace(ctx, &mut lat_3d, yarn_cos_q, yarn_sin_q, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], swa_slots, &latent)?;
+        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c1_slots, &latent)?;
         return Ok(());
     }
 
@@ -3117,7 +3229,7 @@ fn run_compressor_decode_static(
         rope,
         yarn_cos_q,
         yarn_sin_q,
-        &gbuf.swa_slots,
+        &gbuf.c1_slots,
         &gbuf.c2_carry_read_idx,
         &gbuf.c2_out_slots,
         &gbuf.c2_rope_pos,
@@ -3699,10 +3811,12 @@ fn run_decode_graph_body(
     };
     let swa_cos = gather_rope(ctx, &rope.swa_cos)?;
     let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
-    let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
+    let mut swa_neg_sin = ctx.arena_alloc(&[bc, 1, 1, 64], DType::F32)?;
+    ops::neg(ctx, &swa_sin, &mut swa_neg_sin)?;
     let yarn_cos = gather_rope(ctx, &rope.yarn_cos)?;
     let yarn_sin = gather_rope(ctx, &rope.yarn_sin)?;
-    let yarn_neg_sin = gather_rope(ctx, &rope.yarn_neg_sin)?;
+    let mut yarn_neg_sin = ctx.arena_alloc(&[bc, 1, 1, 64], DType::F32)?;
+    ops::neg(ctx, &yarn_sin, &mut yarn_neg_sin)?;
 
     // Shared sparse index buffers across layers (below `loop_mark`)
     let mut shared_topk_idx = ctx.arena_alloc(&[bc, 1, tc.index_topk as i64], DType::I32)?;
@@ -4061,7 +4175,7 @@ fn run_decode_graph_body(
                             &gbuf.cu_seqlens_q,
                             &gbuf.swa_seq_lens,
                             None,
-                            &gbuf.swa_bt,
+                            &gbuf.c1_bt,
                             &gbuf.qli_meta_c1_cand,
                             tc.index_topk as i64,
                             ql,
@@ -4073,6 +4187,12 @@ fn run_decode_graph_body(
                             Some(&mut shared_cand_len),
                         )?;
                     } else {
+                        // CANN 9.3.0 `aclnnQuantSparseLightningIndexerMetadata` rejects non-null
+                        // `candidateBlockLengthOptional`, and passing `Some(&shared_cand_len)` to
+                        // `aclnnQuantSparseLightningIndexer` at `seq_len >= 131,072` & `q_len > 1`
+                        // silently zeroes query rows in `sparse_indices_out` (breaking 768K-1M
+                        // verify/prefill!). Passing `None` uses the `-1` sentinels written by
+                        // `QLI V3` into `shared_cand_blocks` and gives 100% exact recall 600..1M!
                         ops::quant_sparse_lightning_indexer(
                             ctx,
                             &iq_i8,
@@ -4083,10 +4203,10 @@ fn run_decode_graph_body(
                             &gbuf.cu_seqlens_q,
                             &gbuf.swa_seq_lens,
                             None,
-                            &gbuf.swa_bt,
+                            &gbuf.c1_bt,
                             &gbuf.qsli_meta_c1,
                             &shared_cand_blocks,
-                            Some(&shared_cand_len),
+                            None,
                             tc.index_topk as i64,
                             ql,
                             1,
@@ -4105,7 +4225,7 @@ fn run_decode_graph_body(
             let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
                 (&gbuf.c2_bt, &gbuf.c2_seq_lens, Some(&gbuf.c2_residual), &gbuf.smla_meta_c2)
             } else {
-                (&gbuf.swa_bt, &gbuf.swa_seq_lens, None, &gbuf.smla_meta_c1)
+                (&gbuf.c1_bt, &gbuf.swa_seq_lens, None, &gbuf.smla_meta_c1)
             };
             ops::sparse_flash_mla(
                 ctx,
@@ -4389,6 +4509,8 @@ struct TboMbViews {
     swa_seq_lens: Tensor,
     swa_bt: Tensor,
     swa_slots: Tensor,
+    c1_bt: Tensor,
+    c1_slots: Tensor,
     c2_seq_lens: Tensor,
     c2_residual: Tensor,
     c2_bt: Tensor,
@@ -4456,6 +4578,8 @@ impl TboMbViews {
             swa_seq_lens: gbuf.swa_seq_lens.slice_dim0(b_off, b_half),
             swa_bt: gbuf.swa_bt.slice_dim0(b_off, b_half),
             swa_slots: gbuf.swa_slots.slice_dim0(t_off, bc_h),
+            c1_bt: gbuf.c1_bt.slice_dim0(b_off, b_half),
+            c1_slots: gbuf.c1_slots.slice_dim0(t_off, bc_h),
             c2_seq_lens: gbuf.c2_seq_lens.slice_dim0(b_off, b_half),
             c2_residual: gbuf.c2_residual.slice_dim0(b_off, b_half),
             c2_bt: gbuf.c2_bt.slice_dim0(b_off, b_half),
@@ -4562,10 +4686,12 @@ impl TboMbState {
         };
         let swa_cos = gather_rope(ctx, &rope.swa_cos)?;
         let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
-        let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
+        let mut swa_neg_sin = ctx.arena_alloc(&[bc_h, 1, 1, 64], DType::F32)?;
+        ops::neg(ctx, &swa_sin, &mut swa_neg_sin)?;
         let yarn_cos = gather_rope(ctx, &rope.yarn_cos)?;
         let yarn_sin = gather_rope(ctx, &rope.yarn_sin)?;
-        let yarn_neg_sin = gather_rope(ctx, &rope.yarn_neg_sin)?;
+        let mut yarn_neg_sin = ctx.arena_alloc(&[bc_h, 1, 1, 64], DType::F32)?;
+        ops::neg(ctx, &yarn_sin, &mut yarn_neg_sin)?;
 
         let mut shared_topk_idx = ctx.arena_alloc(&[bc_h, 1, tc.index_topk as i64], DType::I32)?;
         ops::inplace_fill_i32(ctx, &mut shared_topk_idx, -1)?;
@@ -4779,7 +4905,7 @@ fn tbo_mb_attn_core(
             rope,
             &st.yarn_cos,
             &st.yarn_sin,
-            &views.swa_slots,
+            &views.c1_slots,
             &views.c2_carry_read_idx,
             &views.c2_out_slots,
             &views.c2_rope_pos,
@@ -4947,7 +5073,7 @@ fn tbo_mb_attn_core(
                         &views.cu_seqlens_q,
                         &views.swa_seq_lens,
                         None,
-                        &views.swa_bt,
+                        &views.c1_bt,
                         &views.qli_meta_c1_cand,
                         tc.index_topk as i64,
                         ql,
@@ -4959,6 +5085,8 @@ fn tbo_mb_attn_core(
                         Some(&mut st.shared_cand_len),
                     )?;
                 } else {
+                    // Pass `None` for `candidate_block_len` (see non-TBO path comment: CANN 9.3.0
+                    // QSLI corrupts rows >=131K when non-null `candidateBlockLengthOptional` is set).
                     ops::quant_sparse_lightning_indexer(
                         ctx,
                         &iq_i8,
@@ -4969,10 +5097,10 @@ fn tbo_mb_attn_core(
                         &views.cu_seqlens_q,
                         &views.swa_seq_lens,
                         None,
-                        &views.swa_bt,
+                        &views.c1_bt,
                         &views.qsli_meta_c1,
                         &st.shared_cand_blocks,
-                        Some(&st.shared_cand_len),
+                        None,
                         tc.index_topk as i64,
                         ql,
                         1,
@@ -4991,7 +5119,7 @@ fn tbo_mb_attn_core(
         let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
             (&views.c2_bt, &views.c2_seq_lens, Some(&views.c2_residual), &views.smla_meta_c2)
         } else {
-            (&views.swa_bt, &views.swa_seq_lens, None, &views.smla_meta_c1)
+            (&views.c1_bt, &views.swa_seq_lens, None, &views.smla_meta_c1)
         };
         ops::sparse_flash_mla(
             ctx,
@@ -6165,6 +6293,12 @@ fn run_rank_step_eager(
         &pb.swa_bt_rect,
     )?;
     let swa_slots_dev = ctx.arena_from_slice_async(&[t, 1], DType::I32, &pb.swa_flat_slots)?;
+    let c1_bt_dev = ctx.arena_from_slice_async(
+        &[b, pb.c1_bt_cols as i64],
+        DType::I32,
+        &pb.c1_bt_rect,
+    )?;
+    let c1_slots_dev = ctx.arena_from_slice_async(&[t, 1], DType::I32, &pb.c1_flat_slots)?;
 
     let c2_seq_lens_dev = ctx.arena_from_slice_async(&[b], DType::I32, &pb.c2_seq_lens)?;
     let c2_residual_dev = ctx.arena_from_slice_async(&[b], DType::I32, &pb.c2_residual)?;
@@ -6231,10 +6365,12 @@ fn run_rank_step_eager(
     };
     let swa_cos = gather_rope(ctx, &rope.swa_cos)?;
     let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
-    let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
+    let mut swa_neg_sin = ctx.arena_alloc(&[t, 1, 1, 64], DType::F32)?;
+    ops::neg(ctx, &swa_sin, &mut swa_neg_sin)?;
     let yarn_cos = gather_rope(ctx, &rope.yarn_cos)?;
     let yarn_sin = gather_rope(ctx, &rope.yarn_sin)?;
-    let yarn_neg_sin = gather_rope(ctx, &rope.yarn_neg_sin)?;
+    let mut yarn_neg_sin = ctx.arena_alloc(&[t, 1, 1, 64], DType::F32)?;
+    ops::neg(ctx, &yarn_sin, &mut yarn_neg_sin)?;
 
     // Precompute SparseFlashMla metadata buffers ONCE per step
     let mut smla_meta_swa = ctx.arena_zeros(&[1024], DType::I32)?;
@@ -6621,7 +6757,7 @@ fn run_rank_step_eager(
                 rope,
                 &yarn_cos,
                 &yarn_sin,
-                &swa_slots_dev,
+                &c1_slots_dev,
                 &c2_idx,
                 kv,
                 eps,
@@ -6777,7 +6913,7 @@ fn run_rank_step_eager(
                             &cu_seqlens_q_dev,
                             &swa_seq_lens_dev,
                             None,
-                            &swa_bt_dev,
+                            &c1_bt_dev,
                             &qli_meta_c1_cand,
                             tc.index_topk as i64,
                             pb.max_q_len,
@@ -6789,6 +6925,9 @@ fn run_rank_step_eager(
                             Some(&mut shared_cand_len),
                         )?;
                     } else {
+                        // Pass `None` for `candidate_block_len`: CANN 9.3.0 QSLI silently zeroes
+                        // query rows at `seq_len >= 131,072` & `q_len > 1` when `Some(&shared_cand_len)`
+                        // is provided, whereas `None` honors `-1` sentinels with 100% recall up to 1M!
                         ops::quant_sparse_lightning_indexer(
                             ctx,
                             &iq_i8,
@@ -6799,10 +6938,10 @@ fn run_rank_step_eager(
                             &cu_seqlens_q_dev,
                             &swa_seq_lens_dev,
                             None,
-                            &swa_bt_dev,
+                            &c1_bt_dev,
                             &qsli_meta_c1,
                             &shared_cand_blocks,
-                            Some(&shared_cand_len),
+                            None,
                             tc.index_topk as i64,
                             pb.max_q_len,
                             1,
@@ -6820,7 +6959,7 @@ fn run_rank_step_eager(
             let (cmp_bt, cmp_sl, cmp_res_opt, meta_t) = if role.compress_ratio == 2 {
                 (&c2_bt_dev, &c2_seq_lens_dev, Some(&c2_residual_dev), &smla_meta_c2)
             } else {
-                (&swa_bt_dev, &swa_seq_lens_dev, None, &smla_meta_c1)
+                (&c1_bt_dev, &swa_seq_lens_dev, None, &smla_meta_c1)
             };
             ops::sparse_flash_mla(
                 ctx,

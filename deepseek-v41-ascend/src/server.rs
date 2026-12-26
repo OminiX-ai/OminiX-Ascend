@@ -86,6 +86,9 @@ pub struct ServerState {
     pub mode: ParallelPlan,
     pub max_model_len: usize,
     pub num_kv_blocks: usize,
+    pub num_swa_blocks: usize,
+    pub num_c1_blocks: usize,
+    pub num_c2_blocks: usize,
     pub load_mtp: bool,
     pub kdn_profile_id: String,
     pub template: Template,
@@ -171,6 +174,9 @@ pub fn build_health_payload(
     plan: ParallelPlan,
     max_model_len: usize,
     num_kv_blocks: usize,
+    num_swa_blocks: usize,
+    num_c1_blocks: usize,
+    num_c2_blocks: usize,
     load_mtp: bool,
     vision_enabled: bool,
     kdn_profile_id: &str,
@@ -197,6 +203,9 @@ pub fn build_health_payload(
         "parallel_plan": plan,
         "max_model_len": max_model_len,
         "num_kv_blocks_per_dp": num_kv_blocks,
+        "num_swa_blocks_per_dp": num_swa_blocks,
+        "num_c1_blocks_per_dp": num_c1_blocks,
+        "num_c2_blocks_per_dp": num_c2_blocks,
         "cluster_kv_tokens": num_kv_blocks * KV_BLOCK_SIZE * plan.dp_size(),
         "dspark_mtp": load_mtp,
         "vision": vision_enabled,
@@ -211,6 +220,9 @@ async fn health(State(st): State<Arc<ServerState>>) -> Json<Value> {
         st.mode,
         st.max_model_len,
         st.num_kv_blocks,
+        st.num_swa_blocks,
+        st.num_c1_blocks,
+        st.num_c2_blocks,
         st.load_mtp,
         st.vision_config.is_some(),
         &st.kdn_profile_id,
@@ -2047,8 +2059,11 @@ mod tests {
         let v = build_health_payload(
             "dsv41",
             plan,
-            131_072,
-            4608,
+            1_048_576,
+            8320,
+            640,
+            8320,
+            4160,
             true,
             true,
             "dsv41-mla-c2-v1",
@@ -2066,7 +2081,10 @@ mod tests {
         assert_eq!(v["vision"], true);
         assert_eq!(v["input_modalities"], json!(["text", "image"]));
         assert_eq!(v["kdn_profile_id"], "dsv41-mla-c2-v1");
-        assert_eq!(v["cluster_kv_tokens"], 4608 * KV_BLOCK_SIZE * 3);
+        assert_eq!(v["num_swa_blocks_per_dp"], 640);
+        assert_eq!(v["num_c1_blocks_per_dp"], 8320);
+        assert_eq!(v["num_c2_blocks_per_dp"], 4160);
+        assert_eq!(v["cluster_kv_tokens"], 8320 * KV_BLOCK_SIZE * 3);
     }
 
     #[test]

@@ -563,7 +563,8 @@ fn run_dspark_draft_graph_body(
     };
     let swa_cos = gather_rope(ctx, &rope.swa_cos)?;
     let swa_sin = gather_rope(ctx, &rope.swa_sin)?;
-    let swa_neg_sin = gather_rope(ctx, &rope.swa_neg_sin)?;
+    let mut swa_neg_sin = ctx.arena_alloc(&[tt, 1, 1, 64], DType::F32)?;
+    ops::neg(ctx, &swa_sin, &mut swa_neg_sin)?;
 
     // 1. Sequence-Parallel Embedding (`dspark.embed` or tied backbone `weights.embed`) -> `[tl, 4, 5120]` + `pre_mix_sp`
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;

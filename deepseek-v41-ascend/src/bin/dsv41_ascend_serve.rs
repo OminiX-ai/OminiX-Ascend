@@ -110,15 +110,20 @@ async fn main() -> Result<()> {
             engine.warmup_dspark_graphs(&pairs)?;
         }
     }
-    let physical_max_len = engine.num_kv_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
+    let physical_c1_max = engine.num_c1_blocks.saturating_sub(1) * KV_BLOCK_SIZE;
+    let physical_c2_max = engine.num_c2_blocks.saturating_sub(1) * 2 * KV_BLOCK_SIZE;
+    let physical_max_len = physical_c1_max.min(physical_c2_max);
     let model_cfg_max_len = engine.cfg.effective_max_position_embeddings();
-    let rope_safe_max_len = 131_072usize;
+    let rope_safe_max_len = engine.rope_max_pos.saturating_sub(KV_BLOCK_SIZE);
     let requested_max_len = max_model_len_override.unwrap_or(model_cfg_max_len);
     let max_model_len = requested_max_len
         .min(physical_max_len)
         .min(rope_safe_max_len)
         .max(KV_BLOCK_SIZE);
     let num_kv_blocks = engine.num_kv_blocks;
+    let num_swa_blocks = engine.num_swa_blocks;
+    let num_c1_blocks = engine.num_c1_blocks;
+    let num_c2_blocks = engine.num_c2_blocks;
     let kdn_profile_id = engine.cfg.kdn_profile_id();
     let node_id = std::env::var("DSV41_NODE_ID")
         .ok()
@@ -142,6 +147,9 @@ async fn main() -> Result<()> {
         mode,
         max_model_len,
         num_kv_blocks,
+        num_swa_blocks,
+        num_c1_blocks,
+        num_c2_blocks,
         load_mtp,
         kdn_profile_id: kdn_profile_id.clone(),
         template,

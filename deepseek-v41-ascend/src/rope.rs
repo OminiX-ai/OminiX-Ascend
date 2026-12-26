@@ -3,19 +3,18 @@ use crate::config::TextConfig;
 use anyhow::Result;
 use std::f64::consts::PI;
 
-/// Precomputed interleaved RoPE cos/sin tables (`[max_pos, 64]` BF16) for DeepSeek-V4.1-Flash.
+/// Precomputed interleaved RoPE cos/sin tables (`[max_pos, 64]` F32) for DeepSeek-V4.1-Flash.
 /// - `swa_*`: plain RoPE (`theta = 10000`, layers 0..1 & DSpark MTP layers)
 /// - `yarn_*`: YaRN RoPE (`theta = 160000, factor = 16, beta_fast = 32, beta_slow = 1, orig = 65536`, layers 2..39)
-/// Precomputes both `+sin` (forward RoPE) and `-sin` (inverse RoPE on `attn_out`).
+/// Stores only `+sin` (`-sin` for inverse RoPE is computed per-step on the gathered `[T, 1, 1, 64]`
+/// slice via `ops::neg`, saving 512 MiB of HBM per NPU at 1M context with bit-exact precision!).
 pub struct RopeTables {
     pub max_pos: usize,
     pub rotary_dim: usize,
     pub swa_cos: Tensor,
     pub swa_sin: Tensor,
-    pub swa_neg_sin: Tensor,
     pub yarn_cos: Tensor,
     pub yarn_sin: Tensor,
-    pub yarn_neg_sin: Tensor,
 }
 
 fn yarn_find_correction_dim(num_rotations: f64, dim: usize, base: f64, orig_max_pos: usize) -> f64 {
@@ -59,30 +58,27 @@ fn precompute_inv_freq(
     inv_freq
 }
 
-fn build_interleaved_f32(max_pos: usize, inv_freq: &[f64]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+fn build_interleaved_f32(max_pos: usize, inv_freq: &[f64]) -> (Vec<f32>, Vec<f32>) {
     let half = inv_freq.len();
     let dim = half * 2;
     let mut cos_v = vec![0.0f32; max_pos * dim];
     let mut sin_v = vec![0.0f32; max_pos * dim];
-    let mut nsin_v = vec![0.0f32; max_pos * dim];
     for pos in 0..max_pos {
         let p = pos as f64;
         let row = pos * dim;
         for j in 0..half {
             let ang = p * inv_freq[j];
-            let c = ang.cos() as f32;
-            let s = ang.sin() as f32;
-            let ns = -s;
+            let (s64, c64) = ang.sin_cos();
+            let c = c64 as f32;
+            let s = s64 as f32;
             // repeat_interleave(2) for aclnnInplacePartialRotaryMul (full FP32 precision!)
             cos_v[row + 2 * j] = c;
             cos_v[row + 2 * j + 1] = c;
             sin_v[row + 2 * j] = s;
             sin_v[row + 2 * j + 1] = s;
-            nsin_v[row + 2 * j] = ns;
-            nsin_v[row + 2 * j + 1] = ns;
         }
     }
-    (cos_v, sin_v, nsin_v)
+    (cos_v, sin_v)
 }
 
 impl RopeTables {
@@ -106,18 +102,16 @@ impl RopeTables {
             tc.rope_scaling.beta_slow,
             true,
         );
-        let (sc, ss, sns) = build_interleaved_f32(max_pos, &swa_inv);
-        let (yc, ys, yns) = build_interleaved_f32(max_pos, &yarn_inv);
+        let (sc, ss) = build_interleaved_f32(max_pos, &swa_inv);
+        let (yc, ys) = build_interleaved_f32(max_pos, &yarn_inv);
         let shape = [max_pos as i64, dim as i64];
         Ok(Self {
             max_pos,
             rotary_dim: dim,
             swa_cos: Tensor::from_slice(device_id, &shape, DType::F32, &sc)?,
             swa_sin: Tensor::from_slice(device_id, &shape, DType::F32, &ss)?,
-            swa_neg_sin: Tensor::from_slice(device_id, &shape, DType::F32, &sns)?,
             yarn_cos: Tensor::from_slice(device_id, &shape, DType::F32, &yc)?,
             yarn_sin: Tensor::from_slice(device_id, &shape, DType::F32, &ys)?,
-            yarn_neg_sin: Tensor::from_slice(device_id, &shape, DType::F32, &yns)?,
         })
     }
 }

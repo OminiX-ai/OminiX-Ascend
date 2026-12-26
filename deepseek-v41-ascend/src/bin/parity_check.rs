@@ -132,7 +132,11 @@ fn main() -> Result<()> {
     if load_mtp {
         engine.warmup_dspark_graphs(&[(1, spec_k)])?;
     }
-    let mut blk_mgr = PrefixBlockManager::new(engine.num_kv_blocks);
+    let mut blk_mgr = PrefixBlockManager::new_3pool(
+        engine.num_swa_blocks,
+        engine.num_c1_blocks,
+        engine.num_c2_blocks,
+    );
 
     let mut passed = 0usize;
     for (ci, c) in cases.iter().enumerate() {
@@ -167,9 +171,11 @@ fn main() -> Result<()> {
         let need_swa = (max_total_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         let need_c2 = ((max_total_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
         let mut swa_bt = Vec::with_capacity(need_swa);
+        let mut c1_bt = Vec::with_capacity(need_swa);
         let mut c2_bt = Vec::with_capacity(need_c2);
         for _ in 0..need_swa {
             swa_bt.push(blk_mgr.alloc_swa_block()?);
+            c1_bt.push(blk_mgr.alloc_c1_block()?);
         }
         for _ in 0..need_c2 {
             c2_bt.push(blk_mgr.alloc_c2_block()?);
@@ -195,6 +201,7 @@ fn main() -> Result<()> {
             cu_seqlens_q: vec![0, prompt_ids.len() as i32],
             seq_lens: vec![prompt_ids.len() as i32],
             swa_block_tables: vec![swa_bt.clone()],
+            c1_block_tables: vec![c1_bt.clone()],
             c2_block_tables: vec![c2_bt.clone()],
             logit_token_indices: vec![prompt_ids.len() - 1],
             return_top_logprobs: 5,
@@ -241,6 +248,7 @@ fn main() -> Result<()> {
                     cu_seqlens_q: vec![0, 1],
                     seq_lens: vec![all_ids.len() as i32],
                     swa_block_tables: vec![swa_bt.clone()],
+                    c1_block_tables: vec![c1_bt.clone()],
                     c2_block_tables: vec![c2_bt.clone()],
                     logit_token_indices: vec![0],
                     return_top_logprobs: if gen_ids.len() < 8 { 5 } else { 0 },
@@ -322,6 +330,7 @@ fn main() -> Result<()> {
                     cu_seqlens_q: vec![0, q_len as i32],
                     seq_lens: vec![(start_pos + q_len) as i32],
                     swa_block_tables: vec![swa_bt.clone()],
+                    c1_block_tables: vec![c1_bt.clone()],
                     c2_block_tables: vec![c2_bt.clone()],
                     logit_token_indices: (0..q_len).collect(),
                     return_top_logprobs: 0,
@@ -408,7 +417,7 @@ fn main() -> Result<()> {
             );
         }
 
-        blk_mgr.free_sequence_blocks(&swa_bt, &c2_bt);
+        blk_mgr.free_sequence_blocks(&swa_bt, &c1_bt, &c2_bt);
 
         // Decode text via Detok + ThinkSplit
         let mut detok = Detok::default();
@@ -466,7 +475,11 @@ fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
     let template = Template::new().map_err(|e| anyhow::anyhow!("{e}"))?;
     let tokens = Tokens::load(model_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
     let engine = DeepSeekV41Engine::load(model_dir, mode, false, Some(64), 16)?;
-    let mut blk_mgr = PrefixBlockManager::new(engine.num_kv_blocks);
+    let mut blk_mgr = PrefixBlockManager::new_3pool(
+        engine.num_swa_blocks,
+        engine.num_c1_blocks,
+        engine.num_c2_blocks,
+    );
 
     let p_115 = "Here is some background context about geometry and physics. A triangle has three sides and three angles whose sum is 180 degrees. A square has four equal sides and four right angles. A circle has circumference 2*pi*r and area pi*r^2. Newton second law says force equals mass times acceleration F=ma. Kinetic energy is 0.5*m*v^2. Potential energy near earth surface is m*g*h. Now answer this simple question in one sentence: What is the capital of Japan and what is 7 times 8?".to_string();
     let p_355 = format!(
@@ -479,8 +492,9 @@ fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
         let need_swa = (max_total + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
         let need_c2 = ((max_total / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
         let mut swa_bt = Vec::with_capacity(need_swa);
+        let mut c1_bt = Vec::with_capacity(need_swa);
         let mut c2_bt = Vec::with_capacity(need_c2);
-        for _ in 0..need_swa { swa_bt.push(blk_mgr.alloc_swa_block()?); }
+        for _ in 0..need_swa { swa_bt.push(blk_mgr.alloc_swa_block()?); c1_bt.push(blk_mgr.alloc_c1_block()?); }
         for _ in 0..need_c2 { c2_bt.push(blk_mgr.alloc_c2_block()?); }
 
         let mut all_ids = prompt_ids.to_vec();
@@ -510,6 +524,7 @@ fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
                 cu_seqlens_q: vec![0, (end - pos_cur) as i32],
                 seq_lens: vec![end as i32],
                 swa_block_tables: vec![swa_bt.clone()],
+                c1_block_tables: vec![c1_bt.clone()],
                 c2_block_tables: vec![c2_bt.clone()],
                 logit_token_indices: vec![end - pos_cur - 1],
                 return_top_logprobs: if is_last { 3 } else { 0 },
@@ -546,6 +561,7 @@ fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
                 cu_seqlens_q: vec![0, 1],
                 seq_lens: vec![all_ids.len() as i32],
                 swa_block_tables: vec![swa_bt.clone()],
+                c1_block_tables: vec![c1_bt.clone()],
                 c2_block_tables: vec![c2_bt.clone()],
                 logit_token_indices: vec![0],
                 return_top_logprobs: 0,
@@ -560,7 +576,7 @@ fn run_diag(model_dir: &str, mode: ParallelPlan) -> Result<()> {
             gen_ids.push(next_tok);
             all_ids.push(next_tok);
         }
-        blk_mgr.free_sequence_blocks(&swa_bt, &c2_bt);
+        blk_mgr.free_sequence_blocks(&swa_bt, &c1_bt, &c2_bt);
         let mut detok = Detok::default();
         let mut text = String::new();
         for &id in &gen_ids {
@@ -649,9 +665,11 @@ fn run_single_greedy(
     let need_swa = (max_total_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
     let need_c2 = ((max_total_len / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
     let mut swa_bt = Vec::with_capacity(need_swa);
+    let mut c1_bt = Vec::with_capacity(need_swa);
     let mut c2_bt = Vec::with_capacity(need_c2);
     for _ in 0..need_swa {
         swa_bt.push(blk_mgr.alloc_swa_block()?);
+        c1_bt.push(blk_mgr.alloc_c1_block()?);
     }
     for _ in 0..need_c2 {
         c2_bt.push(blk_mgr.alloc_c2_block()?);
@@ -675,6 +693,7 @@ fn run_single_greedy(
         cu_seqlens_q: vec![0, prompt_ids.len() as i32],
         seq_lens: vec![prompt_ids.len() as i32],
         swa_block_tables: vec![swa_bt.clone()],
+        c1_block_tables: vec![c1_bt.clone()],
         c2_block_tables: vec![c2_bt.clone()],
         logit_token_indices: vec![prompt_ids.len() - 1],
         return_top_logprobs: 5,
@@ -717,6 +736,7 @@ fn run_single_greedy(
                 cu_seqlens_q: vec![0, 1],
                 seq_lens: vec![all_ids.len() as i32],
                 swa_block_tables: vec![swa_bt.clone()],
+                c1_block_tables: vec![c1_bt.clone()],
                 c2_block_tables: vec![c2_bt.clone()],
                 logit_token_indices: vec![0],
                 return_top_logprobs: if gen_ids.len() < 8 { 5 } else { 0 },
@@ -794,6 +814,7 @@ fn run_single_greedy(
                 cu_seqlens_q: vec![0, q_len as i32],
                 seq_lens: vec![(start_pos + q_len) as i32],
                 swa_block_tables: vec![swa_bt.clone()],
+                c1_block_tables: vec![c1_bt.clone()],
                 c2_block_tables: vec![c2_bt.clone()],
                 logit_token_indices: (0..q_len).collect(),
                 return_top_logprobs: 0,
@@ -869,7 +890,7 @@ fn run_single_greedy(
     let dec_s = t_dec.elapsed().as_secs_f64();
     let dec_tps = if dec_s > 0.0 { gen_ids.len().saturating_sub(1) as f64 / dec_s } else { 0.0 };
     let avg_acc = if spec_steps > 0 { spec_acc as f64 / spec_steps as f64 } else { 1.0 };
-    blk_mgr.free_sequence_blocks(&swa_bt, &c2_bt);
+    blk_mgr.free_sequence_blocks(&swa_bt, &c1_bt, &c2_bt);
     Ok((gen_ids, lp_bits, dec_tps, avg_acc))
 }
 
@@ -895,7 +916,11 @@ fn run_byte_exact_suite(model_dir: &str, mode: ParallelPlan, cluster: ClusterCon
 
     engine.warmup_decode_graphs(&[1])?;
     engine.warmup_dspark_graphs(&[(1, 5)])?;
-    let mut blk_mgr = PrefixBlockManager::new(engine.num_kv_blocks);
+    let mut blk_mgr = PrefixBlockManager::new_3pool(
+        engine.num_swa_blocks,
+        engine.num_c1_blocks,
+        engine.num_c2_blocks,
+    );
 
     // Build test cases: all 5 golden cases + 1 long-context (>1500 tok) QLI/C2 prompt!
     let long_para = "DeepSeek-V4.1-Flash uses 40 sparse MoE layers with 384 routed experts (top-6), W4A8 grouped matmul, C1/C2 compressed KV caches, QuantLightningIndexerV3 for sparse long-context retrieval, Engram N-gram memory tables, and a 3-layer DSpark parallel block MTP drafter. ";
@@ -1105,7 +1130,8 @@ fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
                 seq_slots: (0..b_cap).collect(),
                 cu_seqlens_q: cu_q,
                 seq_lens: vec![seq_len; b_cap],
-                swa_block_tables: swa_bts,
+                swa_block_tables: swa_bts.clone(),
+                c1_block_tables: swa_bts,
                 c2_block_tables: c2_bts,
                 logit_token_indices: (0..t).collect(),
                 return_top_logprobs: ret_lp,

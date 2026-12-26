@@ -88,9 +88,10 @@ fn stage_ascend_origin(
     let mut ground_truth = Vec::with_capacity(n_chunks);
     for (idx, &cid) in cids.iter().enumerate() {
         let blocks = AscendChunkBlocks {
-            swa_b0: (idx * 2 + 1) as i32,
-            swa_b1: (idx * 2 + 2) as i32,
+            c1_b0: (idx * 2 + 1) as i32,
+            c1_b1: (idx * 2 + 2) as i32,
             c2_b: (idx + 1) as i32,
+            swa_b1: if idx + 1 == n_chunks { (idx * 2 + 2) as i32 } else { 0 },
         };
         let include_swa_fixture = idx + 1 == n_chunks;
         let chunk = make_synthetic_dsv41_chunk(
@@ -267,9 +268,10 @@ fn run_self_test(model_id: &str, n_chunks: usize, policy: TransferPolicy, bitpla
     let t_dec = Instant::now();
     for (idx, frame) in frames.iter().enumerate() {
         let blocks = AscendChunkBlocks {
-            swa_b0: (idx * 2 + 1) as i32,
-            swa_b1: (idx * 2 + 2) as i32,
+            c1_b0: (idx * 2 + 1) as i32,
+            c1_b1: (idx * 2 + 2) as i32,
             c2_b: (idx + 1) as i32,
+            swa_b1: 0,
         };
         let slot = dest_bridge
             .register_prefilled_chunk(
@@ -401,9 +403,10 @@ fn run_import_file(path: &str) -> Result<()> {
             any_swa_elided = true;
         }
         let blocks = AscendChunkBlocks {
-            swa_b0: (idx * 2 + 1) as i32,
-            swa_b1: (idx * 2 + 2) as i32,
+            c1_b0: (idx * 2 + 1) as i32,
+            c1_b1: (idx * 2 + 2) as i32,
             c2_b: (idx + 1) as i32,
+            swa_b1: 0,
         };
         let slot = dest_bridge
             .register_prefilled_chunk(frame.chunk_id, frame.token_start, frame.token_count)
