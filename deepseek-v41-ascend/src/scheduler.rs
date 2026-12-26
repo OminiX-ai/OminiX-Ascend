@@ -3769,19 +3769,26 @@ pub(crate) fn select_target_dp(
 
     if max_hit >= min_hit + 512 {
         // Exclusive prefix-cache advantage exists on at least one DP.
+        // Scale queue-depth slack with exclusive cached tokens saved (`2..=16`) so parallel
+        // branch fan-out and concurrent L2/L3 anchor restores stay sticky on the warm DP instead
+        // of spilling branch 4+ onto a cold DP for a full 20K-64K re-prefill.
         // IMPORTANT: Prioritize `fits(d)` (does not evict pinned/active KV) ahead of small shared
         // system-prompt hits so a new 40K context does not land on a congested DP just to save a
         // 1K-8K system prompt at the cost of evicting a 45K pinned context! Returning warm contexts
         // need very few *new* blocks (`need_swa - hits[d]/128`), so `fits(d)` stays true for them.
+        let slack_for =
+            |d: usize| oasp_semantic::dp_cache_affinity_slack(hits[d].saturating_sub(min_hit));
         if let Some(p) = pref {
             let pref_has_exclusive = hits[p] >= min_hit + 512 && hits[p] + 512 >= max_hit;
-            let any_fits = (0..dp_size).any(|d| d != p && loads[d] <= min_load + 2 && fits(d));
-            if pref_has_exclusive && loads[p] <= min_load + 2 && (fits(p) || !any_fits) {
+            let any_fits =
+                (0..dp_size).any(|d| d != p && loads[d] <= min_load + slack_for(d) && fits(d));
+            if pref_has_exclusive && loads[p] <= min_load + slack_for(p) && (fits(p) || !any_fits)
+            {
                 return p;
             }
         }
         return (0..dp_size)
-            .filter(|&d| loads[d] <= min_load + 2)
+            .filter(|&d| loads[d] <= min_load + slack_for(d))
             .max_by_key(|&d| (fits(d), hits[d], free_swa[d], usize::MAX - loads[d]))
             .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap());
     }
@@ -4137,5 +4144,21 @@ mod tests {
         // Cold request with preferred_dp=None load-balances onto idle DP1 with more KV headroom.
         let dp_cold = select_target_dp(&[1, 0], &[0, 0], &[500, 623], 80, None);
         assert_eq!(dp_cold, 1);
+
+        // Parallel 6-way branch fan-out on a warm 27K prefix: even when 5 branches are already
+        // queued on DP0 (`loads=[5, 0]`), branch 6 stays sticky on warm DP0 instead of being
+        // banished to cold DP1 for a 27K re-prefill (fits(0)=true because only ~2 new blocks needed).
+        for queued in 0..=12 {
+            let dp_burst = select_target_dp(&[queued, 0], &[27_136, 0], &[200, 500], 215, None);
+            assert_eq!(dp_burst, 0, "branch {queued} must stay sticky on warm DP0");
+        }
+
+        // Small exclusive prefix (<2K tokens) retains tight slack=2 so 3+ queued requests spill over.
+        let dp_small = select_target_dp(&[3, 0], &[1_024, 0], &[500, 500], 20, None);
+        assert_eq!(dp_small, 1);
+
+        // Beyond max burst cap (slack=16), overflow safely spills to idle DP1.
+        let dp_overflow = select_target_dp(&[17, 0], &[32_768, 0], &[500, 500], 260, None);
+        assert_eq!(dp_overflow, 1);
     }
 }

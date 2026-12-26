@@ -315,6 +315,20 @@ pub fn parse_request_semantics(body: &Value) -> (Vec<SemanticBoundarySpec>, Sema
     (specs, auto_cfg)
 }
 
+/// Compute cost-aware queue-depth slack for prefix-sticky DP replica routing.
+///
+/// When one DP replica holds an exclusive warm KV prefix (`exclusive_tokens = hits[d] - min_hit`)
+/// and still physically fits the incoming request, queueing multiple warm delta branches
+/// (`~200-500` new tokens each) on the warm replica is substantially faster than sending even one
+/// branch to a cold idle DP (which would re-prefill the entire shared prefix).
+///
+/// - Small exclusive prefixes (`< 2048` tokens): slack = `2` (prevents head-of-line blocking).
+/// - Large shared codebases / branch checkpoints (`2K..32K+` tokens): scales linearly up to `16`
+///   concurrent branches so parallel subagent fan-out & concurrent L2/L3 restores stay sticky.
+pub fn dp_cache_affinity_slack(exclusive_tokens: usize) -> usize {
+    2 + (exclusive_tokens / 2048).min(14)
+}
+
 /// Model-agnostic special-token table populated once at engine startup from any tokenizer
 /// (DeepSeek-V4.1, GLM-5.3, Mistral-5 / Tekken, Qwen3, Llama, etc.).
 #[derive(Clone, Debug, Default)]

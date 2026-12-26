@@ -2702,6 +2702,7 @@ async fn oasp_anchor_prefetch(
             "ok": true,
             "boundary_id": boundary_id,
             "ctx_id": resolved_ctx_id,
+            "dp_idx": resp.dp_idx,
             "hydrated_chunks": resp.hydrated_chunks,
             "hydrated_tokens": resp.hydrated_tokens,
             "tier": "l1",
@@ -2710,17 +2711,18 @@ async fn oasp_anchor_prefetch(
         .into_response(),
         None => {
             // Already resident in HBM (or nothing deeper in L2/L3); optionally refresh HBM pin.
-            let (_, hbm_hit_tokens) = st.scheduler.probe_hbm_prefix(toks.clone(), dp_hint).await;
+            let (best_dp, hbm_hit_tokens) = st.scheduler.probe_hbm_prefix(toks.clone(), dp_hint).await;
             if let Some(ttl) = pin_ttl_ms {
                 let _ = st
                     .scheduler
-                    .pin_ctx(resolved_ctx_id.clone(), toks, dp_hint, ttl)
+                    .pin_ctx(resolved_ctx_id.clone(), toks, Some(best_dp), ttl)
                     .await;
             }
             Json(json!({
                 "ok": true,
                 "boundary_id": boundary_id,
                 "ctx_id": resolved_ctx_id,
+                "dp_idx": best_dp,
                 "hydrated_chunks": 0,
                 "hydrated_tokens": hbm_hit_tokens,
                 "tier": if hbm_hit_tokens > 0 { "l1" } else { "cold" },
