@@ -17,6 +17,8 @@ use lmkdn::dsv41::{
 use lmkdn::profile::TransferPolicy;
 use lmkdn::tcp_transport::{PipelinePushReport, TcpKvTransport};
 use lmkdn::transport::{KvDeviceBridge, KvTransport, SwaRecomputeHint};
+use oasp_semantic::{SemanticAutoConfig, SemanticTokenVocab};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -98,6 +100,11 @@ pub struct GenerateRequest {
     pub priority: u8,
     /// Optional OASP `task_id` for live `POST /v1/oasp/reprioritize`.
     pub task_id: Option<String>,
+    /// 256-token chunk indices whose trailing 128-token SWA block (`swa_b1`) should be retained
+    /// across SWA ring recycling (explicit OASP semantic boundaries + auto anchors + retain gap).
+    pub anchor_swa_chunks: HashSet<usize>,
+    /// Engine-side FreeToken-style automatic semantic anchor config for live decode tokens.
+    pub semantic_auto: SemanticAutoConfig,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -275,6 +282,7 @@ enum SchedulerControl {
         preferred_dp: Option<usize>,
         skip_chunk_ids: HashSet<ChunkId>,
         include_swa_on_last: bool,
+        swa_chunk_indices: HashSet<usize>,
         model_id: String,
         profile_id: String,
         reply: oneshot::Sender<Result<TieredSpillGathered, String>>,
@@ -580,6 +588,9 @@ struct ActiveSeq {
     pin_ttl_ms: Option<u64>,
     priority: u8,
     task_id: Option<String>,
+    anchor_swa_chunks: HashSet<usize>,
+    semantic_auto: SemanticAutoConfig,
+    semantic_vocab: Arc<SemanticTokenVocab>,
     tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
@@ -591,9 +602,25 @@ impl ActiveSeq {
 
     #[inline]
     fn push_tok(&mut self, tok: i32) {
+        let pos = self.all_ids.len();
         self.all_ids.push(tok);
         if let Some(ref mut cids) = self.cache_ids {
             cids.push(tok);
+        }
+        // FreeToken-style live decode semantic anchor detection (e.g. `<think>`, `</think>`,
+        // `<tool_call>` / `<｜DSML｜function_calls>`): preserve the SWA window covering this
+        // anchor chunk so subsequent client rewrites / thinking-strips stay 0-recompute!
+        if self.anchor_swa_chunks.len() < 32
+            && self
+                .semantic_vocab
+                .classify_decode_token(tok, &self.semantic_auto)
+                .is_some()
+        {
+            let c_idx = pos / 256;
+            if c_idx > 0 && pos % 256 < 128 {
+                self.anchor_swa_chunks.insert(c_idx - 1);
+            }
+            self.anchor_swa_chunks.insert(c_idx);
         }
     }
 }
@@ -863,6 +890,7 @@ struct DpReplicaState {
     tick: u64,
     /// True when the last `admit_waiting` stopped due to KV block exhaustion (avoids stalling DSpark!).
     admit_blocked_by_kv: bool,
+    semantic_vocab: Arc<SemanticTokenVocab>,
 }
 
 impl DpReplicaState {
@@ -938,6 +966,7 @@ impl DpReplicaState {
             known_prefix_hashes: HashMap::new(),
             tick: 0,
             admit_blocked_by_kv: false,
+            semantic_vocab: Arc::new(SemanticTokenVocab::default()),
         }
     }
 
@@ -1318,6 +1347,9 @@ impl DpReplicaState {
                         pin_ttl_ms: req.pin_ttl_ms,
                         priority: req.priority,
                         task_id: req.task_id,
+                        anchor_swa_chunks: req.anchor_swa_chunks,
+                        semantic_auto: req.semantic_auto,
+                        semantic_vocab: Arc::clone(&self.semantic_vocab),
                         tx: req.tx,
                     });
                 }
@@ -1910,12 +1942,14 @@ impl ContinuousScheduler {
 
     /// Gather missing resident HBM KV chunks as host BF16 [`Dsv41HostChunk`]s (zero base64/FP4
     /// overhead on scheduler thread) for asynchronous lossless L2 RAM / L3 NVMe SSD spillover.
+    #[allow(clippy::too_many_arguments)]
     pub async fn tiered_spill_gather(
         &self,
         prompt_tokens: Vec<i32>,
         preferred_dp: Option<usize>,
         skip_chunk_ids: HashSet<ChunkId>,
         include_swa_on_last: bool,
+        swa_chunk_indices: HashSet<usize>,
         model_id: String,
         profile_id: String,
     ) -> Result<TieredSpillGathered, String> {
@@ -1927,6 +1961,7 @@ impl ContinuousScheduler {
                 preferred_dp,
                 skip_chunk_ids,
                 include_swa_on_last,
+                swa_chunk_indices,
                 model_id,
                 profile_id,
                 reply: tx,
@@ -2407,6 +2442,7 @@ fn handle_kdn_import(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tiered_spill_gather(
     engine: &Arc<DeepSeekV41Engine>,
     replicas: &[DpReplicaState],
@@ -2414,6 +2450,7 @@ fn handle_tiered_spill_gather(
     preferred_dp: Option<usize>,
     skip_chunk_ids: &HashSet<ChunkId>,
     include_swa_on_last: bool,
+    swa_chunk_indices: &HashSet<usize>,
     model_id: &str,
     profile_id: &str,
 ) -> Result<TieredSpillGathered, String> {
@@ -2444,7 +2481,7 @@ fn handle_tiered_spill_gather(
         .map_err(|e| format!("{e}"))?;
     let cids = hasher.hash_all_full_blocks(prompt_tokens);
     let last_swa_idx = resolved.iter().rposition(|(_, _, b)| b.swa_b1 > 0);
-    let mut gathered = Vec::new();
+    let mut plan: Vec<(usize, ChunkId, AscendChunkBlocks, bool)> = Vec::new();
     for (idx, (c_idx, _h, blocks)) in resolved.into_iter().enumerate() {
         let Some(&cid) = cids.get(c_idx) else {
             continue;
@@ -2452,10 +2489,18 @@ fn handle_tiered_spill_gather(
         if skip_chunk_ids.contains(&cid) {
             continue;
         }
-        let want_swa = include_swa_on_last && last_swa_idx == Some(idx) && blocks.swa_b1 > 0;
-        let slab = engine
-            .kdn_gather_chunk(target_dp, blocks, want_swa)
-            .map_err(|e| format!("kdn_gather_chunk chunk {}: {e:#}", cid.short_hex()))?;
+        let want_swa = blocks.swa_b1 > 0
+            && (swa_chunk_indices.contains(&c_idx)
+                || (include_swa_on_last && last_swa_idx == Some(idx)));
+        plan.push((c_idx, cid, blocks, want_swa));
+    }
+    let batch_reqs: Vec<(AscendChunkBlocks, bool)> =
+        plan.iter().map(|&(_, _, b, ws)| (b, ws)).collect();
+    let slabs = engine
+        .kdn_gather_chunks_batch(target_dp, &batch_reqs)
+        .map_err(|e| format!("kdn_gather_chunks_batch dp={target_dp}: {e:#}"))?;
+    let mut gathered = Vec::with_capacity(slabs.len());
+    for ((c_idx, cid, _, _), slab) in plan.into_iter().zip(slabs.into_iter()) {
         let token_start = c_idx * DSV41_DEFAULT_BLOCK_TOKENS;
         gathered.push(slab.into_host_chunk(
             cid,
@@ -2516,6 +2561,15 @@ fn handle_tiered_restore_frames(
         }
     }
 
+    // Parallel decode of all binary LMKDN001 frames across CPU cores before H2D scatter!
+    let decoded_all: Vec<_> = frames
+        .par_iter()
+        .map(|frame| {
+            decode_dsv41_chunk(frame)
+                .map_err(|e| format!("decode_dsv41_chunk {}: {e}", frame.chunk_id.short_hex()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let now_ms = now_unix_ms();
     let mut hydrated_chunks = 0usize;
     let mut deduplicated_chunks = 0usize;
@@ -2523,13 +2577,16 @@ fn handle_tiered_restore_frames(
     let mut any_swa_elided = false;
     let mut all_blocks: Vec<AscendChunkBlocks> = Vec::with_capacity(frames.len());
     let mut chunk_ids_out: Vec<String> = Vec::with_capacity(frames.len());
+    let mut scatter_batch: Vec<(AscendChunkBlocks, lmkdn::adapters::PinnedStagingSlab)> =
+        Vec::with_capacity(frames.len());
     let last_idx = frames.len().saturating_sub(1);
 
-    for (idx, frame) in frames.iter().enumerate() {
-        let decoded = decode_dsv41_chunk(frame)
-            .map_err(|e| format!("decode_dsv41_chunk {}: {e}", frame.chunk_id.short_hex()))?;
+    for (idx, (frame, decoded)) in frames.iter().zip(decoded_all.into_iter()).enumerate() {
         let is_last = idx == last_idx;
-        let need_swa_b1 = is_last && !decoded.host.swa_window.is_empty();
+        // Preserve SwaWindow not only on the trailing chunk, but also on any mid-prefix semantic
+        // anchor chunk that carries a live `swa_window` (while respecting free SWA headroom).
+        let has_swa = !decoded.host.swa_window.is_empty();
+        let need_swa_b1 = has_swa && (is_last || replicas[target_dp].blk_mgr.free_swa_blocks() >= 32);
         if is_last && !need_swa_b1 {
             any_swa_elided = true;
         }
@@ -2561,9 +2618,7 @@ fn handle_tiered_restore_frames(
             if !need_swa_b1 {
                 slab.swa_window.clear();
             }
-            engine
-                .kdn_scatter_chunk(target_dp, blocks, &slab)
-                .map_err(|e| format!("H2D scatter tiered chunk {}: {e:#}", frame.chunk_id.short_hex()))?;
+            scatter_batch.push((blocks, slab));
             hydrated_chunks += 1;
             wire_bytes_imported += approx_wire;
         } else {
@@ -2571,6 +2626,12 @@ fn handle_tiered_restore_frames(
         }
         all_blocks.push(blocks);
         chunk_ids_out.push(frame.chunk_id.to_hex());
+    }
+
+    if !scatter_batch.is_empty() {
+        engine
+            .kdn_scatter_chunks_batch(target_dp, &scatter_batch)
+            .map_err(|e| format!("H2D batched scatter tiered chunks dp={target_dp}: {e:#}"))?;
     }
 
     let pinned_swa_blocks = if let Some(ttl_ms) = pin_ttl_ms {
@@ -2643,9 +2704,12 @@ fn scheduler_loop(
         .unwrap_or(30);
     let mut kdn_dir_epoch: u64 = 0;
     let force_ram_long_kv = force_ram_long_kv_from_env();
+    let semantic_vocab = Arc::new(SemanticTokenVocab::from_lookup(|s| {
+        tokens.tok.token_to_id(s).map(|id| id as i32)
+    }));
     let mut replicas: Vec<DpReplicaState> = (0..dp_size)
         .map(|dp| {
-            DpReplicaState::new_with_dp(
+            let mut rep = DpReplicaState::new_with_dp(
                 dp,
                 engine.num_swa_blocks,
                 engine.num_c1_blocks,
@@ -2656,7 +2720,9 @@ fn scheduler_loop(
                 engine.max_seqs,
                 model_name.clone(),
                 kdn_profile_id.clone(),
-            )
+            );
+            rep.semantic_vocab = Arc::clone(&semantic_vocab);
+            rep
         })
         .collect();
 
@@ -2860,6 +2926,7 @@ fn scheduler_loop(
                         preferred_dp,
                         skip_chunk_ids,
                         include_swa_on_last,
+                        swa_chunk_indices,
                         model_id,
                         profile_id,
                         reply,
@@ -2871,6 +2938,7 @@ fn scheduler_loop(
                             preferred_dp,
                             &skip_chunk_ids,
                             include_swa_on_last,
+                            &swa_chunk_indices,
                             &model_id,
                             &profile_id,
                         );
@@ -3645,10 +3713,22 @@ fn scheduler_loop(
             let mut recycled_any = false;
             for seq in &mut rep.active {
                 let keep_from = seq.computed_len.saturating_sub(256) / KV_BLOCK_SIZE;
-                if keep_from > 0
-                    && rep.blk_mgr.recycle_seq_swa_before(&mut seq.swa_blocks, keep_from) > 0
-                {
-                    recycled_any = true;
+                if keep_from > 0 {
+                    let n_rec = if !seq.anchor_swa_chunks.is_empty()
+                        && rep.blk_mgr.free_swa_blocks() >= 32
+                    {
+                        rep.blk_mgr.recycle_seq_swa_before_preserving(
+                            &mut seq.swa_blocks,
+                            keep_from,
+                            &seq.anchor_swa_chunks,
+                        )
+                    } else {
+                        rep.blk_mgr
+                            .recycle_seq_swa_before(&mut seq.swa_blocks, keep_from)
+                    };
+                    if n_rec > 0 {
+                        recycled_any = true;
+                    }
                 }
             }
             if retired_any || recycled_any {
@@ -3689,19 +3769,26 @@ pub(crate) fn select_target_dp(
 
     if max_hit >= min_hit + 512 {
         // Exclusive prefix-cache advantage exists on at least one DP.
+        // Scale queue-depth slack with exclusive cached tokens saved (`2..=16`) so parallel
+        // branch fan-out and concurrent L2/L3 anchor restores stay sticky on the warm DP instead
+        // of spilling branch 4+ onto a cold DP for a full 20K-64K re-prefill.
         // IMPORTANT: Prioritize `fits(d)` (does not evict pinned/active KV) ahead of small shared
         // system-prompt hits so a new 40K context does not land on a congested DP just to save a
         // 1K-8K system prompt at the cost of evicting a 45K pinned context! Returning warm contexts
         // need very few *new* blocks (`need_swa - hits[d]/128`), so `fits(d)` stays true for them.
+        let slack_for =
+            |d: usize| oasp_semantic::dp_cache_affinity_slack(hits[d].saturating_sub(min_hit));
         if let Some(p) = pref {
             let pref_has_exclusive = hits[p] >= min_hit + 512 && hits[p] + 512 >= max_hit;
-            let any_fits = (0..dp_size).any(|d| d != p && loads[d] <= min_load + 2 && fits(d));
-            if pref_has_exclusive && loads[p] <= min_load + 2 && (fits(p) || !any_fits) {
+            let any_fits =
+                (0..dp_size).any(|d| d != p && loads[d] <= min_load + slack_for(d) && fits(d));
+            if pref_has_exclusive && loads[p] <= min_load + slack_for(p) && (fits(p) || !any_fits)
+            {
                 return p;
             }
         }
         return (0..dp_size)
-            .filter(|&d| loads[d] <= min_load + 2)
+            .filter(|&d| loads[d] <= min_load + slack_for(d))
             .max_by_key(|&d| (fits(d), hits[d], free_swa[d], usize::MAX - loads[d]))
             .unwrap_or_else(|| loads.iter().position(|&l| l == min_load).unwrap());
     }
@@ -3754,6 +3841,8 @@ mod tests {
             unpin_ctx_id: None,
             priority: 140,
             task_id: None,
+            anchor_swa_chunks: HashSet::new(),
+            semantic_auto: SemanticAutoConfig::default_agentic(),
         };
         (req, rx)
     }
@@ -4055,5 +4144,21 @@ mod tests {
         // Cold request with preferred_dp=None load-balances onto idle DP1 with more KV headroom.
         let dp_cold = select_target_dp(&[1, 0], &[0, 0], &[500, 623], 80, None);
         assert_eq!(dp_cold, 1);
+
+        // Parallel 6-way branch fan-out on a warm 27K prefix: even when 5 branches are already
+        // queued on DP0 (`loads=[5, 0]`), branch 6 stays sticky on warm DP0 instead of being
+        // banished to cold DP1 for a 27K re-prefill (fits(0)=true because only ~2 new blocks needed).
+        for queued in 0..=12 {
+            let dp_burst = select_target_dp(&[queued, 0], &[27_136, 0], &[200, 500], 215, None);
+            assert_eq!(dp_burst, 0, "branch {queued} must stay sticky on warm DP0");
+        }
+
+        // Small exclusive prefix (<2K tokens) retains tight slack=2 so 3+ queued requests spill over.
+        let dp_small = select_target_dp(&[3, 0], &[1_024, 0], &[500, 500], 20, None);
+        assert_eq!(dp_small, 1);
+
+        // Beyond max burst cap (slack=16), overflow safely spills to idle DP1.
+        let dp_overflow = select_target_dp(&[17, 0], &[32_768, 0], &[500, 500], 260, None);
+        assert_eq!(dp_overflow, 1);
     }
 }

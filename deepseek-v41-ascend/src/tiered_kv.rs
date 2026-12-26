@@ -20,6 +20,8 @@ use lmkdn::profile::{KvTensorRole, WireDType};
 use lmkdn::store::{
     FsKvStore, KvObjectStore, KvTier, TierWritePolicy, TieredKvStore, TieredStoreConfig,
 };
+use oasp_semantic::SpillTierDirective;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -410,6 +412,17 @@ impl LruRamOnlyStore {
         self.inner.lock().unwrap().map.contains_key(cid)
     }
 
+    fn remove(&self, cid: &ChunkId) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if let Some((old_seq, old_bytes)) = g.map.remove(cid) {
+            g.age.remove(&(old_seq, *cid));
+            g.total_bytes = g.total_bytes.saturating_sub(old_bytes.len());
+            true
+        } else {
+            false
+        }
+    }
+
     fn stats(&self) -> (usize, u64, u64, u64, u64) {
         let g = self.inner.lock().unwrap();
         (g.map.len(), g.total_bytes as u64, g.hits, g.misses, g.evictions)
@@ -425,6 +438,9 @@ enum TieredBackend {
 pub struct LocalTieredKvCache {
     config: LocalTieredKvConfig,
     backend: TieredBackend,
+    /// Dedicated RAM-only LRU overlay for `SpillTierDirective::RamOnly` (`branch_point` / `l1.5`)
+    /// chunks so transient agent branches avoid NVMe write amplification even under `write_through`.
+    branch_ram: LruRamOnlyStore,
     meta: RwLock<HashMap<ChunkId, TieredChunkMeta>>,
     hydrated_on_startup: usize,
     pub spills: AtomicU64,
@@ -434,6 +450,8 @@ pub struct LocalTieredKvCache {
     pub restored_chunks: AtomicU64,
     pub restored_from_ram_chunks: AtomicU64,
     pub restored_from_ssd_chunks: AtomicU64,
+    pub skipped_ephemeral_chunks: AtomicU64,
+    pub ram_only_branch_chunks: AtomicU64,
 }
 
 impl LocalTieredKvCache {
@@ -484,9 +502,11 @@ impl LocalTieredKvCache {
             TieredBackend::RamOnly(LruRamOnlyStore::new(config.l2_ram_max_bytes))
         };
 
+        let branch_ram_cap = (config.l2_ram_max_bytes / 4).max(64 * 1024 * 1024);
         Ok(Self {
             config,
             backend,
+            branch_ram: LruRamOnlyStore::new(branch_ram_cap),
             meta: RwLock::new(meta_map),
             hydrated_on_startup: hydrated,
             spills: AtomicU64::new(0),
@@ -496,6 +516,8 @@ impl LocalTieredKvCache {
             restored_chunks: AtomicU64::new(0),
             restored_from_ram_chunks: AtomicU64::new(0),
             restored_from_ssd_chunks: AtomicU64::new(0),
+            skipped_ephemeral_chunks: AtomicU64::new(0),
+            ram_only_branch_chunks: AtomicU64::new(0),
         })
     }
 
@@ -518,6 +540,44 @@ impl LocalTieredKvCache {
 
     /// Insert a canonical `LMKDN001` frame into L2 RAM (and L3 SSD per `write_policy` / LRU demotion).
     pub fn put_frame(&self, frame: &KdnChunkFrame) -> Result<usize> {
+        self.put_frame_with_directive(frame, SpillTierDirective::Default)
+    }
+
+    /// Insert a canonical `LMKDN001` frame honoring a semantic [`SpillTierDirective`]:
+    /// - `SkipSpill` / `HbmOnly` -> skip L2/L3 writes completely (zero RAM/SSD pollution for ephemeral turns).
+    /// - `RamOnly` (`l1.5` / `branch_point`) -> keep in host RAM overlay only (zero NVMe write wear).
+    /// - `RamAndSsd` / `Default` (`l2` / `immutable_prefix`) -> write into `TieredKvStore` (L2 RAM + L3 SSD).
+    pub fn put_frame_with_directive(
+        &self,
+        frame: &KdnChunkFrame,
+        directive: SpillTierDirective,
+    ) -> Result<usize> {
+        match directive {
+            SpillTierDirective::SkipSpill | SpillTierDirective::HbmOnly => {
+                self.skipped_ephemeral_chunks.fetch_add(1, Ordering::Relaxed);
+                return Ok(0);
+            }
+            SpillTierDirective::RamOnly => {
+                let (written, evicted) = self.branch_ram.put(frame)?;
+                if !evicted.is_empty() {
+                    let mut mg = self.meta.write().unwrap();
+                    for vid in evicted {
+                        if self.locate_backend(&vid).is_none() {
+                            mg.remove(&vid);
+                        }
+                    }
+                }
+                let meta = TieredChunkMeta::from_frame(frame, written as u64);
+                self.meta.write().unwrap().insert(frame.chunk_id, meta);
+                self.spilled_chunks.fetch_add(1, Ordering::Relaxed);
+                self.ram_only_branch_chunks.fetch_add(1, Ordering::Relaxed);
+                return Ok(written);
+            }
+            SpillTierDirective::RamAndSsd | SpillTierDirective::Default => {}
+        }
+
+        // Remove any earlier RAM-only branch copy now that this chunk is promoted to durable L2+L3.
+        self.branch_ram.remove(&frame.chunk_id);
         let written = match &self.backend {
             TieredBackend::RamAndSsd(store) => store
                 .put(frame)
@@ -527,7 +587,9 @@ impl LocalTieredKvCache {
                 if !evicted.is_empty() {
                     let mut mg = self.meta.write().unwrap();
                     for vid in evicted {
-                        mg.remove(&vid);
+                        if !self.branch_ram.contains(&vid) {
+                            mg.remove(&vid);
+                        }
                     }
                 }
                 n
@@ -540,8 +602,16 @@ impl LocalTieredKvCache {
     }
 
     /// Fetch a chunk by `ChunkId`, returning `(frame, source_tier)`.
-    /// On an L3 NVMe SSD hit, `TieredKvStore` automatically promotes the chunk back into L2 RAM!
+    /// Checks the RAM-only branch overlay first, then `TieredKvStore` (promoting L3 SSD -> L2 RAM).
     pub fn get_frame(&self, chunk_id: &ChunkId) -> Result<Option<(KdnChunkFrame, KvTier)>> {
+        if self.branch_ram.contains(chunk_id) {
+            if let Some(frame) = self.branch_ram.get(chunk_id)? {
+                if let Some(m) = self.meta.write().unwrap().get_mut(chunk_id) {
+                    m.last_hit_unix_ms = now_unix_ms();
+                }
+                return Ok(Some((frame, KvTier::L15HostRam)));
+            }
+        }
         match &self.backend {
             TieredBackend::RamAndSsd(store) => {
                 let tier_before = store
@@ -578,6 +648,66 @@ impl LocalTieredKvCache {
         }
     }
 
+    /// Parallel multi-NVMe batch fetch of ordered `chunk_ids` using `rayon` worker threads.
+    /// Saturates multi-drive NVMe arrays (e.g. 5× enterprise NVMe on Atlas 800T A2) while
+    /// preserving exact input chunk order. Returns `(frames, from_ram_count, from_ssd_count)`.
+    pub fn get_frames_parallel(
+        &self,
+        chunk_ids: &[ChunkId],
+    ) -> Result<(Vec<KdnChunkFrame>, u64, u64)> {
+        if chunk_ids.is_empty() {
+            return Ok((Vec::new(), 0, 0));
+        }
+        if chunk_ids.len() <= 2 {
+            let mut frames = Vec::with_capacity(chunk_ids.len());
+            let mut from_ram = 0u64;
+            let mut from_ssd = 0u64;
+            for cid in chunk_ids {
+                match self.get_frame(cid)? {
+                    Some((frame, src_tier)) => {
+                        match src_tier {
+                            KvTier::L2LocalNvme => from_ssd += 1,
+                            _ => from_ram += 1,
+                        }
+                        frames.push(frame);
+                    }
+                    None => return Ok((Vec::new(), 0, 0)),
+                }
+            }
+            return Ok((frames, from_ram, from_ssd));
+        }
+
+        let results: Vec<Result<Option<(KdnChunkFrame, KvTier)>>> = chunk_ids
+            .par_iter()
+            .map(|cid| self.get_frame(cid))
+            .collect();
+        let mut frames = Vec::with_capacity(results.len());
+        let mut from_ram = 0u64;
+        let mut from_ssd = 0u64;
+        for r in results {
+            match r? {
+                Some((frame, src_tier)) => {
+                    match src_tier {
+                        KvTier::L2LocalNvme => from_ssd += 1,
+                        _ => from_ram += 1,
+                    }
+                    frames.push(frame);
+                }
+                None => return Ok((Vec::new(), 0, 0)),
+            }
+        }
+        Ok((frames, from_ram, from_ssd))
+    }
+
+    fn locate_backend(&self, chunk_id: &ChunkId) -> Option<KvTier> {
+        match &self.backend {
+            TieredBackend::RamAndSsd(store) => store.locate(chunk_id).ok().flatten(),
+            TieredBackend::RamOnly(store) => {
+                store.contains(chunk_id).then_some(KvTier::L15HostRam)
+            }
+        }
+    }
+
     /// Fast metadata + tier lookup without reading tensor bytes.
     pub fn lookup_meta(&self, chunk_id: &ChunkId) -> Option<(KvTier, TieredChunkMeta)> {
         let tier = self.locate(chunk_id)?;
@@ -586,12 +716,10 @@ impl LocalTieredKvCache {
     }
 
     pub fn locate(&self, chunk_id: &ChunkId) -> Option<KvTier> {
-        match &self.backend {
-            TieredBackend::RamAndSsd(store) => store.locate(chunk_id).ok().flatten(),
-            TieredBackend::RamOnly(store) => {
-                store.contains(chunk_id).then_some(KvTier::L15HostRam)
-            }
+        if self.branch_ram.contains(chunk_id) {
+            return Some(KvTier::L15HostRam);
         }
+        self.locate_backend(chunk_id)
     }
 
     /// Explicitly demote a single chunk from L2 Host RAM -> L3 NVMe SSD.
@@ -663,6 +791,9 @@ impl LocalTieredKvCache {
         let restored_chunks = self.restored_chunks.load(Ordering::Relaxed);
         let restored_ram = self.restored_from_ram_chunks.load(Ordering::Relaxed);
         let restored_ssd = self.restored_from_ssd_chunks.load(Ordering::Relaxed);
+        let skipped_ephemeral = self.skipped_ephemeral_chunks.load(Ordering::Relaxed);
+        let ram_only_branch = self.ram_only_branch_chunks.load(Ordering::Relaxed);
+        let (br_objs, br_bytes, br_hits, _, br_evictions) = self.branch_ram.stats();
 
         match &self.backend {
             TieredBackend::RamAndSsd(store) => {
@@ -674,17 +805,21 @@ impl LocalTieredKvCache {
                 };
                 let l2 = json!({
                     "max_bytes": self.config.l2_ram_max_bytes,
-                    "stored_chunks": m.l15_objects,
-                    "stored_bytes": m.l15_bytes,
-                    "hits": m.hits_l15,
+                    "stored_chunks": m.l15_objects + br_objs,
+                    "stored_bytes": m.l15_bytes + br_bytes,
+                    "branch_ram_chunks": br_objs,
+                    "branch_ram_bytes": br_bytes,
+                    "hits": m.hits_l15 + br_hits,
                     "misses": m.misses,
                     "spills": spills,
                     "auto_spills": auto_spills,
                     "spilled_chunks": spilled_chunks,
+                    "skipped_ephemeral_chunks": skipped_ephemeral,
+                    "ram_only_branch_chunks": ram_only_branch,
                     "restores": restores,
                     "restored_chunks": restored_chunks,
                     "restored_from_ram_chunks": restored_ram,
-                    "evictions": m.evictions_l15,
+                    "evictions": m.evictions_l15 + br_evictions,
                     "demotions_to_ssd": m.demotions_l15_to_l2,
                     "promotions_from_ssd": m.promotions_l2_to_l15,
                     "auto_spill_enabled": self.config.auto_spill,
@@ -877,6 +1012,69 @@ mod tests {
         assert_eq!(got2, frames[2]);
         assert_eq!(reopened.locate(&cids[2]), Some(KvTier::L15HostRam));
 
+        let _ = std::fs::remove_dir_all(&ssd_dir);
+    }
+
+    #[test]
+    fn semantic_directives_skip_ephemeral_keep_branch_ram_only_and_parallel_fetch_ssd() {
+        let ssd_dir = std::env::temp_dir().join(format!(
+            "dsv41_sem_tier_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&ssd_dir);
+        let cfg = LocalTieredKvConfig {
+            l2_ram_max_bytes: 64 * 1024 * 1024,
+            l3_ssd_dir: Some(ssd_dir.clone()),
+            l3_ssd_max_bytes: Some(128 * 1024 * 1024),
+            write_policy: TierWritePolicy::WriteThroughL2,
+            auto_spill: true,
+            auto_spill_min_tokens: 256,
+        };
+        let cache = LocalTieredKvCache::open(cfg).unwrap();
+        let mut frames = Vec::new();
+        let mut cids = Vec::new();
+        let query = vec![0.4f32; DSV41_INDEXER_DIM];
+        for i in 0..5usize {
+            let mut cid_bytes = [0u8; 32];
+            cid_bytes[0] = (i + 10) as u8;
+            cid_bytes[1] = 0x55;
+            let cid = ChunkId(cid_bytes);
+            let host = make_synthetic_dsv41_chunk(
+                cid,
+                "dsv41",
+                i * 256,
+                256,
+                &query,
+                7 + i,
+                i == 3,
+            )
+            .unwrap();
+            frames.push(encode_dsv41_chunk_bf16_lossless(&host).unwrap());
+            cids.push(cid);
+        }
+        // Chunks 0..3 -> immutable_prefix (RamAndSsd), chunk 3 -> branch_point (RamOnly), chunk 4 -> ephemeral (SkipSpill)
+        for i in 0..3 {
+            assert!(cache.put_frame_with_directive(&frames[i], SpillTierDirective::RamAndSsd).unwrap() > 0);
+        }
+        assert!(cache.put_frame_with_directive(&frames[3], SpillTierDirective::RamOnly).unwrap() > 0);
+        assert_eq!(cache.put_frame_with_directive(&frames[4], SpillTierDirective::SkipSpill).unwrap(), 0);
+
+        // Verify chunk 3 is in RAM ONLY (no .kdn file on SSD!) and chunk 4 is NOT stored anywhere!
+        assert_eq!(cache.locate(&cids[3]), Some(KvTier::L15HostRam));
+        assert!(!ssd_dir.join(format!("{}.kdn", cids[3].to_hex())).exists());
+        assert_eq!(cache.locate(&cids[4]), None);
+        assert!(ssd_dir.join(format!("{}.kdn", cids[0].to_hex())).exists());
+
+        // Flush L2 RAM -> SSD so chunks 0..3 are on SSD only, while chunk 3 remains in branch_ram!
+        let _ = cache.flush_ram_to_ssd().unwrap();
+        let (got, from_ram, from_ssd) = cache.get_frames_parallel(&cids[0..4]).unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(from_ssd, 3);
+        assert_eq!(from_ram, 1);
+        for i in 0..4 {
+            assert_eq!(got[i], frames[i]);
+        }
         let _ = std::fs::remove_dir_all(&ssd_dir);
     }
 }

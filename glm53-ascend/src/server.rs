@@ -13,12 +13,16 @@ use crate::tools::{
     extract_tool_schema_types, parse_assistant_output_with_tools, StreamThinkToolParser,
     StreamToolCallDelta,
 };
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use oasp_semantic::{
+    build_checkpoint_report, parse_request_semantics, plan_request_semantics, AnchorRegistry,
+    SemanticTokenVocab,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -80,6 +84,8 @@ pub struct AppState {
     pub default_max_tokens: usize,
     pub max_model_len: usize,
     pub oasp_ctxs: RwLock<OaspEngineCtxStore>,
+    pub semantic_vocab: Arc<SemanticTokenVocab>,
+    pub anchor_registry: Arc<AnchorRegistry>,
 }
 
 fn unix_now() -> u64 {
@@ -109,6 +115,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/oasp/reprioritize", post(handle_oasp_reprioritize))
         .route("/v1/oasp/chat", post(handle_oasp_chat))
         .route("/v1/oasp/kv/stats", get(handle_oasp_kv_stats))
+        .route("/v1/oasp/anchors", get(handle_oasp_anchors_list))
+        .route("/v1/oasp/anchor/prefetch", post(handle_oasp_anchor_prefetch))
+        .route("/v1/oasp/anchor/drop", post(handle_oasp_anchor_drop))
+        .route("/v1/oasp/anchor/{boundary_id}", delete(handle_oasp_anchor_delete))
         .with_state(state)
 }
 
@@ -362,7 +372,21 @@ async fn resolve_oasp_messages(
         inherited_effort,
         inherited_clear,
     ) = if let Some(ref pid) = parent_id {
-        match st.oasp_ctxs.write().await.get(pid) {
+        let direct = st.oasp_ctxs.write().await.get(pid);
+        let resolved = match direct {
+            Some(p) => Some(p),
+            None => st
+                .anchor_registry
+                .get(pid)
+                .and_then(|a| a.record.ctx_id)
+                .and_then(|cid| {
+                    st.oasp_ctxs
+                        .try_write()
+                        .ok()
+                        .and_then(|mut g| g.get(&cid))
+                }),
+        };
+        match resolved {
             Some(p) => (
                 p.messages,
                 p.tools,
@@ -887,6 +911,28 @@ async fn handle_completions(
 // Native Engine-Level OASP Endpoints (`/v1/oasp/{warm,pin,unpin,chat,kv/stats}`)
 // =============================================================================
 
+fn compute_message_end_tokens(
+    st: &AppState,
+    messages: &[Value],
+    tools: &Option<Value>,
+    thinking: bool,
+    effort: &Option<Value>,
+    clear_thinking: bool,
+    explicit_specs: &[oasp_semantic::SemanticBoundarySpec],
+) -> Option<Vec<usize>> {
+    if messages.is_empty() || !explicit_specs.iter().any(|s| s.message_index.is_some()) {
+        return None;
+    }
+    let mut ends = Vec::with_capacity(messages.len());
+    for i in 0..messages.len() {
+        let len = render_and_encode_prompt(st, &messages[..=i], tools, thinking, effort, clear_thinking)
+            .map(|(ids, _)| ids.len())
+            .unwrap_or_else(|_| ends.last().copied().unwrap_or(0));
+        ends.push(len);
+    }
+    Some(ends)
+}
+
 async fn handle_oasp_warm(
     State(st): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -932,7 +978,29 @@ async fn handle_oasp_warm(
         };
 
     let stored_ids = prompt_ids.clone();
-    let pin_ctx = pin_ttl_ms.map(|ms| (ctx_id.clone(), Duration::from_millis(ms)));
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let msg_ends = compute_message_end_tokens(
+        &st,
+        &messages,
+        &tools,
+        thinking,
+        &effort,
+        clear_thinking,
+        &explicit_specs,
+    );
+    let sem_plan = plan_request_semantics(
+        Some(&ctx_id),
+        &stored_ids,
+        128,
+        32,
+        msg_ends.as_deref(),
+        &explicit_specs,
+        &semantic_auto,
+        &st.semantic_vocab,
+        0,
+    );
+    let effective_pin_ttl_ms = pin_ttl_ms.or(sem_plan.max_boundary_pin_ttl_ms);
+    let pin_ctx = effective_pin_ttl_ms.map(|ms| (ctx_id.clone(), Duration::from_millis(ms)));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut sampling = SamplingParams::default();
     sampling.max_tokens = 0;
@@ -960,9 +1028,16 @@ async fn handle_oasp_warm(
         let prompt_len_out = stored_ids.len();
         let st_c = Arc::clone(&st);
         let cid_c = ctx_id.clone();
+        let anchors_out = sem_plan.anchors.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 if let StreamEvent::Done { dp_idx, .. } = ev {
+                    st_c.anchor_registry.record_anchors(
+                        &cid_c,
+                        Some(dp_idx),
+                        &stored_ids,
+                        &sem_plan.anchors,
+                    );
                     if !messages.is_empty() {
                         st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
                             ctx_id: cid_c,
@@ -986,7 +1061,8 @@ async fn handle_oasp_warm(
             "ctx_id": ctx_id,
             "context_id": ctx_id,
             "async": true,
-            "prompt_tokens": prompt_len_out
+            "prompt_tokens": prompt_len_out,
+            "anchors": anchors_out
         }))
         .into_response();
     }
@@ -1000,6 +1076,10 @@ async fn handle_oasp_warm(
                 dp_idx,
                 ..
             } => {
+                st.anchor_registry
+                    .record_anchors(&ctx_id, Some(dp_idx), &stored_ids, &sem_plan.anchors);
+                let cp_report =
+                    build_checkpoint_report(prompt_tokens, cached_tokens, &sem_plan.anchors);
                 if !messages.is_empty() {
                     st.oasp_ctxs.write().await.insert(StoredEngineCtx {
                         ctx_id: ctx_id.clone(),
@@ -1021,8 +1101,10 @@ async fn handle_oasp_warm(
                     "dp_idx": dp_idx,
                     "prompt_tokens": prompt_tokens,
                     "cached_tokens": cached_tokens,
-                    "pinned": pin_ttl_ms.is_some(),
-                    "warm_ms": total_ms
+                    "pinned": effective_pin_ttl_ms.is_some(),
+                    "warm_ms": total_ms,
+                    "anchors": sem_plan.anchors,
+                    "semantic_checkpoint": cp_report
                 }))
                 .into_response();
             }
@@ -1610,6 +1692,34 @@ async fn handle_oasp_chat(
         saved_messages.push(Value::Object(msg.clone()));
         let mut all_ids = base_prompt_ids;
         all_ids.extend_from_slice(&gen_ids);
+        let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+        let msg_ends = compute_message_end_tokens(
+            &st,
+            &saved_messages,
+            &tools,
+            thinking,
+            &effort,
+            clear_thinking,
+            &explicit_specs,
+        );
+        let sem_plan = plan_request_semantics(
+            Some(&out_ctx_id),
+            &all_ids,
+            128,
+            32,
+            msg_ends.as_deref(),
+            &explicit_specs,
+            &semantic_auto,
+            &st.semantic_vocab,
+            0,
+        );
+        st.anchor_registry.record_anchors(
+            &out_ctx_id,
+            Some(dp_idx_out),
+            &all_ids,
+            &sem_plan.anchors,
+        );
+        let cp_report = build_checkpoint_report(prompt_tokens, cached_tokens, &sem_plan.anchors);
         st.oasp_ctxs.write().await.insert(StoredEngineCtx {
             ctx_id: out_ctx_id.clone(),
             dp_idx: dp_idx_out,
@@ -1638,12 +1748,14 @@ async fn handle_oasp_chat(
                 "total_tokens": prompt_tokens + completion_tokens,
                 "prompt_tokens_details": { "cached_tokens": cached_tokens },
                 "ttft_ms": ttft_ms,
-                "total_ms": total_ms
+                "total_ms": total_ms,
+                "semantic_checkpoint": cp_report
             },
             "ominix_ctx": {
                 "ctx_id": out_ctx_id,
                 "dp_idx": dp_idx_out,
-                "pinned": kept_pinned
+                "pinned": kept_pinned,
+                "anchors": sem_plan.anchors
             }
         }))
         .into_response();
@@ -1652,6 +1764,103 @@ async fn handle_oasp_chat(
         }
         resp
     }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct AnchorListQuery {
+    ctx_id: Option<String>,
+}
+
+async fn handle_oasp_anchors_list(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<AnchorListQuery>,
+) -> Response {
+    Json(json!({ "anchors": st.anchor_registry.list(q.ctx_id.as_deref()) })).into_response()
+}
+
+async fn handle_oasp_anchor_prefetch(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    let boundary_id = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pin_ttl_ms = body.get("pin_ttl_ms").and_then(Value::as_u64).unwrap_or(60_000);
+    let Some(ref bid) = boundary_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": "Provide 'boundary_id'"}})),
+        )
+            .into_response();
+    };
+    let Some(entry) = st.anchor_registry.get(bid) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": {"message": format!("anchor '{bid}' not found")}})),
+        )
+            .into_response();
+    };
+    let cid = entry.record.ctx_id.clone().unwrap_or_else(|| bid.clone());
+    let (hydrated_tokens, tier) = match st
+        .scheduler
+        .pin_prefix_on_dp(
+            cid.clone(),
+            entry.token_ids,
+            entry.record.dp_idx,
+            Duration::from_millis(pin_ttl_ms.clamp(1_000, 600_000)),
+        )
+        .await
+    {
+        Ok((_, pinned_tok, pinned_blks)) if pinned_blks > 0 => (pinned_tok, "l1"),
+        _ => (0, "cold"),
+    };
+    Json(json!({
+        "ok": true,
+        "boundary_id": bid,
+        "ctx_id": cid,
+        "hydrated_chunks": hydrated_tokens / 128,
+        "hydrated_tokens": hydrated_tokens,
+        "tier": tier,
+        "elapsed_ms": t0.elapsed().as_millis() as u64
+    }))
+    .into_response()
+}
+
+async fn glm_drop_anchor_inner(st: &Arc<AppState>, boundary_id: &str, unpin: bool) -> Response {
+    if let Some(entry) = st.anchor_registry.remove(boundary_id) {
+        if unpin {
+            if let Some(ref cid) = entry.record.ctx_id {
+                let _ = st.scheduler.unpin_prefix(cid.clone()).await;
+            }
+        }
+        Json(json!({"ok": true, "deleted": true, "boundary_id": boundary_id})).into_response()
+    } else {
+        Json(json!({"ok": true, "deleted": false, "boundary_id": boundary_id})).into_response()
+    }
+}
+
+async fn handle_oasp_anchor_drop(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let bid = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let unpin = body.get("unpin").and_then(Value::as_bool).unwrap_or(false);
+    glm_drop_anchor_inner(&st, bid, unpin).await
+}
+
+async fn handle_oasp_anchor_delete(
+    State(st): State<Arc<AppState>>,
+    Path(boundary_id): Path<String>,
+) -> Response {
+    glm_drop_anchor_inner(&st, &boundary_id, true).await
 }
 
 async fn handle_oasp_kv_stats(State(st): State<Arc<AppState>>) -> Response {

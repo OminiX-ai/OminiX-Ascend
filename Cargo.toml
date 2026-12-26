@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "oasp-semantic",
     "deepseek-v41-ascend",
     "glm53-ascend",
     "mistral5-ascend",

@@ -1455,9 +1455,28 @@ impl PrefixBlockManager {
     /// `swa_table`, returning them to `swa_free` (preserving any APC `hash` so they stay warm in
     /// LRU until needed) and zeroing their retired entries in `swa_table`.
     pub fn recycle_seq_swa_before(&mut self, swa_table: &mut [i32], keep_from_blk: usize) -> usize {
+        self.recycle_seq_swa_before_preserving(
+            swa_table,
+            keep_from_blk,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    /// Recycle SWA ring blocks strictly before `keep_from_blk`, while preserving trailing `swa_b1`
+    /// blocks (`slot_i = chunk_idx * 2 + 1`) of semantic anchor chunks so explicit and auto-detected
+    /// semantic boundaries retain lossless 128-token `SwaWindow` snapshots in HBM APC and L2/L3 KV.
+    pub fn recycle_seq_swa_before_preserving(
+        &mut self,
+        swa_table: &mut [i32],
+        keep_from_blk: usize,
+        preserve_chunks: &std::collections::HashSet<usize>,
+    ) -> usize {
         let limit = keep_from_blk.min(swa_table.len());
         let mut recycled = 0usize;
-        for slot in &mut swa_table[..limit] {
+        for (slot_i, slot) in swa_table[..limit].iter_mut().enumerate() {
+            if slot_i % 2 == 1 && preserve_chunks.contains(&(slot_i / 2)) {
+                continue;
+            }
             let bid = *slot;
             if bid > 0 {
                 let m = &mut self.swa_blocks[bid as usize];

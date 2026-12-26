@@ -4,16 +4,20 @@
 
 use anyhow::Result;
 use axum::{
-    extract::State,
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::Engine as _;
+use oasp_semantic::{
+    build_checkpoint_report, parse_request_semantics, plan_request_semantics, AnchorRegistry,
+    SemanticTokenVocab,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -29,7 +33,7 @@ use crate::kdn_bridge::{mistral5_kv_profile, MISTRAL5_GDP_RECURRENT_BYTES, MISTR
 use crate::model::{sample_logits_f32, Mistral5Engine, SamplingParams, SpecCommitItem};
 use crate::tekken::{
     tool_call_to_openai_json, ChatMessage, ChatToolCall, Mistral5Chat, Mistral5StreamParser,
-    StreamDelta, TOK_EOS,
+    StreamDelta, TOK_EOS, TOK_INST, TOK_INST_END, TOK_THINK, TOK_THINK_END, TOK_TOOL_CALLS,
 };
 
 const MODEL_ID: &str = "mistral-5-flash";
@@ -112,6 +116,8 @@ pub struct ServerState {
     sched_tx: Mutex<std::sync::mpsc::Sender<SchedCmd>>,
     next_seq_id: AtomicU64,
     oasp_ctxs: RwLock<HashMap<String, OaspStoredContext>>,
+    semantic_vocab: Arc<SemanticTokenVocab>,
+    anchor_registry: Arc<AnchorRegistry>,
     // Metrics
     total_requests: AtomicU64,
     total_prompt_tokens: AtomicU64,
@@ -135,6 +141,15 @@ impl ServerState {
             .spawn(move || run_scheduler_loop(eng_bg, rx, max_b))
             .expect("spawn m5-scheduler thread");
 
+        let semantic_vocab = Arc::new(SemanticTokenVocab::from_lookup(|s| match s {
+            "[THINK]" => Some(TOK_THINK),
+            "[/THINK]" => Some(TOK_THINK_END),
+            "[TOOL_CALLS]" => Some(TOK_TOOL_CALLS),
+            "[INST]" => Some(TOK_INST),
+            "[/INST]" => Some(TOK_INST_END),
+            _ => None,
+        }));
+
         Arc::new(Self {
             engine,
             chat,
@@ -143,6 +158,8 @@ impl ServerState {
             sched_tx: Mutex::new(tx),
             next_seq_id: AtomicU64::new(1000),
             oasp_ctxs: RwLock::new(HashMap::new()),
+            semantic_vocab,
+            anchor_registry: Arc::new(AnchorRegistry::new(4096)),
             total_requests: AtomicU64::new(0),
             total_prompt_tokens: AtomicU64::new(0),
             total_completion_tokens: AtomicU64::new(0),
@@ -775,6 +792,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/oasp/pin", post(oasp_pin))
         .route("/v1/oasp/unpin", post(oasp_unpin))
         .route("/v1/oasp/kv/stats", get(oasp_kv_stats))
+        .route("/v1/oasp/anchors", get(oasp_anchors_list))
+        .route("/v1/oasp/anchor/prefetch", post(oasp_anchor_prefetch))
+        .route("/v1/oasp/anchor/drop", post(oasp_anchor_drop))
+        .route("/v1/oasp/anchor/{boundary_id}", delete(oasp_anchor_delete))
         .with_state(state)
 }
 
@@ -838,8 +859,37 @@ async fn chat_completions(State(st): State<Arc<ServerState>>, Json(body): Json<V
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e:#}")}))).into_response(),
     };
-    let (raw_prompt_ids, apc_cp) = st.chat.encode_chat_prompt(&msgs, &tools, effort);
+    let (raw_prompt_ids, default_apc_cp) = st.chat.encode_chat_prompt(&msgs, &tools, effort);
     let (prompt_ids, vision_patches) = splice_vision_tokens(&st, raw_prompt_ids, &img_embeds, &img_toks);
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let msg_ends = if !msgs.is_empty() && explicit_specs.iter().any(|s| s.message_index.is_some()) {
+        Some(
+            (0..msgs.len())
+                .map(|i| st.chat.encode_chat_prompt(&msgs[..=i], &tools, effort).0.len())
+                .collect::<Vec<usize>>(),
+        )
+    } else {
+        None
+    };
+    let sem_plan = plan_request_semantics(
+        None,
+        &prompt_ids,
+        1,
+        16,
+        msg_ends.as_deref(),
+        &explicit_specs,
+        &semantic_auto,
+        &st.semantic_vocab,
+        0,
+    );
+    // Prefer deepest agent-declared or auto-detected semantic boundary for live Mamba2/GDP state snapshot!
+    let apc_cp = sem_plan
+        .anchors
+        .iter()
+        .filter(|a| a.has_state && (a.token_pos as usize) >= 24 && (a.token_pos as usize) < prompt_ids.len())
+        .max_by_key(|a| a.token_pos)
+        .map(|a| a.token_pos as usize)
+        .or(default_apc_cp);
 
     st.total_requests.fetch_add(1, Ordering::Relaxed);
     let seq_id = st.alloc_seq_id();
@@ -921,9 +971,40 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     }
     match rrx.await {
         Ok(Ok(prefill_s)) => {
-            let ctx_id = format!("m5ctx-{}", Uuid::new_v4().simple());
+            let ctx_id = body
+                .get("ctx_id")
+                .or_else(|| body.get("context_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("m5ctx-{}", Uuid::new_v4().simple()));
             let now = unix_now();
             let n_toks = token_ids.len();
+            let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+            let msg_ends =
+                if !msgs.is_empty() && explicit_specs.iter().any(|s| s.message_index.is_some()) {
+                    Some(
+                        (0..msgs.len())
+                            .map(|i| st.chat.encode_chat_prompt(&msgs[..=i], &tools, effort).0.len())
+                            .collect::<Vec<usize>>(),
+                    )
+                } else {
+                    None
+                };
+            let sem_plan = plan_request_semantics(
+                Some(&ctx_id),
+                &token_ids,
+                1,
+                16,
+                msg_ends.as_deref(),
+                &explicit_specs,
+                &semantic_auto,
+                &st.semantic_vocab,
+                0,
+            );
+            st.anchor_registry
+                .record_anchors(&ctx_id, Some(0), &token_ids, &sem_plan.anchors);
+            let cp_report = build_checkpoint_report(n_toks, 0, &sem_plan.anchors);
             st.oasp_ctxs.write().await.insert(ctx_id.clone(), OaspStoredContext {
                 seq_id,
                 token_ids,
@@ -932,10 +1013,16 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                 last_used: now,
             });
             Json(json!({
+                "ok": true,
+                "ctx_id": ctx_id,
                 "context_id": ctx_id,
+                "prompt_tokens": n_toks,
                 "tokens": n_toks,
+                "cached_tokens": 0,
                 "prefill_ms": prefill_s * 1000.0,
                 "kdn_profile_id": MISTRAL5_KDN_PROFILE_ID,
+                "anchors": sem_plan.anchors,
+                "semantic_checkpoint": cp_report,
             })).into_response()
         }
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": format!("{e:#}")}))).into_response(),
@@ -954,25 +1041,40 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let model_name = body.get("model").and_then(|v| v.as_str()).unwrap_or(MODEL_ID).to_string();
     let params = parse_sampling(&body);
-    let parent_ctx = body.get("context_id").or_else(|| body.get("parent_context_id"))
-        .and_then(|v| v.as_str()).map(String::from);
+    let parent_ctx = body
+        .get("parent_ctx_id")
+        .or_else(|| body.get("context_id"))
+        .or_else(|| body.get("parent_context_id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
 
     let (msgs, img_embeds, img_toks) = match parse_messages_and_images(&st, raw_msgs) {
         Ok(v) => v,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{e:#}")}))).into_response(),
     };
 
-    let (seq_id, delta_ids, vision_patches, cached_tokens, keep_ctx_id) = if let Some(cid) = parent_ctx {
+    let (seq_id, delta_ids, vision_patches, cached_tokens, keep_ctx_id) = if let Some(cid_raw) = parent_ctx {
+        let resolved_cid = {
+            let g = st.oasp_ctxs.read().await;
+            if g.contains_key(&cid_raw) {
+                cid_raw.clone()
+            } else {
+                st.anchor_registry
+                    .get(&cid_raw)
+                    .and_then(|a| a.record.ctx_id)
+                    .unwrap_or(cid_raw)
+            }
+        };
         let mut guard = st.oasp_ctxs.write().await;
-        if let Some(entry) = guard.get_mut(&cid) {
+        if let Some(entry) = guard.get_mut(&resolved_cid) {
             entry.last_used = unix_now();
             let raw_delta = st.chat.encode_delta_messages(&msgs);
             let (delta, vp) = splice_vision_tokens(&st, raw_delta, &img_embeds, &img_toks);
             let cached = entry.token_ids.len();
             entry.token_ids.extend_from_slice(&delta);
-            (entry.seq_id, delta, vp, cached, Some(cid))
+            (entry.seq_id, delta, vp, cached, Some(resolved_cid))
         } else {
-            return (StatusCode::NOT_FOUND, Json(json!({"error": format!("context_id '{cid}' not found")}))).into_response();
+            return (StatusCode::NOT_FOUND, Json(json!({"error": format!("context_id '{resolved_cid}' not found")}))).into_response();
         }
     } else {
         let (raw_ids, _) = st.chat.encode_chat_prompt(&msgs, &tools, effort);
@@ -1038,7 +1140,11 @@ async fn oasp_pin(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -
 }
 
 async fn oasp_unpin(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) -> Response {
-    let cid = body.get("context_id").and_then(|v| v.as_str()).unwrap_or("");
+    let cid = body
+        .get("ctx_id")
+        .or_else(|| body.get("context_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let removed = st.oasp_ctxs.write().await.remove(cid);
     if let Some(c) = removed {
         let _ = st.send_sched(SchedCmd::FreeSeq(FreeSeqCmd { seq_id: c.seq_id }));
@@ -1046,6 +1152,72 @@ async fn oasp_unpin(State(st): State<Arc<ServerState>>, Json(body): Json<Value>)
     } else {
         (StatusCode::NOT_FOUND, Json(json!({"error": "context_id not found"}))).into_response()
     }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct AnchorListQuery {
+    ctx_id: Option<String>,
+}
+
+async fn oasp_anchors_list(
+    State(st): State<Arc<ServerState>>,
+    Query(q): Query<AnchorListQuery>,
+) -> Response {
+    Json(json!({ "anchors": st.anchor_registry.list(q.ctx_id.as_deref()) })).into_response()
+}
+
+async fn oasp_anchor_prefetch(
+    State(st): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let bid = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(entry) = st.anchor_registry.get(bid) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": {"message": format!("anchor '{bid}' not found")}})),
+        )
+            .into_response();
+    };
+    let cid = entry.record.ctx_id.clone().unwrap_or_else(|| bid.to_string());
+    let in_l1 = st.oasp_ctxs.read().await.contains_key(&cid);
+    Json(json!({
+        "ok": true,
+        "boundary_id": bid,
+        "ctx_id": cid,
+        "hydrated_chunks": 0,
+        "hydrated_tokens": if in_l1 { entry.token_ids.len() } else { 0 },
+        "tier": if in_l1 { "l1" } else { "cold" },
+        "elapsed_ms": 0
+    }))
+    .into_response()
+}
+
+async fn m5_drop_anchor_inner(st: &Arc<ServerState>, boundary_id: &str) -> Response {
+    let deleted = st.anchor_registry.remove(boundary_id).is_some();
+    Json(json!({"ok": true, "deleted": deleted, "boundary_id": boundary_id})).into_response()
+}
+
+async fn oasp_anchor_drop(
+    State(st): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let bid = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    m5_drop_anchor_inner(&st, bid).await
+}
+
+async fn oasp_anchor_delete(
+    State(st): State<Arc<ServerState>>,
+    Path(boundary_id): Path<String>,
+) -> Response {
+    m5_drop_anchor_inner(&st, &boundary_id).await
 }
 
 fn build_sse_response(

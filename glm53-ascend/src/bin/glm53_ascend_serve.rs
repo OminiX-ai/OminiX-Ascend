@@ -164,6 +164,9 @@ async fn main() -> Result<()> {
         engine.num_kv_blocks
     );
 
+    let semantic_vocab = Arc::new(oasp_semantic::SemanticTokenVocab::from_lookup(|s| {
+        tokens.tok.token_to_id(s).map(|id| id as i32)
+    }));
     let state = Arc::new(AppState {
         model_name: served_model_name,
         scheduler,
@@ -172,6 +175,8 @@ async fn main() -> Result<()> {
         default_max_tokens,
         max_model_len,
         oasp_ctxs: RwLock::new(OaspEngineCtxStore::default()),
+        semantic_vocab,
+        anchor_registry: Arc::new(oasp_semantic::AnchorRegistry::new(4096)),
     });
 
     let app = build_router(state);

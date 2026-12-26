@@ -455,6 +455,7 @@ dependencies = [
  "lmkdn",
  "memmap2",
  "minijinja",
+ "oasp-semantic",
  "ominix-aiv-kernels",
  "rayon",
  "serde",
@@ -688,6 +689,7 @@ dependencies = [
  "libc",
  "memmap2",
  "minijinja",
+ "oasp-semantic",
  "ominix-aiv-kernels",
  "rayon",
  "serde",
@@ -1037,6 +1039,7 @@ dependencies = [
  "libc",
  "lmkdn",
  "memmap2",
+ "oasp-semantic",
  "ominix-aiv-kernels",
  "rayon",
  "regex",
@@ -1107,6 +1110,14 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
+]
+
+[[package]]
+name = "oasp-semantic"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

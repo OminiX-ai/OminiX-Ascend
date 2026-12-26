@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 ominix-aiv-kernels = { path = "../../ominix-aiv-kernels/rust" }
+oasp-semantic = { path = "../oasp-semantic" }
 libc = "0.2"
 half = { version = "2", features = ["bytemuck", "num-traits"] }
 memmap2 = "0.9"
