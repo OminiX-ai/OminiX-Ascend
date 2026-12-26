@@ -2,7 +2,12 @@
 
 100% pure-Rust + standalone Ascend C (`dav-c220-vec`) inference runtime for **DeepSeek-V4.1-Flash** (`492.49 GiB` W4A8/W8A8/BF16 + CPU-offloaded Engram) calling Huawei **CANN 9.3.0** C APIs directly (`libascendcl.so`, `libnnopbase.so`, `libopapi.so`, `libhccl.so`) — **zero Python, zero PyTorch, zero Triton, zero Docker**.
 
-See [docs/deepseek_v41_architecture.md](../docs/ARCHITECTURE.md) for the complete implementation architecture, [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) for the initial Ascend C + NEON/NUMA fusions, [ADR-0002](../docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) for **100% byte-identical determinism** (`HCCL_DETERMINISTIC=true`, `K=5 == K=0`, `APC cold == warm`), [ADR-0003](../docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) for Tier 1 async CPU–NPU pipelining & TBO roofline analysis, [ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) for **MC2 HDK `25.3.rc1.2` hardware verification**, **ZeroSync suffix prefill (`t_ep <= 2048`) + 1-step verify coalescing**, **16 active bit-exact Ascend C AIV kernels + 80× `aux_stream` `mhc_pre` overlap**, **hardware-swept `adaptive_spec_k` (`K=5/4/3`)**, and **sub-30s engine init**, and [ADR-0005](../docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md) for **long-context `>65k` QSLI workspace zeroing**, **lossless LIFO KV-OOM preemption**, and **127-trial full 3-stage agent validation (`18.69M` tokens, `0` errors)**.
+See [docs/deepseek_v41_architecture.md](../docs/deepseek_v41_architecture.md) for the complete implementation architecture, [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md) for the initial Ascend C + NEON/NUMA fusions, [ADR-0002](../docs/adr/ADR-0002-byte-identical-determinism-and-deep-aiv-fusions.md) for **100% byte-identical determinism** (`HCCL_DETERMINISTIC=true`, `K=5 == K=0`, `APC cold == warm`), [ADR-0003](../docs/adr/ADR-0003-tbo-async-pipeline-and-fast-startup.md) for Tier 1 async CPU–NPU pipelining & TBO roofline analysis, [ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md) for **MC2 HDK `25.3.rc1.2` hardware verification**, **ZeroSync suffix prefill (`t_ep <= 2048`) + 1-step verify coalescing**, **16 active bit-exact Ascend C AIV kernels + 80× `aux_stream` `mhc_pre` overlap**, **hardware-swept `adaptive_spec_k` (`K=5/4/3`)**, and **sub-30s engine init**, and [ADR-0005](../docs/adr/ADR-0005-long-context-qsli-workspace-and-kv-preemption.md) for **long-context `>65k` QSLI workspace zeroing**, **lossless LIFO KV-OOM preemption**, and **127-trial full 3-stage agent validation (`18.69M` tokens, `0` errors)**.
+
+### Latest Memory & Context Upgrades (`50f4a739b` & `49f731d08`)
+- **True Lossless 1M (`1,048,576`) Context Window**: 3-pool SWA-ring KV cache (`SWA ring` + `C1 Long KV` + `C2 Long KV`) + CANN 9.3.0 QSLI fix (`candidateBlockLengthOptional = None`), verified on single-node 8×910B2 at `768K` & `1,000K` (`logprob = -0.00`, `4.26–4.48 s` 1M APC, full `AclGraph` + DSpark `K=5`).
+- **LMKDN 3-Tier Local KV Cache (`L1 HBM <-> L2 1 TB RAM <-> L3 2 TB NVMe SSD`)** ([src/tiered_kv.rs](src/tiered_kv.rs)): 0-bit lossless `LMKDN001` BF16 frames with IEEE-CRC32, fast header-only startup hydration surviving cold server restarts (`tier: "ssd"`), async background auto-spill, and transparent `SSD -> RAM -> HBM` auto-restore (`36.3K` prefix restored in `1.97 s`, `min_lp = -0.0000`).
+- **Plan B Active Sparse-Gather Host RAM Long KV (`RamLongKvPool`)** ([src/ram_kv.rs](src/ram_kv.rs)): keeps SWA ring + INT8 `index_k` in HBM and places overflow active BF16 `long_kv[0..4]` in shared per-DP Host RAM (`+12.57M` extra active tokens → `14.76M` total active cluster tokens on single-node 8×910B2; `32/32` hardware `--ram-smla-probe` cases `max_diff = 0.000000`; `81.6K` forced RAM & `37.5K` hybrid HBM→RAM auto-overflow verified exact at `-0.0000`).
 
 ---
 
@@ -46,7 +51,7 @@ All throughput/latency runs use identical workloads (`~2,956` prompt tokens, `ma
 
 #### 1. Long-Context KV-Eviction Pressure (`2 × 30.4K`-tok Agents, `tool_wait` + `8 × 22K` Background Churn, Matched `effort=low`, `temp=0.0`)
 
-Reproduce with [../scripts/bench_oasp_kv_pressure.py](../scripts/bench_oasp_kv_pressure.py); raw JSON: [oasp_kv_pressure_30k_ab.json](../docs/benchmarks/octos_ab/oasp_kv_pressure_30k_ab.json).
+Reproduce with [scripts/bench_oasp_kv_pressure.py](scripts/bench_oasp_kv_pressure.py); raw JSON: [oasp_kv_pressure_30k_ab.json](../docs/benchmarks/octos_ab/oasp_kv_pressure_30k_ab.json).
 
 | Transport (`ominix-api :8088`) | Resumed TTFT (p50 / mean) | Resumed Turn Mean | KV Cache Retention | Resumed Wire | Speedup |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -55,7 +60,7 @@ Reproduce with [../scripts/bench_oasp_kv_pressure.py](../scripts/bench_oasp_kv_p
 
 #### 2. Live `octos` (2.1.0) Coding Agent Concurrency Sweep (`C=1, 4, 8, 16`)
 
-`taskflow` suite ([../scripts/bench_octos.py](../scripts/bench_octos.py), matched `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
+`taskflow` suite ([scripts/bench_octos.py](scripts/bench_octos.py), matched `effort=low`, stdlib `unittest` verification). Raw JSONs: [docs/benchmarks/octos_ab/](../docs/benchmarks/octos_ab/).
 
 | Engine & Mode | `ominix-api` Transport | Conc. | Pass | Suite Wall | Median Task | Tasks / min | Output Tok/s | Client Hit / APC | Speedup / Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -82,7 +87,7 @@ Continuous 5-stage NPU telemetry (`20h 19m`, `167` trials): `1,793,095` steps, `
 
 ## Custom Ascend C (`dav-c220-vec`) AIV & ARM64 NEON Kernels
 
-All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in production** + 1 retained bit-exact Cube-vs-AIV study kernel) live in [kernels/dsv41_aiv_kernels.cpp](kernels/dsv41_aiv_kernels.cpp), compile at `cargo build` time via `ccec` + `ld.lld` ([build.rs](build.rs)), and run inside `AclGraph` via `aclrtLaunchKernelWithHostArgs` with zero ACLNN workspace allocations (~1,300+ kernel launches eliminated per step). Details: [docs/deepseek_v41_architecture.md](../docs/ARCHITECTURE.md) §4.2 and [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md).
+All **17 standalone Ascend C (`dav-c220-vec`) AIV kernels** (**16 active in production** + 1 retained bit-exact Cube-vs-AIV study kernel) live in [kernels/dsv41_aiv_kernels.cpp](kernels/dsv41_aiv_kernels.cpp), compile at `cargo build` time via `ccec` + `ld.lld` ([build.rs](build.rs)), and run inside `AclGraph` via `aclrtLaunchKernelWithHostArgs` with zero ACLNN workspace allocations (~1,300+ kernel launches eliminated per step). Details: [docs/deepseek_v41_architecture.md](../docs/deepseek_v41_architecture.md) §4.2 and [ADR-0001](../docs/adr/ADR-0001-cann93-kernel-fusion-and-ascendc-kernels.md)–[ADR-0004](../docs/adr/ADR-0004-zero-sync-prefill-mhc-kv-aiv-and-fast-startup.md).
 
 | # | Kernel | Scope / Fused Ops (Launches) | Hardware Parity | Speedup (910B1) | Status |
 | :---: | :--- | :--- | :--- | :---: | :---: |
