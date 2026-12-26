@@ -1256,6 +1256,63 @@ impl DeepSeekV41Engine {
                     };
                     worker.send_resp(&resp)?;
                 }
+                ClusterStepCmd::KdnGatherBatch { dp_idx, items } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        let mut out = Vec::with_capacity(items.len());
+                        let mut err_msg: Option<String> = None;
+                        for (blocks, include_swa) in items {
+                            match self.kdn_gather_chunk_local(dp_idx, blocks, include_swa) {
+                                Ok(slab) => out.push(encode_staging_slab_bin(&slab)),
+                                Err(e) => {
+                                    err_msg = Some(format!("{e:#}"));
+                                    break;
+                                }
+                            }
+                        }
+                        match err_msg {
+                            Some(e) => ClusterStepResp::Err(e),
+                            None => ClusterStepResp::KdnGatherBatch(out),
+                        }
+                    } else {
+                        ClusterStepResp::KdnGatherBatch(Vec::new())
+                    };
+                    worker.send_resp(&resp)?;
+                }
+                ClusterStepCmd::KdnScatterBatch { dp_idx, items } => {
+                    let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+                    let resp = if local_dps.contains(&dp_idx) {
+                        let decoded: Result<Vec<(AscendChunkBlocks, PinnedStagingSlab)>> = items
+                            .into_par_iter()
+                            .map(|(blocks, slab_bin)| {
+                                Ok((blocks, decode_staging_slab_bin(&slab_bin)?))
+                            })
+                            .collect();
+                        match decoded {
+                            Ok(pairs) => {
+                                let mut err_msg: Option<String> = None;
+                                for (blocks, slab) in pairs {
+                                    if let Err(e) = self.kdn_scatter_chunk_local(
+                                        dp_idx,
+                                        blocks,
+                                        Arc::new(slab),
+                                    ) {
+                                        err_msg = Some(format!("{e:#}"));
+                                        break;
+                                    }
+                                }
+                                match err_msg {
+                                    Some(e) => ClusterStepResp::Err(e),
+                                    None => ClusterStepResp::Ack,
+                                }
+                            }
+                            Err(e) => ClusterStepResp::Err(format!("{e:#}")),
+                        }
+                    } else {
+                        ClusterStepResp::Ack
+                    };
+                    worker.send_resp(&resp)?;
+                }
                 ClusterStepCmd::Heartbeat => {
                     worker.send_resp(&ClusterStepResp::Ack)?;
                 }
@@ -1902,6 +1959,96 @@ impl DeepSeekV41Engine {
             slab_bin: encode_staging_slab_bin(slab),
         })?;
         let _ = master.collect_resps()?;
+        Ok(())
+    }
+
+    /// Batched cluster-wide KDN HBM gather (collapses N remote per-chunk TCP RPCs into
+    /// `ceil(N / 24)` pipelined batch round-trips across 2-node 16×910B clusters).
+    pub fn kdn_gather_chunks_batch(
+        &self,
+        dp_idx: usize,
+        items: &[(AscendChunkBlocks, bool)],
+    ) -> Result<Vec<PinnedStagingSlab>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            let mut out = Vec::with_capacity(items.len());
+            for &(blocks, include_swa) in items {
+                out.push(self.kdn_gather_chunk_local(dp_idx, blocks, include_swa)?);
+            }
+            return Ok(out);
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        const RPC_BATCH: usize = 24;
+        let mut all_slabs = Vec::with_capacity(items.len());
+        for batch in items.chunks(RPC_BATCH) {
+            let resps = {
+                let mut master = master_mtx.lock().unwrap();
+                master.broadcast_cmd(&ClusterStepCmd::KdnGatherBatch {
+                    dp_idx,
+                    items: batch.to_vec(),
+                })?;
+                master.collect_resps()?
+            };
+            let mut found = false;
+            for (_rank, resp) in resps {
+                if let ClusterStepResp::KdnGatherBatch(blobs) = resp {
+                    if !blobs.is_empty() {
+                        let decoded: Result<Vec<PinnedStagingSlab>> = blobs
+                            .par_iter()
+                            .map(|b| decode_staging_slab_bin(b))
+                            .collect();
+                        all_slabs.extend(decoded?);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                bail!("no worker node returned KdnGatherBatch payload for dp_idx={dp_idx}");
+            }
+        }
+        Ok(all_slabs)
+    }
+
+    /// Batched cluster-wide KDN HBM scatter (parallel slab encoding + `ceil(N / 24)` batched RPCs).
+    pub fn kdn_scatter_chunks_batch(
+        &self,
+        dp_idx: usize,
+        items: &[(AscendChunkBlocks, PinnedStagingSlab)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let local_dps = self.mode.local_dp_ranks(self.cluster.node_rank);
+        if local_dps.contains(&dp_idx) {
+            for (blocks, slab) in items {
+                self.kdn_scatter_chunk_local(dp_idx, *blocks, Arc::new(slab.clone()))?;
+            }
+            return Ok(());
+        }
+        let master_mtx = self
+            .cluster_master
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("dp_idx={dp_idx} not hosted locally and no ClusterMaster"))?;
+        const RPC_BATCH: usize = 24;
+        for batch in items.chunks(RPC_BATCH) {
+            let encoded: Vec<(AscendChunkBlocks, Vec<u8>)> = batch
+                .par_iter()
+                .map(|(blocks, slab)| (*blocks, encode_staging_slab_bin(slab)))
+                .collect();
+            let mut master = master_mtx.lock().unwrap();
+            master.broadcast_cmd(&ClusterStepCmd::KdnScatterBatch {
+                dp_idx,
+                items: encoded,
+            })?;
+            let _ = master.collect_resps()?;
+        }
         Ok(())
     }
 

@@ -9,7 +9,11 @@ use crate::scheduler::{
 use crate::tiered_kv::{encode_dsv41_chunk_bf16_lossless, LocalTieredKvCache};
 use lmkdn::addressing::{ChunkId, KvDirectorySnapshot, PrefixChainHasher};
 use lmkdn::dsv41::DSV41_DEFAULT_BLOCK_TOKENS;
-use lmkdn::store::KvTier;
+use oasp_semantic::{
+    build_checkpoint_report, parse_request_semantics, plan_request_semantics, AnchorRegistry,
+    SemanticScanPlan, SemanticTokenVocab, SpillTierDirective,
+};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use crate::tools::{parse_dsv41_tool_calls, ToolCallStreamFilter};
@@ -17,11 +21,11 @@ use crate::vision::{
     expand_image_tokens, load_image_bytes, preprocess_image_bytes, sha256_bytes, CachedImage,
     PreprocessedImage, VisionCache, VisionConfig, VisionEmbeds,
 };
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -43,6 +47,7 @@ pub struct StoredEngineCtx {
     pub thinking: bool,
     pub effort: Option<Value>,
     pub token_ids: Vec<i32>,
+    pub sem_plan: Option<SemanticScanPlan>,
     pub last_used_ms: u64,
 }
 
@@ -103,6 +108,12 @@ pub struct ServerState {
     pub tiered_kv: Arc<LocalTieredKvCache>,
     /// Serializes background auto-spill tasks so DMA/disk I/O never contends with active inference.
     pub auto_spill_sem: Arc<tokio::sync::Semaphore>,
+    /// Generic model-agnostic semantic token vocabulary for automatic anchor planning.
+    pub semantic_vocab: Arc<SemanticTokenVocab>,
+    /// Process-wide OASP semantic anchor registry (`boundary_id` <-> `ctx_id` + prefix tokens).
+    pub anchor_registry: Arc<AnchorRegistry>,
+    /// Optional periodic lossless SWA checkpoint stride in 256-token chunks (`0` = disabled).
+    pub swa_checkpoint_stride_chunks: usize,
 }
 
 fn parse_schedule_priority(body: &Value) -> (u8, Option<String>) {
@@ -169,6 +180,10 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/oasp/kv/l3_spill", post(oasp_kv_l3_spill))
         .route("/v1/oasp/kv/l3_restore", post(oasp_kv_l3_restore))
         .route("/v1/oasp/kv/l3_flush", post(oasp_kv_l3_flush))
+        .route("/v1/oasp/anchors", get(oasp_anchors_list))
+        .route("/v1/oasp/anchor/prefetch", post(oasp_anchor_prefetch))
+        .route("/v1/oasp/anchor/drop", post(oasp_anchor_drop))
+        .route("/v1/oasp/anchor/{boundary_id}", delete(oasp_anchor_delete))
         .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state)
 }
@@ -337,6 +352,39 @@ impl PreparedPrompt {
             .clone()
             .unwrap_or_else(|| self.prompt_ids.clone())
     }
+}
+
+/// Compute exact cumulative prompt token end offsets for each message when any request
+/// declares message-level inline `oasp_boundary` markers (zero overhead when unused).
+fn compute_message_end_tokens(
+    st: &ServerState,
+    messages: &[Value],
+    tools: &Option<Value>,
+    thinking: bool,
+    effort: &Option<Value>,
+    explicit_specs: &[oasp_semantic::SemanticBoundarySpec],
+) -> Option<Vec<usize>> {
+    if messages.is_empty() || !explicit_specs.iter().any(|s| s.message_index.is_some()) {
+        return None;
+    }
+    let mut ends = Vec::with_capacity(messages.len());
+    for i in 0..messages.len() {
+        let prefix_val = Value::Array(messages[..=i].to_vec());
+        let len = st
+            .template
+            .render_prompt_multimodal(&ChatRequest {
+                messages: prefix_val,
+                tools: tools.clone(),
+                thinking,
+                effort: effort.clone(),
+            })
+            .ok()
+            .and_then(|(txt, _)| st.tokens.encode(&txt).ok())
+            .map(|ids| ids.len())
+            .unwrap_or_else(|| ends.last().copied().unwrap_or(0));
+        ends.push(len);
+    }
+    Some(ends)
 }
 
 /// Render chat messages with multimodal `image_url`/`input_image` extraction, tokenize,
@@ -550,6 +598,22 @@ async fn chat_completions(
 
     let (priority, task_id) = parse_schedule_priority(&body);
     let base_cache_key = prepared.cache_key_owned();
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let msg_ends = messages.as_array().and_then(|arr| {
+        compute_message_end_tokens(&st, arr, &tools, thinking, &effort, &explicit_specs)
+    });
+    let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let sem_plan = plan_request_semantics(
+        Some(&req_id),
+        &base_cache_key,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+        24,
+        msg_ends.as_deref(),
+        &explicit_specs,
+        &semantic_auto,
+        &st.semantic_vocab,
+        st.swa_checkpoint_stride_chunks,
+    );
     let restored_dp = try_restore_from_tiered_kv(
         &st,
         "chat_auto",
@@ -575,9 +639,10 @@ async fn chat_completions(
         unpin_ctx_id: None,
         priority,
         task_id,
+        anchor_swa_chunks: sem_plan.state_anchor_chunks.clone(),
+        semantic_auto: semantic_auto.clone(),
     });
 
-    let req_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_secs();
     let model = body
         .get("model")
@@ -589,6 +654,7 @@ async fn chat_completions(
         let stream = async_stream_sse(
             Arc::clone(&st),
             base_cache_key,
+            sem_plan,
             rx,
             req_id,
             created,
@@ -678,7 +744,10 @@ async fn chat_completions(
 
         let mut spill_ids = base_cache_key;
         spill_ids.extend_from_slice(&gen_ids);
-        spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, done_dp_idx);
+        st.anchor_registry
+            .record_anchors(&req_id, Some(done_dp_idx), &spill_ids, &sem_plan.anchors);
+        let cp_report = build_checkpoint_report(prompt_tokens, cached_tokens, &sem_plan.anchors);
+        spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, done_dp_idx, sem_plan);
 
         let (visible_content, tool_calls) = if has_tools {
             parse_dsv41_tool_calls(&content)
@@ -710,23 +779,28 @@ async fn chat_completions(
             choice["logprobs"] = json!({ "content": lp_steps });
         }
 
+        let mut usage = json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
+            "completion_tokens_details": {
+                "reasoning_tokens": reasoning_tokens,
+            }
+        });
+        if !cp_report.anchors.is_empty() || cp_report.restored_boundary_id.is_some() {
+            usage["semantic_checkpoint"] = serde_json::to_value(&cp_report).unwrap_or(Value::Null);
+        }
+
         Json(json!({
             "id": req_id,
             "object": "chat.completion",
             "created": created,
             "model": model,
             "choices": [choice],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "prompt_tokens_details": {
-                    "cached_tokens": cached_tokens,
-                },
-                "completion_tokens_details": {
-                    "reasoning_tokens": reasoning_tokens,
-                }
-            }
+            "usage": usage
         }))
         .into_response()
     }
@@ -736,6 +810,7 @@ async fn chat_completions(
 fn async_stream_sse(
     st: Arc<ServerState>,
     base_cache_key: Vec<i32>,
+    sem_plan: SemanticScanPlan,
     rx: mpsc::UnboundedReceiver<StreamEvent>,
     req_id: String,
     created: u64,
@@ -813,7 +888,13 @@ fn async_stream_sse(
                 } => {
                     let mut spill_ids = base_cache_key;
                     spill_ids.extend_from_slice(&gen_ids);
-                    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx);
+                    st.anchor_registry.record_anchors(
+                        &req_id,
+                        Some(dp_idx),
+                        &spill_ids,
+                        &sem_plan.anchors,
+                    );
+                    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx, sem_plan);
                     if has_tools {
                         let (tail, calls) = tc_filter.finish();
                         if !tail.is_empty() {
@@ -968,14 +1049,15 @@ async fn oasp_reprioritize(
 }
 
 /// Spill resident Ascend HBM KV chunks -> lossless `LMKDN001` (`WireDType::Bf16`) frames in
-/// L2 Host RAM (`L15HostRam`) + L3 NVMe SSD (`L2LocalNvme`), optionally flushing directly to SSD
-/// and/or unpinning from HBM.
+/// L2 Host RAM (`L15HostRam`) + L3 NVMe SSD (`L2LocalNvme`), honoring semantic anchor SWA retention
+/// and per-chunk spillover directives (`SkipSpill`, `RamOnly`, `RamAndSsd`).
 async fn perform_tiered_spill(
     st: &Arc<ServerState>,
     prompt_tokens: Vec<i32>,
     preferred_dp: Option<usize>,
     demote_to_ssd_only: bool,
     is_auto: bool,
+    sem_plan: Option<&SemanticScanPlan>,
 ) -> Result<(usize, usize, usize, usize, Vec<String>), String> {
     let hasher = PrefixChainHasher::new(
         &st.model_name,
@@ -988,16 +1070,42 @@ async fn perform_tiered_spill(
         return Ok((preferred_dp.unwrap_or(0), 0, 0, 0, Vec::new()));
     }
 
-    // Skip chunks already stored in RAM/SSD; ALWAYS refresh the final chunk if it lacks `SwaWindow`
-    // so restoring this full prefix later is 100% zero-recompute!
-    let last_cid = *cids.last().unwrap();
+    let last_c_idx = cids.len().saturating_sub(1);
+    let mut swa_chunk_indices: HashSet<usize> = sem_plan
+        .map(|p| p.state_anchor_chunks.clone())
+        .unwrap_or_default();
+    swa_chunk_indices.insert(last_c_idx);
+
     let mut skip_ids = HashSet::new();
-    for &cid in &cids {
+    let mut directive_by_cid: HashMap<ChunkId, SpillTierDirective> = HashMap::with_capacity(cids.len());
+    let mut skipped_ephemeral = 0u64;
+
+    for (c_idx, &cid) in cids.iter().enumerate() {
+        let directive = sem_plan
+            .map(|p| p.spill_directive_for_chunk(c_idx))
+            .unwrap_or(SpillTierDirective::Default);
+        if is_auto
+            && matches!(
+                directive,
+                SpillTierDirective::SkipSpill | SpillTierDirective::HbmOnly
+            )
+        {
+            skip_ids.insert(cid);
+            skipped_ephemeral += 1;
+            continue;
+        }
+        directive_by_cid.insert(cid, directive);
+        let want_swa = swa_chunk_indices.contains(&c_idx);
         if let Some((_tier, meta)) = st.tiered_kv.lookup_meta(&cid) {
-            if cid != last_cid || meta.has_swa {
+            if !want_swa || meta.has_swa {
                 skip_ids.insert(cid);
             }
         }
+    }
+    if skipped_ephemeral > 0 {
+        st.tiered_kv
+            .skipped_ephemeral_chunks
+            .fetch_add(skipped_ephemeral, Ordering::Relaxed);
     }
 
     let gathered = if skip_ids.len() == cids.len() {
@@ -1013,6 +1121,7 @@ async fn perform_tiered_spill(
                 preferred_dp,
                 skip_ids,
                 true,
+                swa_chunk_indices,
                 st.model_name.clone(),
                 st.kdn_profile_id.clone(),
             )
@@ -1027,22 +1136,42 @@ async fn perform_tiered_spill(
 
     let (spilled_chunks, spilled_bytes, chunk_ids_out) =
         tokio::task::spawn_blocking(move || -> Result<(usize, usize, Vec<String>), String> {
+            // Parallel lossless BF16 LMKDN001 encoding across CPU cores
+            let encoded: Vec<(ChunkId, lmkdn::codec::KdnChunkFrame)> = host_chunks
+                .par_iter()
+                .map(|host| {
+                    encode_dsv41_chunk_bf16_lossless(host)
+                        .map(|f| (host.chunk_id, f))
+                        .map_err(|e| format!("encode lossless BF16 LMKDN001: {e:#}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
             let mut n_chunks = 0usize;
             let mut n_bytes = 0usize;
-            let mut out_ids = Vec::with_capacity(host_chunks.len());
-            for host in &host_chunks {
-                let frame = encode_dsv41_chunk_bf16_lossless(host)
-                    .map_err(|e| format!("encode lossless BF16 LMKDN001: {e:#}"))?;
+            let mut out_ids = Vec::with_capacity(encoded.len());
+            for (cid, frame) in encoded {
+                let directive = directive_by_cid
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(SpillTierDirective::Default);
                 let written = tiered_kv
-                    .put_frame(&frame)
-                    .map_err(|e| format!("tiered_kv put_frame: {e:#}"))?;
-                n_chunks += 1;
-                n_bytes += written;
-                out_ids.push(host.chunk_id.to_hex());
+                    .put_frame_with_directive(&frame, directive)
+                    .map_err(|e| format!("tiered_kv put_frame_with_directive: {e:#}"))?;
+                if written > 0 {
+                    n_chunks += 1;
+                    n_bytes += written;
+                    out_ids.push(cid.to_hex());
+                }
             }
             if demote_to_ssd_only && tiered_kv.ssd_enabled() {
                 for cid in &cids_for_demote {
-                    let _ = tiered_kv.demote_ram_to_ssd(cid);
+                    let dir = directive_by_cid
+                        .get(cid)
+                        .copied()
+                        .unwrap_or(SpillTierDirective::Default);
+                    if dir != SpillTierDirective::RamOnly && dir != SpillTierDirective::SkipSpill {
+                        let _ = tiered_kv.demote_ram_to_ssd(cid);
+                    }
                 }
             }
             Ok((n_chunks, n_bytes, out_ids))
@@ -1067,16 +1196,31 @@ async fn perform_tiered_spill(
 
 /// Non-blocking background spillover hook triggered after request completion so evicted or
 /// post-restart prefixes restore transparently from L2 RAM / L3 NVMe SSD without stalling inference.
-fn spawn_auto_tiered_spill(st: Arc<ServerState>, cache_tokens: Vec<i32>, dp_idx: usize) {
+fn spawn_auto_tiered_spill(
+    st: Arc<ServerState>,
+    cache_tokens: Vec<i32>,
+    dp_idx: usize,
+    sem_plan: SemanticScanPlan,
+) {
     let cfg = st.tiered_kv.config();
     if !cfg.auto_spill || cache_tokens.len() < cfg.auto_spill_min_tokens {
+        return;
+    }
+    if sem_plan.all_skip_spill() {
+        let skipped = (cache_tokens.len() / DSV41_DEFAULT_BLOCK_TOKENS) as u64;
+        st.tiered_kv
+            .skipped_ephemeral_chunks
+            .fetch_add(skipped, Ordering::Relaxed);
         return;
     }
     tokio::spawn(async move {
         let Ok(_permit) = Arc::clone(&st.auto_spill_sem).acquire_owned().await else {
             return;
         };
-        if let Err(e) = perform_tiered_spill(&st, cache_tokens, Some(dp_idx), false, true).await {
+        if let Err(e) =
+            perform_tiered_spill(&st, cache_tokens, Some(dp_idx), false, true, Some(&sem_plan))
+                .await
+        {
             tracing::debug!("Background auto tiered KV spill skipped: {e}");
         }
     });
@@ -1098,33 +1242,98 @@ async fn oasp_kv_tiered_spill_inner(
         .get("demote_to_ssd")
         .and_then(Value::as_bool)
         .unwrap_or(demote_to_ssd_only);
-    let mut dp_hint = body.get("dp_idx").and_then(Value::as_u64).map(|v| v as usize);
+    let mut dp_hint = body
+        .get("dp_idx")
+        .or_else(|| body.get("dp_rank"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
 
     let mut prompt_tokens: Option<Vec<i32>> = body
         .get("prompt_tokens")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect())
         .filter(|v: &Vec<i32>| !v.is_empty());
-    if prompt_tokens.is_none() {
-        if let Some(ref cid) = ctx_id {
-            if let Some(stored) = st.oasp_ctxs.write().await.get(cid) {
+    let mut stored_sem_plan: Option<SemanticScanPlan> = None;
+    let mut stored_messages: Option<Vec<Value>> = None;
+    let mut stored_tools: Option<Value> = None;
+    let mut stored_thinking = false;
+    let mut stored_effort: Option<Value> = None;
+    if let Some(ref cid) = ctx_id {
+        if let Some(stored) = st.oasp_ctxs.write().await.get(cid) {
+            if prompt_tokens.is_none() {
                 prompt_tokens = Some(stored.token_ids);
-                if dp_hint.is_none() {
-                    dp_hint = Some(stored.dp_idx);
-                }
             }
+            if dp_hint.is_none() {
+                dp_hint = Some(stored.dp_idx);
+            }
+            stored_sem_plan = stored.sem_plan;
+            if !stored.messages.is_empty() {
+                stored_messages = Some(stored.messages);
+            }
+            stored_tools = stored.tools;
+            stored_thinking = stored.thinking;
+            stored_effort = stored.effort;
+        }
+    }
+    if prompt_tokens.is_none() && body.get("messages").is_some() {
+        let msgs_val = body.get("messages").cloned().unwrap_or(Value::Null);
+        let tools_val = body.get("tools").cloned();
+        let (thinking_req, effort_req) = thinking_of(&body);
+        if let Ok(prepared) =
+            prepare_multimodal_prompt(&st, &msgs_val, &tools_val, thinking_req, &effort_req).await
+        {
+            prompt_tokens = Some(prepared.cache_key_owned());
+            if let Some(arr) = msgs_val.as_array() {
+                stored_messages = Some(arr.clone());
+            }
+            stored_tools = tools_val;
+            stored_thinking = thinking_req;
+            stored_effort = effort_req;
         }
     }
     let Some(toks) = prompt_tokens else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": {"message": "Provide 'prompt_tokens' or known 'ctx_id'"}})),
+            Json(json!({"ok": false, "error": {"message": "Provide 'prompt_tokens', 'messages', or known 'ctx_id'"}})),
         )
             .into_response();
     };
 
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let spill_sem_plan = if !explicit_specs.is_empty() {
+        let msg_slice = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .or(stored_messages.as_deref());
+        let msg_ends = msg_slice.and_then(|arr| {
+            compute_message_end_tokens(
+                &st,
+                arr,
+                &stored_tools,
+                stored_thinking,
+                &stored_effort,
+                &explicit_specs,
+            )
+        });
+        Some(plan_request_semantics(
+            ctx_id.as_deref(),
+            &toks,
+            DSV41_DEFAULT_BLOCK_TOKENS,
+            24,
+            msg_ends.as_deref(),
+            &explicit_specs,
+            &semantic_auto,
+            &st.semantic_vocab,
+            st.swa_checkpoint_stride_chunks,
+        ))
+    } else {
+        stored_sem_plan
+    };
+
     let (dp_idx, spilled_chunks, spilled_tokens, spilled_bytes, chunk_ids_out) =
-        match perform_tiered_spill(&st, toks, dp_hint, demote, false).await {
+        match perform_tiered_spill(&st, toks, dp_hint, demote, false, spill_sem_plan.as_ref()).await
+        {
             Ok(v) => v,
             Err(e) => {
                 return (
@@ -1153,8 +1362,10 @@ async fn oasp_kv_tiered_spill_inner(
         "unpinned": unpinned,
         "l2_stored_chunks": l2["stored_chunks"],
         "l2_stored_bytes": l2["stored_bytes"],
+        "l2_branch_ram_chunks": l2["branch_ram_chunks"],
         "l3_stored_chunks": l3["stored_chunks"],
         "l3_stored_bytes": l3["stored_bytes"],
+        "skipped_ephemeral_chunks": l2["skipped_ephemeral_chunks"],
         "chunk_ids": chunk_ids_out,
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
@@ -1263,22 +1474,9 @@ async fn try_restore_from_tiered_kv(
     let tiered_kv = Arc::clone(&st.tiered_kv);
 
     let loaded = tokio::task::spawn_blocking(move || {
-        let mut frames = Vec::with_capacity(load_cids.len());
-        let mut from_ram = 0u64;
-        let mut from_ssd = 0u64;
-        for cid in load_cids {
-            match tiered_kv.get_frame(&cid) {
-                Ok(Some((frame, src_tier))) => {
-                    match src_tier {
-                        KvTier::L2LocalNvme => from_ssd += 1,
-                        _ => from_ram += 1,
-                    }
-                    frames.push(frame);
-                }
-                _ => return (Vec::new(), 0u64, 0u64),
-            }
-        }
-        (frames, from_ram, from_ssd)
+        tiered_kv
+            .get_frames_parallel(&load_cids)
+            .unwrap_or_else(|_| (Vec::new(), 0u64, 0u64))
     })
     .await
     .ok()?;
@@ -1344,7 +1542,11 @@ async fn oasp_kv_l2_restore(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| format!("l2r_{}", Uuid::new_v4().simple()));
-    let preferred_dp = body.get("dp_idx").and_then(Value::as_u64).map(|v| v as usize);
+    let preferred_dp = body
+        .get("dp_idx")
+        .or_else(|| body.get("dp_rank"))
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
     let pin_ttl_ms = body.get("pin_ttl_ms").and_then(Value::as_u64).or(Some(120_000));
 
     let mut prompt_tokens: Option<Vec<i32>> = body
@@ -1361,10 +1563,20 @@ async fn oasp_kv_l2_restore(
             }
         }
     }
+    if prompt_tokens.is_none() && body.get("messages").is_some() {
+        let msgs_val = body.get("messages").cloned().unwrap_or(Value::Null);
+        let tools_val = body.get("tools").cloned();
+        let (thinking_req, effort_req) = thinking_of(&body);
+        if let Ok(prepared) =
+            prepare_multimodal_prompt(&st, &msgs_val, &tools_val, thinking_req, &effort_req).await
+        {
+            prompt_tokens = Some(prepared.cache_key_owned());
+        }
+    }
     let Some(toks) = prompt_tokens else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": {"message": "Provide 'prompt_tokens' or known 'ctx_id'"}})),
+            Json(json!({"ok": false, "error": {"message": "Provide 'prompt_tokens', 'messages', or known 'ctx_id'"}})),
         )
             .into_response();
     };
@@ -1677,6 +1889,7 @@ async fn oasp_kv_import(State(st): State<Arc<ServerState>>, Json(body): Json<Val
                     thinking: false,
                     effort: None,
                     token_ids: toks,
+                    sem_plan: None,
                     last_used_ms: unix_ms(),
                 });
             }
@@ -1762,7 +1975,23 @@ async fn resolve_oasp_messages(
 
     let (mut messages, inherited_tools, preferred_dp, inherited_thinking, inherited_effort) =
         if let Some(ref pid) = parent_id {
-            match st.oasp_ctxs.write().await.get(pid) {
+            let direct = st.oasp_ctxs.write().await.get(pid);
+            let resolved = match direct {
+                Some(p) => Some(p),
+                None => {
+                    // Allow agents to fork directly by semantic `boundary_id` (e.g. `parent_ctx_id: "repo_v1"`).
+                    if let Some(anchor) = st.anchor_registry.get(pid) {
+                        if let Some(ref linked_cid) = anchor.record.ctx_id {
+                            st.oasp_ctxs.write().await.get(linked_cid)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            match resolved {
                 Some(p) => (p.messages, p.tools, Some(p.dp_idx), Some(p.thinking), p.effort),
                 None => {
                     // If caller also supplied full fallback `messages`, use them transparently;
@@ -1893,12 +2122,28 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     let is_async = body.get("async").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let (priority, task_id) = parse_schedule_priority(&body);
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let msg_ends = compute_message_end_tokens(&st, &messages, &tools, thinking, &effort, &explicit_specs);
+    let sem_plan = plan_request_semantics(
+        Some(&ctx_id),
+        &stored_ids,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+        24,
+        msg_ends.as_deref(),
+        &explicit_specs,
+        &semantic_auto,
+        &st.semantic_vocab,
+        st.swa_checkpoint_stride_chunks,
+    );
+    let effective_pin_ttl = pin_ttl_ms
+        .or(sem_plan.max_boundary_pin_ttl_ms)
+        .map(|v| v.clamp(1_000, 600_000));
     let restored_dp = try_restore_from_tiered_kv(
         &st,
         &ctx_id,
         &stored_ids,
         preferred_dp,
-        pin_ttl_ms,
+        effective_pin_ttl,
         true,
     )
     .await
@@ -1917,21 +2162,30 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         tx,
         warm_only: true,
         preferred_dp: restored_dp,
-        pin_ctx_id: pin_ttl_ms.map(|_| ctx_id.clone()),
-        pin_ttl_ms,
+        pin_ctx_id: effective_pin_ttl.map(|_| ctx_id.clone()),
+        pin_ttl_ms: effective_pin_ttl,
         unpin_ctx_id: None,
         priority,
         task_id,
+        anchor_swa_chunks: sem_plan.state_anchor_chunks.clone(),
+        semantic_auto: semantic_auto.clone(),
     });
 
     if is_async {
         let prompt_len_out = stored_ids.len();
         let st_c = Arc::clone(&st);
         let cid_c = ctx_id.clone();
+        let anchors_out = sem_plan.anchors.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 if let StreamEvent::Done { dp_idx, .. } = ev {
                     let spill_ids = stored_ids.clone();
+                    st_c.anchor_registry.record_anchors(
+                        &cid_c,
+                        Some(dp_idx),
+                        &spill_ids,
+                        &sem_plan.anchors,
+                    );
                     st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
                         ctx_id: cid_c,
                         dp_idx,
@@ -1940,9 +2194,10 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                         thinking,
                         effort,
                         token_ids: stored_ids,
+                        sem_plan: Some(sem_plan.clone()),
                         last_used_ms: unix_ms(),
                     });
-                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx);
+                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx, sem_plan);
                     break;
                 }
             }
@@ -1952,6 +2207,7 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
             "ctx_id": ctx_id,
             "async": true,
             "prompt_tokens": prompt_len_out,
+            "anchors": anchors_out,
         }))
         .into_response();
     }
@@ -1984,6 +2240,10 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
     }
 
     let spill_ids = stored_ids.clone();
+    st.anchor_registry
+        .record_anchors(&ctx_id, Some(dp_idx_out), &spill_ids, &sem_plan.anchors);
+    let cp_report = build_checkpoint_report(prompt_tokens, cached_tokens, &sem_plan.anchors);
+    let anchors_out = sem_plan.anchors.clone();
     st.oasp_ctxs.write().await.insert(StoredEngineCtx {
         ctx_id: ctx_id.clone(),
         dp_idx: dp_idx_out,
@@ -1992,9 +2252,10 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         thinking,
         effort,
         token_ids: stored_ids,
+        sem_plan: Some(sem_plan.clone()),
         last_used_ms: unix_ms(),
     });
-    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx_out);
+    spawn_auto_tiered_spill(Arc::clone(&st), spill_ids, dp_idx_out, sem_plan);
     if let Some(pid) = parent_id {
         let _ = pid; // parent stays untouched on fork
     }
@@ -2005,7 +2266,9 @@ async fn oasp_warm(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         "dp_idx": dp_idx_out,
         "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
-        "pinned": pin_ttl_ms.is_some(),
+        "pinned": effective_pin_ttl.is_some(),
+        "anchors": anchors_out,
+        "semantic_checkpoint": cp_report,
     }))
     .into_response()
 }
@@ -2056,6 +2319,24 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
 
     let (priority, task_id) = parse_schedule_priority(&body);
     let base_prompt_ids = prepared.cache_key_owned();
+    let (explicit_specs, semantic_auto) = parse_request_semantics(&body);
+    let msg_ends = compute_message_end_tokens(&st, &messages, &tools, thinking, &effort, &explicit_specs);
+    let sem_plan = plan_request_semantics(
+        Some(&out_ctx_id),
+        &base_prompt_ids,
+        DSV41_DEFAULT_BLOCK_TOKENS,
+        24,
+        msg_ends.as_deref(),
+        &explicit_specs,
+        &semantic_auto,
+        &st.semantic_vocab,
+        st.swa_checkpoint_stride_chunks,
+    );
+    let sched_pin_ttl = sched_pin_ttl.or_else(|| {
+        sem_plan
+            .max_boundary_pin_ttl_ms
+            .map(|v| v.clamp(1_000, 600_000))
+    });
     // Transparently restore any matching KV chunks from L2 Host RAM / L3 NVMe SSD into HBM APC!
     let effective_dp = try_restore_from_tiered_kv(
         &st,
@@ -2083,6 +2364,8 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         unpin_ctx_id: parent_id,
         priority,
         task_id,
+        anchor_swa_chunks: sem_plan.state_anchor_chunks.clone(),
+        semantic_auto: semantic_auto.clone(),
     });
 
     let req_id = format!("oaspcmpl-{}", Uuid::new_v4().simple());
@@ -2260,6 +2543,18 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                     let mut all_ids = base_prompt_ids;
                     all_ids.extend_from_slice(&gen_ids);
                     let spill_ids = all_ids.clone();
+                    st_c.anchor_registry.record_anchors(
+                        &out_ctx_id,
+                        Some(dp_idx),
+                        &spill_ids,
+                        &sem_plan.anchors,
+                    );
+                    let cp_report = build_checkpoint_report(
+                        prompt_tokens,
+                        cached_prompt_tokens,
+                        &sem_plan.anchors,
+                    );
+                    let anchors_out = sem_plan.anchors.clone();
                     st_c.oasp_ctxs.write().await.insert(StoredEngineCtx {
                         ctx_id: out_ctx_id.clone(),
                         dp_idx,
@@ -2268,9 +2563,10 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                         thinking,
                         effort,
                         token_ids: all_ids,
+                        sem_plan: Some(sem_plan.clone()),
                         last_used_ms: unix_ms(),
                     });
-                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx);
+                    spawn_auto_tiered_spill(Arc::clone(&st_c), spill_ids, dp_idx, sem_plan);
 
                     let final_chunk = json!({
                         "id": req_id,
@@ -2301,12 +2597,14 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
                                 },
                                 "completion_tokens_details": {
                                     "reasoning_tokens": reasoning_tokens,
-                                }
+                                },
+                                "semantic_checkpoint": cp_report,
                             },
                             "ominix_ctx": {
                                 "ctx_id": out_ctx_id,
                                 "dp_idx": dp_idx,
                                 "pinned": kept_pinned,
+                                "anchors": anchors_out,
                             }
                         });
                         let _ = out_tx.send(Ok(Event::default().data(usage_chunk.to_string())));
@@ -2331,6 +2629,151 @@ async fn oasp_chat(State(st): State<Arc<ServerState>>, Json(body): Json<Value>) 
         resp.headers_mut().insert("x-ominix-ctx-id", hv);
     }
     resp
+}
+
+#[derive(serde::Deserialize, Default)]
+struct AnchorListQuery {
+    ctx_id: Option<String>,
+}
+
+/// `GET /v1/oasp/anchors[?ctx_id=...]` — list registered semantic boundary anchors.
+async fn oasp_anchors_list(
+    State(st): State<Arc<ServerState>>,
+    Query(q): Query<AnchorListQuery>,
+) -> Response {
+    let anchors = st.anchor_registry.list(q.ctx_id.as_deref());
+    Json(json!({ "anchors": anchors })).into_response()
+}
+
+/// `POST /v1/oasp/anchor/prefetch` — promote a semantic anchor's KV chunks from L3 SSD / L2 RAM
+/// back into L1 HBM APC ahead of the next agent turn (e.g. during tool execution).
+async fn oasp_anchor_prefetch(
+    State(st): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let t0 = std::time::Instant::now();
+    let boundary_id = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let req_ctx_id = body
+        .get("ctx_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pin_ttl_ms = body.get("pin_ttl_ms").and_then(Value::as_u64);
+
+    let (resolved_ctx_id, toks, dp_hint) = if let Some(ref bid) = boundary_id {
+        if let Some(entry) = st.anchor_registry.get(bid) {
+            (
+                entry.record.ctx_id.unwrap_or_else(|| bid.clone()),
+                entry.token_ids,
+                entry.record.dp_idx,
+            )
+        } else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok": false, "error": {"message": format!("anchor '{bid}' not found")}})),
+            )
+                .into_response();
+        }
+    } else if let Some(ref cid) = req_ctx_id {
+        if let Some(stored) = st.oasp_ctxs.write().await.get(cid) {
+            (cid.clone(), stored.token_ids, Some(stored.dp_idx))
+        } else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok": false, "error": {"message": format!("ctx_id '{cid}' not found")}})),
+            )
+                .into_response();
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": {"message": "Provide 'boundary_id' or 'ctx_id'"}})),
+        )
+            .into_response();
+    };
+
+    match try_restore_from_tiered_kv(&st, &resolved_ctx_id, &toks, dp_hint, pin_ttl_ms, true).await {
+        Some(resp) => Json(json!({
+            "ok": true,
+            "boundary_id": boundary_id,
+            "ctx_id": resolved_ctx_id,
+            "hydrated_chunks": resp.hydrated_chunks,
+            "hydrated_tokens": resp.hydrated_tokens,
+            "tier": "l1",
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        }))
+        .into_response(),
+        None => {
+            // Already resident in HBM (or nothing deeper in L2/L3); optionally refresh HBM pin.
+            let (_, hbm_hit_tokens) = st.scheduler.probe_hbm_prefix(toks.clone(), dp_hint).await;
+            if let Some(ttl) = pin_ttl_ms {
+                let _ = st
+                    .scheduler
+                    .pin_ctx(resolved_ctx_id.clone(), toks, dp_hint, ttl)
+                    .await;
+            }
+            Json(json!({
+                "ok": true,
+                "boundary_id": boundary_id,
+                "ctx_id": resolved_ctx_id,
+                "hydrated_chunks": 0,
+                "hydrated_tokens": hbm_hit_tokens,
+                "tier": if hbm_hit_tokens > 0 { "l1" } else { "cold" },
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }))
+            .into_response()
+        }
+    }
+}
+
+async fn drop_anchor_inner(st: &Arc<ServerState>, boundary_id: &str, unpin: bool) -> Response {
+    let removed = st.anchor_registry.remove(boundary_id);
+    if let Some(entry) = removed {
+        if unpin {
+            if let Some(ref cid) = entry.record.ctx_id {
+                let _ = st.scheduler.unpin_ctx(cid.clone()).await;
+            }
+            let _ = st.scheduler.unpin_ctx(boundary_id.to_string()).await;
+        }
+        Json(json!({
+            "ok": true,
+            "deleted": true,
+            "boundary_id": boundary_id,
+        }))
+        .into_response()
+    } else {
+        Json(json!({
+            "ok": true,
+            "deleted": false,
+            "boundary_id": boundary_id,
+        }))
+        .into_response()
+    }
+}
+
+async fn oasp_anchor_drop(
+    State(st): State<Arc<ServerState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let bid = body
+        .get("boundary_id")
+        .or_else(|| body.get("anchor_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let unpin = body.get("unpin").and_then(Value::as_bool).unwrap_or(false);
+    drop_anchor_inner(&st, bid, unpin).await
+}
+
+async fn oasp_anchor_delete(
+    State(st): State<Arc<ServerState>>,
+    Path(boundary_id): Path<String>,
+) -> Response {
+    drop_anchor_inner(&st, &boundary_id, true).await
 }
 
 #[cfg(test)]

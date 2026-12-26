@@ -148,6 +148,14 @@ async fn main() -> Result<()> {
         max_spec_k,
     );
 
+    let semantic_vocab = Arc::new(oasp_semantic::SemanticTokenVocab::from_lookup(|s| {
+        tokens.tok.token_to_id(s).map(|id| id as i32)
+    }));
+    let swa_checkpoint_stride_chunks: usize = std::env::var("DSV41_SWA_CHECKPOINT_STRIDE_CHUNKS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+
     let state = Arc::new(ServerState {
         model_name,
         node_id: node_id.clone(),
@@ -169,15 +177,19 @@ async fn main() -> Result<()> {
         vision_cache: std::sync::Mutex::new(VisionCache::new(256)),
         tiered_kv: Arc::clone(&tiered_kv),
         auto_spill_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        semantic_vocab,
+        anchor_registry: Arc::new(oasp_semantic::AnchorRegistry::new(4096)),
+        swa_checkpoint_stride_chunks,
     });
     let app = build_router(state);
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(
-        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, l2_ram_gb={l2_ram_gb}, l3_ssd_dir={:?}, l3_hydrated={}, auto_spill={}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,reprioritize,kv/stats,kv/directory,kv/export,kv/import,kv/l2_spill,kv/l2_restore,kv/l3_spill,kv/l3_restore,kv/l3_flush}}, /metrics)",
+        "Listening on http://{addr} (node_id={node_id}, max_model_len={max_model_len}, vision={vision_enabled}, kdn_profile_id={kdn_profile_id}, l2_ram_gb={l2_ram_gb}, l3_ssd_dir={:?}, l3_hydrated={}, auto_spill={}, swa_stride_chunks={}, endpoints: /health, /v1/models, /v1/chat/completions, /v1/oasp/{{warm,pin,unpin,chat,reprioritize,anchors,anchor/prefetch,anchor/drop,kv/stats,kv/directory,kv/export,kv/import,kv/l2_spill,kv/l2_restore,kv/l3_spill,kv/l3_restore,kv/l3_flush}}, /metrics)",
         tiered_cfg.l3_ssd_dir,
         tiered_kv.hydrated_on_startup(),
-        tiered_cfg.auto_spill
+        tiered_cfg.auto_spill,
+        swa_checkpoint_stride_chunks
     );
     axum::serve(listener, app).await?;
     Ok(())

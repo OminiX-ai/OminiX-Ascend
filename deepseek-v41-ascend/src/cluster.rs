@@ -779,6 +779,14 @@ enum WireStepCmd {
         dp_idx: usize,
         blocks: AscendChunkBlocks,
     },
+    KdnGatherBatch {
+        dp_idx: usize,
+        items: Vec<(AscendChunkBlocks, bool)>,
+    },
+    KdnScatterBatch {
+        dp_idx: usize,
+        blocks: Vec<AscendChunkBlocks>,
+    },
     Heartbeat,
     Shutdown,
 }
@@ -807,8 +815,46 @@ pub enum ClusterStepCmd {
         blocks: AscendChunkBlocks,
         slab_bin: Vec<u8>,
     },
+    KdnGatherBatch {
+        dp_idx: usize,
+        items: Vec<(AscendChunkBlocks, bool)>,
+    },
+    KdnScatterBatch {
+        dp_idx: usize,
+        items: Vec<(AscendChunkBlocks, Vec<u8>)>,
+    },
     Heartbeat,
     Shutdown,
+}
+
+fn encode_blob_vec(blobs: &[Vec<u8>]) -> Vec<u8> {
+    let total: usize = 4 + blobs.iter().map(|b| 4 + b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+    for b in blobs {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    out
+}
+
+fn decode_blob_vec(bin: &[u8]) -> Result<Vec<Vec<u8>>> {
+    if bin.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(bin.len() >= 4, "truncated blob vec header");
+    let count = u32::from_le_bytes(bin[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        anyhow::ensure!(off + 4 <= bin.len(), "truncated blob len");
+        let len = u32::from_le_bytes(bin[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        anyhow::ensure!(off + len <= bin.len(), "truncated blob payload");
+        out.push(bin[off..off + len].to_vec());
+        off += len;
+    }
+    Ok(out)
 }
 
 impl ClusterStepCmd {
@@ -876,6 +922,24 @@ impl ClusterStepCmd {
                 },
                 slab_bin.clone(),
             ),
+            Self::KdnGatherBatch { dp_idx, items } => (
+                WireStepCmd::KdnGatherBatch {
+                    dp_idx: *dp_idx,
+                    items: items.clone(),
+                },
+                bin,
+            ),
+            Self::KdnScatterBatch { dp_idx, items } => {
+                let blocks: Vec<AscendChunkBlocks> = items.iter().map(|(b, _)| *b).collect();
+                let blobs: Vec<Vec<u8>> = items.iter().map(|(_, s)| s.clone()).collect();
+                (
+                    WireStepCmd::KdnScatterBatch {
+                        dp_idx: *dp_idx,
+                        blocks,
+                    },
+                    encode_blob_vec(&blobs),
+                )
+            }
             Self::Heartbeat => (WireStepCmd::Heartbeat, bin),
             Self::Shutdown => (WireStepCmd::Shutdown, bin),
         }
@@ -932,6 +996,22 @@ impl ClusterStepCmd {
                 blocks,
                 slab_bin: bin.to_vec(),
             }),
+            WireStepCmd::KdnGatherBatch { dp_idx, items } => {
+                Ok(Self::KdnGatherBatch { dp_idx, items })
+            }
+            WireStepCmd::KdnScatterBatch { dp_idx, blocks } => {
+                let blobs = decode_blob_vec(bin)?;
+                anyhow::ensure!(
+                    blobs.len() == blocks.len(),
+                    "KdnScatterBatch blocks ({}) != blobs ({})",
+                    blocks.len(),
+                    blobs.len()
+                );
+                Ok(Self::KdnScatterBatch {
+                    dp_idx,
+                    items: blocks.into_iter().zip(blobs).collect(),
+                })
+            }
             WireStepCmd::Heartbeat => Ok(Self::Heartbeat),
             WireStepCmd::Shutdown => Ok(Self::Shutdown),
         }
@@ -952,6 +1032,7 @@ enum WireStepResp {
     ForwardStep(Vec<(usize, WireStepOut)>),
     DsparkPropose(Vec<(usize, Vec<Vec<i32>>)>),
     KdnGatherChunk,
+    KdnGatherBatch,
     Ack,
     Err(String),
 }
@@ -961,6 +1042,7 @@ pub enum ClusterStepResp {
     ForwardStep(Vec<(usize, StepOutput)>),
     DsparkPropose(Vec<(usize, Vec<Vec<i32>>)>),
     KdnGatherChunk(Vec<u8>),
+    KdnGatherBatch(Vec<Vec<u8>>),
     Ack,
     Err(String),
 }
@@ -998,6 +1080,7 @@ impl ClusterStepResp {
             }
             Self::DsparkPropose(dp_outs) => (WireStepResp::DsparkPropose(dp_outs.clone()), bin),
             Self::KdnGatherChunk(slab_bin) => (WireStepResp::KdnGatherChunk, slab_bin.clone()),
+            Self::KdnGatherBatch(blobs) => (WireStepResp::KdnGatherBatch, encode_blob_vec(blobs)),
             Self::Ack => (WireStepResp::Ack, bin),
             Self::Err(e) => (WireStepResp::Err(e.clone()), bin),
         }
@@ -1032,6 +1115,7 @@ impl ClusterStepResp {
             }
             WireStepResp::DsparkPropose(v) => Ok(Self::DsparkPropose(v)),
             WireStepResp::KdnGatherChunk => Ok(Self::KdnGatherChunk(bin.to_vec())),
+            WireStepResp::KdnGatherBatch => Ok(Self::KdnGatherBatch(decode_blob_vec(bin)?)),
             WireStepResp::Ack => Ok(Self::Ack),
             WireStepResp::Err(e) => Ok(Self::Err(e)),
         }
@@ -1957,5 +2041,33 @@ mod tests {
         assert_eq!(bin, payload);
         assert!(decode_packet::<MasterKvPlan>(&pkt[..11]).is_err());
         assert!(decode_packet::<MasterKvPlan>(&pkt[..pkt.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn kdn_batch_cmds_and_resps_roundtrip() {
+        let b0 = AscendChunkBlocks { c1_b0: 1, c1_b1: 2, c2_b: 3, swa_b1: 4 };
+        let b1 = AscendChunkBlocks { c1_b0: 5, c1_b1: 6, c2_b: 7, swa_b1: 0 };
+        let sc = ClusterStepCmd::KdnScatterBatch {
+            dp_idx: 1,
+            items: vec![(b0, vec![1, 2, 3, 4]), (b1, vec![9, 8, 7])],
+        };
+        let (w, bin) = sc.encode();
+        match ClusterStepCmd::decode(w, &bin).unwrap() {
+            ClusterStepCmd::KdnScatterBatch { dp_idx, items } => {
+                assert_eq!(dp_idx, 1);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0], (b0, vec![1, 2, 3, 4]));
+                assert_eq!(items[1], (b1, vec![9, 8, 7]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let resp = ClusterStepResp::KdnGatherBatch(vec![vec![10, 20], vec![30, 40, 50]]);
+        let (wr, rbin) = resp.encode();
+        match ClusterStepResp::decode(wr, &rbin).unwrap() {
+            ClusterStepResp::KdnGatherBatch(v) => {
+                assert_eq!(v, vec![vec![10, 20], vec![30, 40, 50]]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
