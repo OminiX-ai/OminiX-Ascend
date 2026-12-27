@@ -1,0 +1,73 @@
+# Ascend 910B1 and 910B2 AIV optimization
+
+## 1. Goal
+
+Reduce measured vector-kernel latency for each of the seven native model families on 910B1 and 910B2 while retaining the numerical behavior of the deployed kernels on supported model shapes.
+
+## 2. Non-goals
+
+No model, weight, precision, or service configuration changes. No in-place replacement of running servers. Standalone kernel gains do not establish end-to-end speedups.
+
+## 3. Current state
+
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library starts at 1b762bf. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Candidate testing is pending.
+
+## 4. Architecture target
+
+```text
+   shared Ascend C source --> dav-c220-vec ELF
+                                    |
+                 +------------------+------------------+
+                 |                                     |
+       Rust crate embeds ELF                   generated C header
+       DeepSeek / GLM / Mistral                ASR / TTS / Image / H3
+                 |                                     |
+                 +------- same inputs on B1/B2 --------+
+                    compare outputs, time matched runs
+```
+
+## 5. Milestones
+
+1. Sequential baseline
+   - [x] Identify deployed hardware, validate matching baseline ELF and run both DeepSeek probes.
+   - [ ] Establish a reproducible kernel comparison with representative and edge shapes.
+2. Parallel measurements in separate scratch directories
+   - [ ] DeepSeek and GLM. Check clipped, unclipped and unquantized SwiGLU.
+   - [ ] ASR and TTS. Check FP16 residual normalization and SwiGLU for small batches.
+   - [ ] Qwen Image and H3. Check wide activations and adaptive normalization for diffusion.
+   - [ ] Mistral. Check packed weight conversion, recurrent convolution and state output.
+3. Sequential integration
+   - [ ] Verify candidate against baseline on both chip types, including the full 28-kernel suite.
+   - [ ] Verify C and Rust artifacts and run available engine tests.
+   - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
+
+## 6. Acceptance criteria
+
+Compare outputs byte for byte for changes to scheduling and data movement, including per-row scales, residuals and recurrent state. Independently check any correction to a previously unwritten output. Require a lower median on representative shapes for each family over repeated paired timings, and 28 of 28 existing reference checks on each device family. Track changes to long inputs and single rows separately. Report whole-model timing only when run with real weights on matching inputs. Any changed media sample needs objective comparison plus user listening or viewing on at least three samples before a subjective quality claim.
+
+## 7. Risk register
+
+- Other workloads occupy device memory. Limit tests to available headroom and use private files.
+- Partial rows and non-aligned scale writes need checks with sentinel bytes and repeated runs.
+- Compiler and model versions differ between hosts. Pair measurements on the same device.
+
+## 8. Decision log
+
+- 2026-12-27. Use both B1 and B2 at the user's request. Reuse existing runners, models and dependencies. Compile changed kernels in isolation. Keep deployed binaries unchanged.
+
+## 9. Parallelism playbook
+
+Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
+
+## 10. File index
+
+- Shared C and Rust dispatch, Ascend C kernels, tests and generated artifacts are in the sibling repository `../ominix-aiv-kernels`.
+- Native models call these through `*/src/cann`, `qwen_common/ascend_kernels`, `qwen_image21` and `minimax_h3`.
+- Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
+
+## 11. Session boot checklist
+
+1. Read this file and inspect the status of both repositories.
+2. Check free device memory with `npu-smi info` and verify the baseline ELF hash.
+3. Run `ominix_aiv_test_c` on a device with sufficient capacity and check the summary.
+4. Continue the first open milestone using private test directories.
