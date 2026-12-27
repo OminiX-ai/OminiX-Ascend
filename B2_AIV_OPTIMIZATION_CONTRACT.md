@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 183 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 183 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Media and final integration checks are ongoing.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 183 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 183 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. Visual and final integration checks are ongoing.
 
 ## 4. Architecture target
 
@@ -43,7 +43,7 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Match the generated C header and Rust prebuilt ELF with independent B1 and B2 builds.
    - [x] Compare the private DeepSeek and GLM kernels, including grouped rotary embedding, Engram, residuals and argmax tails. Run the model operator binaries and DeepSeek golden checks.
    - [ ] Check the private image and H3 kernels, non-aligned VAE sizes and media outputs.
-   - [ ] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
+   - [x] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
    - [x] Check Mistral private kernels, native operator tests and distributed inference with synthetic weights.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -79,6 +79,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Alternate the original and optimized releases within one DeepSeek replay harness using the same loaded weights. All 260 timed groups across 13 shapes passed. Paired timing ratios ranged from 0.982 to 1.032 across shapes.
 - 2026-12-27. Give each core contiguous pairs of rows in the Ulysses packer. Include rows immediately around 4096 as well as 6144 and 8192 after observing a device-dependent slowdown with a strided assignment.
 - 2026-12-27. Separate H3 decoder measurements from diffusion. Validate audio edges with a host oracle or padded channels because the original kernels can leave stale bytes or overwrite adjacent rows. Retest the complete media after changes.
+- 2026-12-27. Keep the code predictor's two input rows together through each product reduction. Verify all 268 speech cases and 586,780,012 bytes on both chip types, including a split-call baseline where the old large-batch normalization would discard the residual. The median batched projection alone was 0.993× on both chips. Batch-eight generation improved by 19.4% on B1 and 16.7% on B2. Report streaming separately.
+- 2026-12-27. Compare speech to the original on each host. The common audio inputs matched by SHA-256. The locally installed ASR decoder and some TTS GGUF files differ across hosts, so cross-host output equality is not an acceptance test.
+- 2026-12-27. Reject the grouped sum for decoder normalization. It passed synthetic inputs but changed eight scale bytes during a real 768 × 448 H3 video. The original per-row reduction preserved every checked intermediate and the complete encoded output.
 
 ## 9. Parallelism playbook
 
@@ -91,6 +94,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Mistral history uses `mistral5-ascend/src/model.rs`, `src/cann/mod.rs`, `src/bin/kernel_smoke.rs`. The full fixture lives in `src/bin/e2e_smoke.rs`.
 - Shared query preparation lives in `ascend_kernels/qli_q_prep.h`. Run `tests/compare_decoder_aiv.sh BASELINE DEVICE TRIALS` after sourcing CANN with NumPy installed. Raw paired timings are under `docs/benchmarks/910b/910b{1,2}`.
 - Mistral private cases use `tests/compare_mistral_aiv.py` from the same decoder script. `tests/prepare_aiv_reference.py` builds isolated, synchronization-only reference sources for two unstable kernels.
+- Speech measurements use `tests/compare_speech_aiv.py` and `tests/compare_tts_projection_aiv.py`. Per-host ASR, generation and streaming results are in `speech_model.csv`.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist
