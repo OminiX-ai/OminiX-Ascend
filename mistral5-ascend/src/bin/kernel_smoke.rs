@@ -168,7 +168,7 @@ fn main() -> Result<()> {
         let sv = lcg(3 * c, 301, 0.6);
         let xv = lcg(t * x_stride, 302, 0.6);
         let wv = lcg(c * 4, 303, 0.5);
-        let s_in = Tensor::from_slice(0, &[3, c as i64], DType::BF16, &to_bf16(&sv))?;
+        let mut s_in = Tensor::from_slice(0, &[3, c as i64], DType::BF16, &to_bf16(&sv))?;
         let x_t = Tensor::from_slice(0, &[t as i64, x_stride as i64], DType::BF16, &to_bf16(&xv))?;
         let w_t = Tensor::from_slice(0, &[c as i64, 4], DType::BF16, &to_bf16(&wv))?;
         let mut out = Tensor::empty(0, &[t as i64, c as i64], DType::BF16)?;
@@ -203,6 +203,24 @@ fn main() -> Result<()> {
         }
         check_close("3a. m5_causal_conv1d_silu out", &read_bf16_as_f32(&out)?, &exp_out, 0.02);
         check_close("3b. m5_causal_conv1d_silu state", &read_bf16_as_f32(&s_out)?, &exp_st, 1e-4);
+
+        // Decode one token per launch with aliased state. Compare the actual
+        // BF16 bits, including history carried from one launch to the next.
+        let step_out = Tensor::empty(0, &[t as i64, c as i64], DType::BF16)?;
+        for ti in 0..t {
+            let row = x_t.slice_dim0(ti as i64, 1);
+            let mut dst = step_out.slice_dim0(ti as i64, 1);
+            ops::m5_causal_conv1d_silu_inplace(&ctx, &mut s_in, &row, &w_t, &mut dst)?;
+        }
+        ctx.sync()?;
+        for (name, full, step) in [("output", &out, &step_out), ("state", &s_out, &s_in)] {
+            let mut expected = vec![0u16; full.numel()];
+            let mut got = vec![0u16; step.numel()];
+            full.buf.copy_to_host(&mut expected)?;
+            step.buf.copy_to_host(&mut got)?;
+            anyhow::ensure!(got == expected, "in-place causal convolution {name} differs from prefill");
+        }
+        println!("  [PASS] 3c. in-place causal convolution matches prefill (output and state)");
     }
 
     // 4. gdp_step_packed (T=4, H=5 real TP8 shape, SAVE_SNAPS=true)

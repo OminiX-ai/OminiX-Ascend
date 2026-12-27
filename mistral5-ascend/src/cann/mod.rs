@@ -4264,7 +4264,6 @@ pub mod ops {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn m5_causal_conv1d_silu(
         ctx: &DeviceCtx,
         state_in: &Tensor,
@@ -4273,13 +4272,36 @@ pub mod ops {
         out: &mut Tensor,
         state_out: &mut Tensor,
     ) -> Result<()> {
+        launch_causal_conv(ctx, state_in, x, weight, out, state_out.buf.ptr)
+    }
+
+    /// Update the three history rows in place. Each AIV core owns disjoint
+    /// channels and loads their history before committing the next state.
+    pub fn m5_causal_conv1d_silu_inplace(
+        ctx: &DeviceCtx,
+        state: &mut Tensor,
+        x: &Tensor,
+        weight: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        launch_causal_conv(ctx, state, x, weight, out, state.buf.ptr)
+    }
+
+    fn launch_causal_conv(
+        ctx: &DeviceCtx,
+        state_in: &Tensor,
+        x: &Tensor,
+        weight: &Tensor,
+        out: &mut Tensor,
+        state_dst: *mut c_void,
+    ) -> Result<()> {
         let t = x.shape[0];
         let x_stride = x.shape[1];
         let c = state_in.shape[1];
         if t <= 0 || c <= 0 { return Ok(()); }
         unsafe {
             ctx.shared_aiv.launch_causal_conv1d_silu_bf16(
-                ctx.stream, state_in.buf.ptr, x.buf.ptr, weight.buf.ptr, out.buf.ptr, state_out.buf.ptr, t, c, x_stride,
+                ctx.stream, state_in.buf.ptr, x.buf.ptr, weight.buf.ptr, out.buf.ptr, state_dst, t, c, x_stride,
             )
         }
         .map_err(|e| anyhow::anyhow!("{e}"))

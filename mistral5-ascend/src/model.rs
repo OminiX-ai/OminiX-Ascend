@@ -274,16 +274,13 @@ impl RankEngine {
 
         // 2. Fused causal depthwise conv1d (K=4) + SiLU + conv_state update
         let mut conv_qkv = ctx.arena_alloc(&[t as i64, conv_dim as i64], DType::BF16)?;
-        let mut new_conv_state = ctx.arena_alloc(&[3, conv_dim as i64], DType::BF16)?;
-        ops::m5_causal_conv1d_silu(
+        ops::m5_causal_conv1d_silu_inplace(
             ctx,
-            &state.conv_state,
+            &mut state.conv_state,
             &qkv_gate_db,
             &gdp.conv1d_weight,
             &mut conv_qkv,
-            &mut new_conv_state,
         )?;
-        ops::copy_d2d_bytes_async(ctx, &mut state.conv_state, 0, &new_conv_state, 0, 3 * conv_dim * 2)?;
 
         // 3. Fused Gated Delta Product (3 Householder steps, UB-resident S[H, 64, 128] F32)
         let mut core_out = ctx.arena_alloc(&[t as i64, h as i64, 64], DType::BF16)?;
@@ -1243,9 +1240,9 @@ impl RankEngine {
                             st.has_spec_snaps = false;
                         }
                         let mut conv_qkv = self.ctx.arena_alloc(&[ti as i64, conv_dim as i64], DType::BF16)?;
-                        let mut new_cs = self.ctx.arena_alloc(&[3, conv_dim as i64], DType::BF16)?;
-                        ops::m5_causal_conv1d_silu(&self.ctx, &st.conv_state, &qkv_sub, &gdp.conv1d_weight, &mut conv_qkv, &mut new_cs)?;
-                        ops::copy_d2d_bytes_async(&self.ctx, &mut st.conv_state, 0, &new_cs, 0, 3 * conv_dim * 2)?;
+                        ops::m5_causal_conv1d_silu_inplace(
+                            &self.ctx, &mut st.conv_state, &qkv_sub, &gdp.conv1d_weight, &mut conv_qkv,
+                        )?;
 
                         if save_spec_snaps {
                             st.ensure_spec_bufs(self.ctx.device_id, ti)?;

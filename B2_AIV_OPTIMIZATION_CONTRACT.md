@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library starts at 1b762bf. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Candidate testing is pending.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library starts at 1b762bf. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. The intermediate candidate passed all 28 reference checks and 123 comparison cases on both chip types. Final artifact verification and model benchmarks are in progress.
 
 ## 4. Architecture target
 
@@ -30,13 +30,14 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
 
 1. Sequential baseline
    - [x] Identify deployed hardware, validate matching baseline ELF and run both DeepSeek probes.
-   - [ ] Establish a reproducible kernel comparison with representative and edge shapes.
+   - [x] Establish a reproducible kernel comparison with representative and edge shapes.
 2. Parallel measurements in separate scratch directories
-   - [ ] DeepSeek and GLM. Check clipped, unclipped and unquantized SwiGLU.
-   - [ ] ASR and TTS. Check FP16 residual normalization and SwiGLU for small batches.
-   - [ ] Qwen Image and H3. Check wide activations and adaptive normalization for diffusion.
-   - [ ] Mistral. Check packed weight conversion, recurrent convolution and state output.
+   - [x] DeepSeek and GLM. Check clipped, unclipped and unquantized SwiGLU.
+   - [x] ASR and TTS. Check FP16 residual normalization and SwiGLU for small batches.
+   - [x] Qwen Image and H3. Check wide activations and adaptive normalization for diffusion.
+   - [x] Mistral. Check packed weight conversion, recurrent convolution and state output.
 3. Sequential integration
+   - [x] Remove the separate Mistral history copy after bitwise token-by-token and prefill parity.
    - [ ] Verify candidate against baseline on both chip types, including the full 28-kernel suite.
    - [ ] Verify C and Rust artifacts and run available engine tests.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -54,6 +55,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 ## 8. Decision log
 
 - 2026-12-27. Use both B1 and B2 at the user's request. Reuse existing runners, models and dependencies. Compile changed kernels in isolation. Keep deployed binaries unchanged.
+- 2026-12-27. The three convolution history rows are disjoint across channel tiles. Update them in place after the last input tile. Native Mistral test 3c passed on B2 and independent alias cases passed on both devices.
+- 2026-12-27. Reject a vector-only normalization experiment for widths such as 5376 after scale differences appeared. Retain the original expression on these widths.
+- 2026-12-27. Check narrow BF16 clipping against a host-clipped input and a known constant result. The stock 128-wide kernel can return 160 for a clipped value of 100. Check 16-byte INT8 tails independently because the stock kernel skipped them.
+- 2026-12-27. Keep model data in private test directories on the authorized machines. Complete the B2 H3 test fixture using the two missing adapter components from the B1 installation.
 
 ## 9. Parallelism playbook
 
@@ -63,6 +68,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 
 - Shared C and Rust dispatch, Ascend C kernels, tests and generated artifacts are in the sibling repository `../ominix-aiv-kernels`.
 - Native models call these through `*/src/cann`, `qwen_common/ascend_kernels`, `qwen_image21` and `minimax_h3`.
+- Mistral history uses `mistral5-ascend/src/model.rs`, `src/cann/mod.rs`, `src/bin/kernel_smoke.rs`.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist
