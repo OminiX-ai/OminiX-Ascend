@@ -28,13 +28,19 @@ build_kernel() {
     "$cann/bin/ld.lld" -m aicorelinux -Ttext=0 "$stem.o" -static -o "$stem.elf"
     sha256sum "$stem.elf"
 }
+# The original Mistral sparse indexer can emit stale bytes on full tiles.
+# Keep its arithmetic intact and wait for vector work on the reference side.
+python3 "$here/prepare_aiv_reference.py" "$baseline" "$out/synchronized"
 for side in baseline candidate; do
     tree=${!side}
     mkdir "$out/$side"
+    m5_tree=$tree
+    if [[ $side == baseline ]]; then m5_tree=$out/synchronized; fi
+    build_kernel "$m5_tree/mistral5-ascend/kernels/mistral5_aiv_kernels.cpp" "$out/$side/mistral5_aiv_kernels"
     build_kernel "$tree/deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp" "$out/$side/dsv41_aiv_kernels"
     build_kernel "$tree/glm53-ascend/kernels/glm53_aiv_kernels.cpp" "$out/$side/glm53_aiv_kernels"
 done
-for case_name in qli rope mhc argmax; do
+for case_name in qli rope mhc argmax mistral; do
     python3 -u "$here/compare_${case_name}_aiv.py" "$out/baseline" "$out/candidate" \
         --device "$device" --trials "$trials" | tee "$out/$case_name.csv"
 done

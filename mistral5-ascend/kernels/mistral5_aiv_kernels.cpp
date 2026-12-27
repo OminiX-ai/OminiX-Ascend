@@ -175,80 +175,74 @@ extern "C" __global__ __aicore__ void m5_wide_residual_fused(
     const int32_t blk_dim = GetBlockNum();
 
     constexpr int32_t MAX_D = 6144;
-    constexpr int32_t CHUNK = 1536; // 5632 = 3*1536 + 1024; all multiples of 64!
-
+    // Preserve the original reduction tree and scalar sums between chunks.
+    constexpr int32_t CHUNK = 1536;
     TPipe pipe;
-    TBuf<TPosition::VECCALC> b_m1, b_m2, b_s0, b_s1, b_s2, b_u, b_bf, b_w, b_work, b_sc;
-    pipe.InitBuffer(b_m1, MAX_D * sizeof(float));        // 24 KB
-    pipe.InitBuffer(b_m2, MAX_D * sizeof(float));        // 24 KB
-    pipe.InitBuffer(b_s0, CHUNK * sizeof(float));        //  6 KB
-    pipe.InitBuffer(b_s1, CHUNK * sizeof(float));        //  6 KB
-    pipe.InitBuffer(b_s2, CHUNK * sizeof(float));        //  6 KB
-    pipe.InitBuffer(b_u,  CHUNK * sizeof(float));        //  6 KB
-    pipe.InitBuffer(b_bf, CHUNK * sizeof(bfloat16_t));   //  3 KB
-    pipe.InitBuffer(b_w,  CHUNK * sizeof(float));        //  6 KB
-    pipe.InitBuffer(b_work, 2048);                       //  2 KB
-    pipe.InitBuffer(b_sc, 256);                          //  0.25 KB  (Total ~83 KB << 192 KB)
+    TBuf<TPosition::VECCALC> b_m1, b_m2, b_w1, b_w2, b_state, b_update, b_mix;
+    TBuf<TPosition::VECCALC> b_bf, b_io, b_work, b_sc;
+    pipe.InitBuffer(b_m1, MAX_D * sizeof(float));
+    pipe.InitBuffer(b_m2, MAX_D * sizeof(float));
+    pipe.InitBuffer(b_w1, MAX_D * sizeof(float));
+    pipe.InitBuffer(b_w2, MAX_D * sizeof(float));
+    pipe.InitBuffer(b_state, 3 * CHUNK * sizeof(float));
+    pipe.InitBuffer(b_update, CHUNK * sizeof(float));
+    pipe.InitBuffer(b_mix, CHUNK * sizeof(float));
+    pipe.InitBuffer(b_bf, CHUNK * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_io, 2 * MAX_D * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_work, 2048);
+    pipe.InitBuffer(b_sc, 256);
 
-    LocalTensor<float> m1_all = b_m1.Get<float>();
-    LocalTensor<float> m2_all = b_m2.Get<float>();
-    LocalTensor<float> s0 = b_s0.Get<float>();
-    LocalTensor<float> s1 = b_s1.Get<float>();
-    LocalTensor<float> s2 = b_s2.Get<float>();
-    LocalTensor<float> u  = b_u.Get<float>();
-    LocalTensor<bfloat16_t> bf = b_bf.Get<bfloat16_t>();
-    LocalTensor<float> wf = b_w.Get<float>();
-    LocalTensor<float> work = b_work.Get<float>();
-    LocalTensor<float> sc = b_sc.Get<float>();
-    LocalTensor<uint16_t> lg_u16 = b_sc.Get<uint16_t>(); // reuse top half? No, use b_bf!
+    auto m1_all = b_m1.Get<float>();
+    auto m2_all = b_m2.Get<float>();
+    auto weight1 = b_w1.Get<float>();
+    auto weight2 = b_w2.Get<float>();
+    auto state = b_state.Get<float>();
+    auto u = b_update.Get<float>();
+    auto wf = b_mix.Get<float>();
+    auto bf = b_bf.Get<bfloat16_t>();
+    auto io = b_io.Get<bfloat16_t>();
+    auto work = b_work.Get<float>();
+    auto sc = b_sc.Get<float>();
 
-    // Read small [3] BF16 logits into scalar floats using b_bf[0..16]
-    LocalTensor<uint16_t> bf_u16 = b_bf.Get<uint16_t>();
-    DataCopyExtParams cp3{1, 6, 0, 0, 0};
-    DataCopyPadExtParams<uint16_t> pad_u16{false, 0, 0, 0};
-
+    // Load the four optional gate triplets together. Use the same scalar
+    // reciprocal and BF16 rounding as the original per-gate sigmoid.
+    auto raw = b_bf.Get<uint16_t>();
+    auto read_gate = [&](GM_ADDR src, int32_t off) __aicore__ {
+        GlobalTensor<uint16_t> data;
+        data.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(src), 3);
+        DataCopyPad(raw[off], data, DataCopyExtParams{1, 6, 0, 0, 0},
+                    DataCopyPadExtParams<uint16_t>{false, 0, 0, 0});
+    };
+    read_gate(read_logit1_bf16, 0);
+    if (do_read2) read_gate(read_logit2_bf16, 16);
+    if (do_write) {
+        read_gate(write_logit_bf16, 32);
+        read_gate(ret_logit_bf16, 48);
+    }
+    PipeBarrier<PIPE_ALL>();
+    for (int32_t k = 0; k < 3; ++k) {
+        sc.SetValue(k, -bf16_u16_to_f32(raw.GetValue(k)));
+        sc.SetValue(3 + k, do_read2 ? -bf16_u16_to_f32(raw.GetValue(16 + k)) : 0.0f);
+        if (do_write) {
+            sc.SetValue(6 + k, -bf16_u16_to_f32(raw.GetValue(32 + k)));
+            sc.SetValue(9 + k,  bf16_u16_to_f32(raw.GetValue(48 + k)));
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+    Exp(sc, sc, do_write ? 12 : 6);
+    PipeBarrier<PIPE_ALL>();
+    auto sigmoid = [&](int32_t k) __aicore__ { return 1.0f / (1.0f + sc.GetValue(k)); };
+    const float f1_0 = bf16_round_f32(sigmoid(0)), f1_1 = bf16_round_f32(sigmoid(1)), f1_2 = bf16_round_f32(sigmoid(2));
+    const float f2_0 = bf16_round_f32(sigmoid(3)), f2_1 = bf16_round_f32(sigmoid(4)), f2_2 = bf16_round_f32(sigmoid(5));
     float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f;
     float r0 = 1.0f, r1 = 1.0f, r2 = 1.0f;
     if (do_write) {
-        GlobalTensor<uint16_t> g_wl, g_rl;
-        g_wl.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(write_logit_bf16), 3);
-        g_rl.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(ret_logit_bf16), 3);
-        DataCopyPad(bf_u16, g_wl, cp3, pad_u16);
-        PipeBarrier<PIPE_ALL>();
-        float wl0 = bf16_u16_to_f32(bf_u16.GetValue(0));
-        float wl1 = bf16_u16_to_f32(bf_u16.GetValue(1));
-        float wl2 = bf16_u16_to_f32(bf_u16.GetValue(2));
-        w0 = 2.0f * vec_sigmoid_scalar(sc, wl0);
-        w1 = 2.0f * vec_sigmoid_scalar(sc, wl1);
-        w2 = 2.0f * vec_sigmoid_scalar(sc, wl2);
-
-        DataCopyPad(bf_u16, g_rl, cp3, pad_u16);
-        PipeBarrier<PIPE_ALL>();
-        float rl0 = bf16_u16_to_f32(bf_u16.GetValue(0));
-        float rl1 = bf16_u16_to_f32(bf_u16.GetValue(1));
-        float rl2 = bf16_u16_to_f32(bf_u16.GetValue(2));
-        r0 = 1.0f - max_forget * vec_sigmoid_scalar(sc, -rl0);
-        r1 = 1.0f - max_forget * vec_sigmoid_scalar(sc, -rl1);
-        r2 = 1.0f - max_forget * vec_sigmoid_scalar(sc, -rl2);
-    }
-
-    GlobalTensor<uint16_t> g_r1;
-    g_r1.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(read_logit1_bf16), 3);
-    DataCopyPad(bf_u16, g_r1, cp3, pad_u16);
-    PipeBarrier<PIPE_ALL>();
-    float f1_0 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(0))));
-    float f1_1 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(1))));
-    float f1_2 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(2))));
-
-    float f2_0 = 0.0f, f2_1 = 0.0f, f2_2 = 0.0f;
-    if (do_read2) {
-        GlobalTensor<uint16_t> g_r2;
-        g_r2.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(read_logit2_bf16), 3);
-        DataCopyPad(bf_u16, g_r2, cp3, pad_u16);
-        PipeBarrier<PIPE_ALL>();
-        f2_0 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(0))));
-        f2_1 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(1))));
-        f2_2 = bf16_round_f32(vec_sigmoid_scalar(sc, bf16_u16_to_f32(bf_u16.GetValue(2))));
+        w0 = 2.0f * sigmoid(6);
+        w1 = 2.0f * sigmoid(7);
+        w2 = 2.0f * sigmoid(8);
+        r0 = 1.0f - max_forget * sigmoid(9);
+        r1 = 1.0f - max_forget * sigmoid(10);
+        r2 = 1.0f - max_forget * sigmoid(11);
     }
 
     GlobalTensor<bfloat16_t> g_sin, g_sout, g_u, g_ex, g_w1, g_w2, g_o1, g_o2;
@@ -269,6 +263,15 @@ extern "C" __global__ __aicore__ void m5_wide_residual_fused(
 
     DataCopyPadExtParams<bfloat16_t> pad_bf{false, 0, 0, static_cast<bfloat16_t>(0)};
 
+    // The normalization weights are constant across all tokens on a core.
+    const DataCopyExtParams row{1, uint32_t(D * 2), 0, 0, 0};
+    DataCopyPad(io, g_w1, row, pad_bf);
+    if (do_read2) DataCopyPad(io[MAX_D], g_w2, row, pad_bf);
+    PipeBarrier<PIPE_ALL>();
+    Cast(weight1, io, RoundMode::CAST_NONE, D);
+    if (do_read2) Cast(weight2, io[MAX_D], RoundMode::CAST_NONE, D);
+    PipeBarrier<PIPE_ALL>();
+
     for (int32_t t = blk_idx; t < T; t += blk_dim) {
         uint64_t s_row = static_cast<uint64_t>(t) * 3 * D;
         uint64_t u_row = static_cast<uint64_t>(t) * D;
@@ -279,32 +282,27 @@ extern "C" __global__ __aicore__ void m5_wide_residual_fused(
             int32_t len = (D - off < CHUNK) ? (D - off) : CHUNK;
             DataCopyExtParams cp{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
 
-            DataCopyPad(bf, g_sin[s_row + off], cp, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            Cast(s0, bf, RoundMode::CAST_NONE, len);
-
-            DataCopyPad(bf, g_sin[s_row + D + off], cp, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            Cast(s1, bf, RoundMode::CAST_NONE, len);
-
-            DataCopyPad(bf, g_sin[s_row + 2 * D + off], cp, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            Cast(s2, bf, RoundMode::CAST_NONE, len);
-            PipeBarrier<PIPE_V>();
-
+            const int32_t stride = (len + 15) & ~15;
+            const uint32_t gap = static_cast<uint32_t>((D - len) * 2);
+            const DataCopyExtParams triple{3, uint32_t(len * 2), gap, 0, 0};
+            DataCopyPad(io, g_sin[s_row + off], triple, pad_bf);
             if (do_write) {
-                DataCopyPad(bf, g_u[u_row + off], cp, pad_bf);
-                PipeBarrier<PIPE_ALL>();
-                Cast(u, bf, RoundMode::CAST_NONE, len);
-                PipeBarrier<PIPE_V>();
+                DataCopyPad(io[3 * CHUNK], g_u[u_row + off], cp, pad_bf);
+                if (do_extra) DataCopyPad(io[4 * CHUNK], g_ex[u_row + off], cp, pad_bf);
+            }
+            PipeBarrier<PIPE_ALL>();
+            Cast(state, io, RoundMode::CAST_NONE, 3 * stride);
+            auto s0 = state;
+            auto s1 = state[stride];
+            auto s2 = state[2 * stride];
+            if (do_write) {
+                Cast(u, io[3 * CHUNK], RoundMode::CAST_NONE, len);
                 if (do_extra) {
-                    DataCopyPad(bf, g_ex[u_row + off], cp, pad_bf);
-                    PipeBarrier<PIPE_ALL>();
-                    Cast(wf, bf, RoundMode::CAST_NONE, len);
+                    Cast(wf, io[4 * CHUNK], RoundMode::CAST_NONE, len);
                     PipeBarrier<PIPE_V>();
                     Add(u, u, wf, len);
-                    PipeBarrier<PIPE_V>();
                 }
+                PipeBarrier<PIPE_V>();
                 // ns_i = bf16(s_i * r_i + u * w_i)
                 Muls(s0, s0, r0, len);
                 Muls(s1, s1, r1, len);
@@ -315,26 +313,14 @@ extern "C" __global__ __aicore__ void m5_wide_residual_fused(
                 Axpy(s2, u, w2, len);
                 PipeBarrier<PIPE_V>();
 
-                Cast(bf, s0, RoundMode::CAST_RINT, len);
+                Cast(io, state, RoundMode::CAST_RINT, 3 * stride);
                 PipeBarrier<PIPE_ALL>();
-                DataCopyPad(g_sout[s_row + off], bf, cp);
-                Cast(s0, bf, RoundMode::CAST_NONE, len);
-                PipeBarrier<PIPE_ALL>();
-
-                Cast(bf, s1, RoundMode::CAST_RINT, len);
-                PipeBarrier<PIPE_ALL>();
-                DataCopyPad(g_sout[s_row + D + off], bf, cp);
-                Cast(s1, bf, RoundMode::CAST_NONE, len);
-                PipeBarrier<PIPE_ALL>();
-
-                Cast(bf, s2, RoundMode::CAST_RINT, len);
-                PipeBarrier<PIPE_ALL>();
-                DataCopyPad(g_sout[s_row + 2 * D + off], bf, cp);
-                Cast(s2, bf, RoundMode::CAST_NONE, len);
-                PipeBarrier<PIPE_ALL>();
+                const DataCopyExtParams triple_out{3, uint32_t(len * 2), 0, gap, 0};
+                DataCopyPad(g_sout[s_row + off], io, triple_out);
+                Cast(state, io, RoundMode::CAST_NONE, 3 * stride);
             }
+            PipeBarrier<PIPE_V>();
 
-            // mix1 = bf16(f1_0*s0 + f1_1*s1 + f1_2*s2)
             Muls(wf, s0, f1_0, len);
             PipeBarrier<PIPE_V>();
             Axpy(wf, s1, f1_1, len);
@@ -379,38 +365,18 @@ extern "C" __global__ __aicore__ void m5_wide_residual_fused(
         float rstd2 = do_read2 ? (1.0f / vec_sqrt_scalar(sc, ss2 / static_cast<float>(D) + eps)) : 0.0f;
 
         // Pass 2: normalize directly from m1_all / m2_all in UB!
-        for (int32_t off = 0; off < D; off += CHUNK) {
-            int32_t len = (D - off < CHUNK) ? (D - off) : CHUNK;
-            DataCopyExtParams cp{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
-
-            DataCopyPad(bf, g_w1[off], cp, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            Cast(wf, bf, RoundMode::CAST_NONE, len);
-            PipeBarrier<PIPE_V>();
-            Muls(u, m1_all[off], rstd1, len);
-            PipeBarrier<PIPE_V>();
-            Mul(u, u, wf, len);
-            PipeBarrier<PIPE_V>();
-            Cast(bf, u, RoundMode::CAST_RINT, len);
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(g_o1[u_row + off], bf, cp);
-            PipeBarrier<PIPE_ALL>();
-
-            if (do_read2) {
-                DataCopyPad(bf, g_w2[off], cp, pad_bf);
-                PipeBarrier<PIPE_ALL>();
-                Cast(wf, bf, RoundMode::CAST_NONE, len);
-                PipeBarrier<PIPE_V>();
-                Muls(u, m2_all[off], rstd2, len);
-                PipeBarrier<PIPE_V>();
-                Mul(u, u, wf, len);
-                PipeBarrier<PIPE_V>();
-                Cast(bf, u, RoundMode::CAST_RINT, len);
-                PipeBarrier<PIPE_ALL>();
-                DataCopyPad(g_o2[u_row + off], bf, cp);
-                PipeBarrier<PIPE_ALL>();
-            }
-        }
+        Muls(m1_all, m1_all, rstd1, D);
+        if (do_read2) Muls(m2_all, m2_all, rstd2, D);
+        PipeBarrier<PIPE_V>();
+        Mul(m1_all, m1_all, weight1, D);
+        if (do_read2) Mul(m2_all, m2_all, weight2, D);
+        PipeBarrier<PIPE_V>();
+        Cast(io, m1_all, RoundMode::CAST_RINT, D);
+        if (do_read2) Cast(io[MAX_D], m2_all, RoundMode::CAST_RINT, D);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyPad(g_o1[u_row], io, row);
+        if (do_read2) DataCopyPad(g_o2[u_row], io[MAX_D], row);
+        PipeBarrier<PIPE_ALL>();
     }
 }
 
@@ -649,7 +615,7 @@ extern "C" __global__ __aicore__ void m5_causal_conv1d_silu(
 
 // =============================================================================
 // 5. m5_gdp_step_packed: UB-resident 3-step Householder Gated Delta Product (K=128, V=64)
-// Grid: H * 8 blocks (each block owns 8 V-rows of 1 head -> S_tile [8, 128] = 4 KB in UB!)
+// Each core processes 8, 16, 32 or 64 value rows from one head at a time.
 // ZERO HBM state reload across t = 0..T-1!
 // =============================================================================
 extern "C" __global__ __aicore__ void m5_gdp_step_packed(
@@ -676,163 +642,158 @@ extern "C" __global__ __aicore__ void m5_gdp_step_packed(
 
     const int32_t blk_idx = GetBlockIdx();
     const int32_t blk_dim = GetBlockNum();
-    const int32_t total_tiles = H * 8;
-
+    // More rows per tile amortize the three key normalizations when the
+    // head count alone can fill the vector cores. All tiles are disjoint.
+    const int32_t rows = H >= 40 ? 64 : (H >= 20 ? 32 : (H >= 10 ? 16 : 8));
+    const int32_t per_head = 64 / rows;
+    const int32_t total_tiles = H * per_head;
+    const int32_t elems = rows * 128;
+    const int32_t v_stride = rows < 16 ? 16 : rows;
     const int32_t conv_stride = 704 * H;
     const int32_t proj_stride = 772 * H;
-    const int32_t k_off_base = 128 * H;
-    const int32_t v_off_base = 512 * H;
-    const int32_t dec_off = 768 * H;
-    const int32_t beta_off = 769 * H;
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> b_s, b_kv, b_tmp, b_bf, b_vbf, b_out, b_work, b_sc;
-    pipe.InitBuffer(b_s,    8 * 128 * sizeof(float));     // 4 KB
-    pipe.InitBuffer(b_kv,   128 * sizeof(float));         // 0.5 KB
-    pipe.InitBuffer(b_tmp,  128 * sizeof(float));         // 0.5 KB
-    pipe.InitBuffer(b_bf,   128 * sizeof(bfloat16_t));    // 0.25 KB
-    pipe.InitBuffer(b_vbf,  32);                          // 8 BF16 (16 B)
-    pipe.InitBuffer(b_out,  32);                          // 8 BF16 (16 B)
-    pipe.InitBuffer(b_work, 512);
-    pipe.InitBuffer(b_sc,   64);
+    TBuf<TPosition::VECCALC> b_state, b_tmp, b_keys, b_kbf, b_values, b_vbf;
+    TBuf<TPosition::VECCALC> b_left, b_right, b_bcast, b_out, b_meta, b_gate, b_norm;
+    pipe.InitBuffer(b_state, elems * sizeof(float));
+    pipe.InitBuffer(b_tmp, elems * sizeof(float));
+    pipe.InitBuffer(b_keys, 4 * 128 * sizeof(float));
+    pipe.InitBuffer(b_kbf, 4 * 128 * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_vbf, 3 * v_stride * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_values, 3 * v_stride * sizeof(float));
+    pipe.InitBuffer(b_left, rows * sizeof(float));
+    pipe.InitBuffer(b_right, rows * sizeof(float));
+    pipe.InitBuffer(b_bcast, rows * 8 * sizeof(float));
+    pipe.InitBuffer(b_out, v_stride * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_meta, 64);
+    pipe.InitBuffer(b_gate, 64);
+    pipe.InitBuffer(b_norm, 32);
 
-    LocalTensor<float> S = b_s.Get<float>();
-    LocalTensor<float> kv = b_kv.Get<float>();
-    LocalTensor<float> tmp = b_tmp.Get<float>();
-    LocalTensor<bfloat16_t> bf128 = b_bf.Get<bfloat16_t>();
-    LocalTensor<uint16_t> u16_sm = b_vbf.Get<uint16_t>();
-    LocalTensor<uint16_t> out_u16 = b_out.Get<uint16_t>();
-    LocalTensor<float> work = b_work.Get<float>();
-    LocalTensor<float> sc = b_sc.Get<float>();
+    auto state = b_state.Get<float>();
+    auto tmp = b_tmp.Get<float>();
+    auto keys = b_keys.Get<float>();
+    auto kbf = b_kbf.Get<bfloat16_t>();
+    auto values = b_values.Get<float>();
+    auto vbf = b_vbf.Get<bfloat16_t>();
+    auto left = b_left.Get<float>();
+    auto right = b_right.Get<float>();
+    auto bcast = b_bcast.Get<float>();
+    auto result = b_out.Get<bfloat16_t>();
+    auto meta = b_meta.Get<uint16_t>();
+    auto gate = b_gate.Get<float>();
+    auto norm = b_norm.Get<float>();
 
-    GlobalTensor<bfloat16_t> g_conv;
-    GlobalTensor<uint16_t> g_conv_u16, g_proj_u16, g_out_u16;
-    GlobalTensor<float> g_alog, g_dtb, g_s_in, g_s_out;
-    g_conv.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(conv_qkv_bf16), static_cast<uint64_t>(T) * conv_stride);
-    g_conv_u16.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(conv_qkv_bf16), static_cast<uint64_t>(T) * conv_stride);
-    g_proj_u16.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(qkv_gate_db_bf16), static_cast<uint64_t>(T) * proj_stride);
-    g_out_u16.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(out_bf16), static_cast<uint64_t>(T) * H * 64);
-    g_alog.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a_log_f32), H);
-    g_dtb.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dt_bias_f32), H);
-    g_s_in.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(init_state_f32), static_cast<uint64_t>(H) * 64 * 128);
-    g_s_out.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out_state_f32),
-                            static_cast<uint64_t>(save_snaps ? T : 1) * H * 64 * 128);
+    GlobalTensor<bfloat16_t> conv, out;
+    GlobalTensor<uint16_t> proj;
+    GlobalTensor<float> alog, bias, init, saved;
+    conv.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(conv_qkv_bf16), uint64_t(T) * conv_stride);
+    proj.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(qkv_gate_db_bf16), uint64_t(T) * proj_stride);
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16), uint64_t(T) * H * 64);
+    alog.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(a_log_f32), H);
+    bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dt_bias_f32), H);
+    init.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(init_state_f32), uint64_t(H) * 64 * 128);
+    saved.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(out_state_f32), uint64_t(save_snaps ? T : 1) * H * 64 * 128);
 
-    DataCopyExtParams cp_1f{1, 4, 0, 0, 0};
-    DataCopyExtParams cp_1u16{1, 2, 0, 0, 0};
-    DataCopyExtParams cp_3u16{1, 6, 0, 0, 0};
-    DataCopyExtParams cp_8u16{1, 16, 0, 0, 0};
-    DataCopyExtParams cp_128bf{1, 256, 0, 0, 0};
-    DataCopyPadExtParams<float> pad_f{false, 0, 0, 0.0f};
-    DataCopyPadExtParams<uint16_t> pad_u16{false, 0, 0, 0};
-    DataCopyPadExtParams<bfloat16_t> pad_bf{false, 0, 0, static_cast<bfloat16_t>(0)};
+    const DataCopyExtParams one_float{1, 4, 0, 0, 0};
+    const DataCopyExtParams one_bf{1, 2, 0, 0, 0};
+    const DataCopyExtParams three_bf{1, 6, 0, 0, 0};
+    const DataCopyExtParams read_v{3, uint32_t(rows * 2), uint32_t((64 - rows) * 2), 0, 0};
+    const DataCopyExtParams write_y{1, uint32_t(rows * 2), 0, 0, 0};
+    const DataCopyPadExtParams<float> pad_f{false, 0, 0, 0.0f};
+    const DataCopyPadExtParams<uint16_t> pad_u{false, 0, 0, 0};
+    const DataCopyPadExtParams<bfloat16_t> pad_bf{false, 0, 0, static_cast<bfloat16_t>(0)};
+    const BinaryRepeatParams by_col(1, 1, 1, 16, 16, 0);
+    const BinaryRepeatParams update(1, 1, 0, 16, 0, 1);
+
+    // ReduceSum(128) reduces each 64-element half before adding the two
+    // results. Keep that tree for every row to preserve recurrent state.
+    auto dot_rows = [&](LocalTensor<float> key) __aicore__ {
+        Mul(tmp, state, key, 64, rows, by_col);
+        Mul(tmp[64], state[64], key[64], 64, rows, by_col);
+        PipeBarrier<PIPE_V>();
+        WholeReduceSum(left, tmp, 64, rows, 1, 1, 16);
+        WholeReduceSum(right, tmp[64], 64, rows, 1, 1, 16);
+        PipeBarrier<PIPE_V>();
+        Add(left, left, right, rows);
+        PipeBarrier<PIPE_V>();
+    };
 
     for (int32_t tile = blk_idx; tile < total_tiles; tile += blk_dim) {
-        int32_t h = tile / 8;
-        int32_t v_base = (tile % 8) * 8;
-
-        DataCopyPad(sc, g_alog[h], cp_1f, pad_f);
+        const int32_t h = tile / per_head;
+        const int32_t v0 = (tile % per_head) * rows;
+        const uint64_t soff = (uint64_t(h) * 64 + v0) * 128;
+        DataCopy(state, init[soff], elems);
+        DataCopyPad(gate, alog[h], one_float, pad_f);
+        DataCopyPad(gate[8], bias[h], one_float, pad_f);
         PipeBarrier<PIPE_ALL>();
-        float alog_h = sc.GetValue(0);
-        DataCopyPad(sc, g_dtb[h], cp_1f, pad_f);
+        Exp(gate, gate, 1);
         PipeBarrier<PIPE_ALL>();
-        float dtb_h = sc.GetValue(0);
-        float neg_exp_a = -vec_exp_scalar(sc, alog_h);
-
-        // Load S[h, v_base..v_base+8, 0..128] once!
-        uint64_t s_tile_off = static_cast<uint64_t>(h) * (64 * 128) + static_cast<uint64_t>(v_base) * 128;
-        DataCopy(S, g_s_in[s_tile_off], 8 * 128);
-        PipeBarrier<PIPE_ALL>();
+        const float decay = -gate.GetValue(0);
+        const float dt = gate.GetValue(8);
 
         for (int32_t t = 0; t < T; ++t) {
-            uint64_t conv_row = static_cast<uint64_t>(t) * conv_stride;
-            uint64_t proj_row = static_cast<uint64_t>(t) * proj_stride;
-
-            // 1. Decay gate
-            DataCopyPad(u16_sm, g_proj_u16[proj_row + dec_off + h], cp_1u16, pad_u16);
+            const uint64_t x = uint64_t(t) * conv_stride;
+            const uint64_t p = uint64_t(t) * proj_stride;
+            DataCopyPad(meta, proj[p + 768 * H + h], one_bf, pad_u);
+            DataCopyPad(meta[16], proj[p + 769 * H + h * 3], three_bf, pad_u);
+            DataCopy(kbf, conv[x + 128 * H + h * 384], 384);
+            DataCopy(kbf[384], conv[x + h * 128], 128);
+            DataCopyPad(vbf, conv[x + 512 * H + h * 192 + v0], read_v, pad_bf);
             PipeBarrier<PIPE_ALL>();
-            float x_dec = bf16_u16_to_f32(u16_sm.GetValue(0)) + dtb_h;
-            float sp = (x_dec <= 20.0f) ? vec_ln_scalar(sc, 1.0f + vec_exp_scalar(sc, x_dec)) : x_dec;
-            float g = neg_exp_a * sp;
-            if (g < lower_bound) g = lower_bound;
-            float eg = vec_exp_scalar(sc, g);
-            Muls(S, S, eg, 8 * 128);
+
+            Cast(keys, kbf, RoundMode::CAST_NONE, 512);
+            Cast(values, vbf, RoundMode::CAST_NONE, 3 * v_stride);
+            PipeBarrier<PIPE_V>();
+            Mul(tmp, keys, keys, 512);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(left, tmp, 64, 4, 1, 1, 16);
+            WholeReduceSum(right, tmp[64], 64, 4, 1, 1, 16);
+            PipeBarrier<PIPE_V>();
+            Add(norm, left, right, 4);
+            PipeBarrier<PIPE_V>();
+            Adds(norm, norm, 1.0e-6f, 4);
+            PipeBarrier<PIPE_V>();
+            Sqrt(norm, norm, 4);
+            const float z = bf16_u16_to_f32(meta.GetValue(0)) + dt;
+            gate.SetValue(0, z <= 20.0f ? z : 0.0f);
+            for (int32_t m = 0; m < 3; ++m)
+                gate.SetValue(m + 1, -bf16_u16_to_f32(meta.GetValue(16 + m)));
+            PipeBarrier<PIPE_ALL>();
+            Exp(gate, gate, 4);
+            PipeBarrier<PIPE_ALL>();
+            float beta[3];
+            for (int32_t m = 0; m < 3; ++m) beta[m] = 1.0f / (1.0f + gate.GetValue(m + 1));
+            const float softplus = z <= 20.0f ? vec_ln_scalar(gate, 1.0f + gate.GetValue(0)) : z;
+            const float g = decay * softplus;
+            const float eg = vec_exp_scalar(gate, g < lower_bound ? lower_bound : g);
+            Muls(state, state, eg, elems);
+            for (int32_t m = 0; m < 4; ++m) {
+                const float factor = (m == 3 ? q_scale : 1.0f) / norm.GetValue(m);
+                Muls(keys[m * 128], keys[m * 128], factor, 128);
+            }
             PipeBarrier<PIPE_V>();
 
-            // Load 3 beta values
-            DataCopyPad(u16_sm, g_proj_u16[proj_row + beta_off + h * 3], cp_3u16, pad_u16);
-            PipeBarrier<PIPE_ALL>();
-            float betas[3];
             for (int32_t m = 0; m < 3; ++m) {
-                betas[m] = vec_sigmoid_scalar(sc, bf16_u16_to_f32(u16_sm.GetValue(m)));
-            }
-
-            // 2. Three Householder delta-rule updates
-            uint64_t k_th = conv_row + k_off_base + static_cast<uint64_t>(h) * 384;
-            uint64_t v_th = conv_row + v_off_base + static_cast<uint64_t>(h) * 192;
-            for (int32_t m = 0; m < 3; ++m) {
-                DataCopyPad(bf128, g_conv[k_th + m * 128], cp_128bf, pad_bf);
-                DataCopyPad(u16_sm, g_conv_u16[v_th + m * 64 + v_base], cp_8u16, pad_u16);
-                PipeBarrier<PIPE_ALL>();
-
-                Cast(kv, bf128, RoundMode::CAST_NONE, 128);
+                auto key = keys[m * 128];
+                dot_rows(key);
+                Sub(left, values[m * v_stride], left, rows);
                 PipeBarrier<PIPE_V>();
-                Mul(tmp, kv, kv, 128);
+                Muls(left, left, beta[m], rows);
                 PipeBarrier<PIPE_V>();
-                ReduceSum(sc, tmp, work, 128);
-                PipeBarrier<PIPE_ALL>();
-                float k_inv = 1.0f / vec_sqrt_scalar(sc, sc.GetValue(0) + 1e-6f);
-                Muls(kv, kv, k_inv, 128);
+                Brcb(bcast, left, rows / 8, BrcbRepeatParams(1, 8));
                 PipeBarrier<PIPE_V>();
-
-                float bm = betas[m];
-                for (int32_t r = 0; r < 8; ++r) {
-                    LocalTensor<float> sr = S[r * 128];
-                    Mul(tmp, sr, kv, 128);
-                    PipeBarrier<PIPE_V>();
-                    ReduceSum(sc, tmp, work, 128);
-                    PipeBarrier<PIPE_ALL>();
-                    float vp = sc.GetValue(0);
-                    float vr = bf16_u16_to_f32(u16_sm.GetValue(r));
-                    float delta = bm * (vr - vp);
-                    Axpy(sr, kv, delta, 128);
-                    PipeBarrier<PIPE_V>();
-                }
-            }
-
-            // 3. Query read after all 3 updates
-            DataCopyPad(bf128, g_conv[conv_row + static_cast<uint64_t>(h) * 128], cp_128bf, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            Cast(kv, bf128, RoundMode::CAST_NONE, 128);
-            PipeBarrier<PIPE_V>();
-            Mul(tmp, kv, kv, 128);
-            PipeBarrier<PIPE_V>();
-            ReduceSum(sc, tmp, work, 128);
-            PipeBarrier<PIPE_ALL>();
-            float q_inv = q_scale / vec_sqrt_scalar(sc, sc.GetValue(0) + 1e-6f);
-            Muls(kv, kv, q_inv, 128);
-            PipeBarrier<PIPE_V>();
-
-            for (int32_t r = 0; r < 8; ++r) {
-                LocalTensor<float> sr = S[r * 128];
-                Mul(tmp, sr, kv, 128);
+                MulAddDst(state, key, bcast, 64, rows, update);
+                MulAddDst(state[64], key[64], bcast, 64, rows, update);
                 PipeBarrier<PIPE_V>();
-                ReduceSum(sc, tmp, work, 128);
-                PipeBarrier<PIPE_ALL>();
-                out_u16.SetValue(r, f32_to_bf16_rne(sc.GetValue(0)));
             }
+            dot_rows(keys[384]);
+            Cast(result, left, RoundMode::CAST_RINT, rows);
             PipeBarrier<PIPE_ALL>();
-            uint64_t oo = (static_cast<uint64_t>(t) * H + h) * 64 + v_base;
-            DataCopyPad(g_out_u16[oo], out_u16, cp_8u16);
-            if (save_snaps) {
-                uint64_t snap_off = static_cast<uint64_t>(t) * H * (64 * 128) + s_tile_off;
-                DataCopy(g_s_out[snap_off], S, 8 * 128);
+            DataCopyPad(out[(uint64_t(t) * H + h) * 64 + v0], result, write_y);
+            if (save_snaps || t + 1 == T) {
+                const uint64_t offset = save_snaps ? uint64_t(t) * H * 64 * 128 : 0;
+                DataCopy(saved[offset + soff], state, elems);
             }
-            PipeBarrier<PIPE_ALL>();
-        }
-
-        if (!save_snaps) {
-            DataCopy(g_s_out[s_tile_off], S, 8 * 128);
             PipeBarrier<PIPE_ALL>();
         }
     }
@@ -1263,12 +1224,23 @@ __aicore__ inline void init_mxfp4_luts_fast(
         0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
         0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u
     };
-    for (int32_t b = 0; b < 256; ++b) {
-        uint32_t lo = static_cast<uint32_t>(E2M1_F16[b & 0x0F]);
-        uint32_t hi = static_cast<uint32_t>(E2M1_F16[(b >> 4) & 0x0F]);
-        lut_pair_u32.SetValue(b, lo | (hi << 16));
-        lut_e8m0_f32.SetValue(b, e8m0_to_f32(static_cast<uint8_t>(b)));
+    // Form the exponent bits in parallel. E8M0 zero encodes 2^-127.
+    LocalTensor<int32_t> exps = lut_e8m0_f32.ReinterpretCast<int32_t>();
+    CreateVecIndex(exps, int32_t(0), 256);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(exps, exps, int32_t(23), 256);
+
+    // Low and high halfwords are disjoint. Reuse the first row of 16
+    // low nibbles for every high nibble, preserving signed zero exactly.
+    LocalTensor<int32_t> pairs = lut_pair_u32.ReinterpretCast<int32_t>();
+    for (int32_t lo = 0; lo < 16; ++lo) pairs.SetValue(lo, E2M1_F16[lo]);
+    PipeBarrier<PIPE_ALL>();
+    exps.SetValue(0, 0x00400000);
+    for (int32_t hi = 1; hi < 16; ++hi) {
+        int32_t bits = static_cast<int32_t>(static_cast<uint32_t>(E2M1_F16[hi]) << 16);
+        Adds(pairs[hi * 16], pairs, bits, 16);
     }
+    PipeBarrier<PIPE_ALL>();
 }
 
 // Broadcast n_grp_pad (multiple of 8) E8M0 float scales -> n_grp_pad * 32 floats via 4 hardware vbrcb calls!
@@ -3391,8 +3363,8 @@ extern "C" __global__ __aicore__ void m5_dsa_indexer_reduce_f32(
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_bf, b_d, b_acc, b_w;
-    pipe.InitBuffer(b_bf,  CHUNK * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_d,   CHUNK * sizeof(float));
+    pipe.InitBuffer(b_bf,  8 * CHUNK * sizeof(bfloat16_t));
+    pipe.InitBuffer(b_d,   8 * CHUNK * sizeof(float));
     pipe.InitBuffer(b_acc, CHUNK * sizeof(float));
     pipe.InitBuffer(b_w,   32);
 
@@ -3423,44 +3395,40 @@ extern "C" __global__ __aicore__ void m5_dsa_indexer_reduce_f32(
         const int32_t pad_len = (len + 15) & ~15;
         const int32_t lim = (p0 + ti + 1 < N) ? (p0 + ti + 1) : N;
 
-        if (ti != loaded_t) {
-            loaded_t = ti;
-            DataCopyPad(w_u16, g_w[static_cast<uint64_t>(ti) * 8], cp_w, pad_u16);
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t h = 0; h < 8; ++h) {
-                wh[h] = bf16_u16_to_f32(w_u16.GetValue(h)) * 0.03125f;
-            }
-        }
-
-        if (j0 >= lim) {
+        // A single strided transfer fetches all eight valid head slices.
+        // Keep the original head order and leave the causal suffix at -inf.
+        if (lim < j0 + len) {
             Duplicate(acc, neg_inf, pad_len);
-            PipeBarrier<PIPE_ALL>();
-        } else {
-            Duplicate(acc, 0.0f, pad_len);
             PipeBarrier<PIPE_V>();
-            DataCopyExtParams cp_in{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
-            for (int32_t h = 0; h < 8; ++h) {
-                const uint64_t off = (static_cast<uint64_t>(ti) * 8 + h) * N + j0;
-                DataCopyPad(bf, g_dots[off], cp_in, pad_bf);
-                PipeBarrier<PIPE_ALL>();
-                Cast(df, bf, RoundMode::CAST_NONE, pad_len);
-                PipeBarrier<PIPE_V>();
-                Maxs(df, df, 0.0f, pad_len);
-                PipeBarrier<PIPE_V>();
-                Muls(df, df, wh[h], pad_len);
-                PipeBarrier<PIPE_V>();
-                Add(acc, acc, df, pad_len);
-                PipeBarrier<PIPE_V>();
+        }
+        if (j0 < lim) {
+            const int32_t valid = lim - j0 < len ? lim - j0 : len;
+            const int32_t stride = (valid + 15) & ~15;
+            const DataCopyExtParams cp_in{8, static_cast<uint32_t>(valid * 2),
+                                           static_cast<uint32_t>((N - valid) * 2), 0, 0};
+            DataCopyPad(bf, g_dots[static_cast<uint64_t>(ti) * 8 * N + j0], cp_in, pad_bf);
+            if (ti != loaded_t) {
+                DataCopyPad(w_u16, g_w[static_cast<uint64_t>(ti) * 8], cp_w, pad_u16);
             }
-            const int32_t valid = lim - j0;
-            if (valid < len) {
-                PipeBarrier<PIPE_ALL>();
-                for (int32_t k = valid; k < len; ++k) {
-                    acc.SetValue(k, neg_inf);
-                }
-                PipeBarrier<PIPE_ALL>();
+            Duplicate(acc, 0.0f, valid);
+            PipeBarrier<PIPE_ALL>();
+            Cast(df, bf, RoundMode::CAST_NONE, 8 * stride);
+            if (ti != loaded_t) {
+                for (int32_t h = 0; h < 8; ++h) wh[h] = bf16_u16_to_f32(w_u16.GetValue(h)) * 0.03125f;
+                loaded_t = ti;
+            }
+            PipeBarrier<PIPE_V>();
+            Maxs(df, df, 0.0f, 8 * stride);
+            PipeBarrier<PIPE_V>();
+            for (int32_t h = 0; h < 8; ++h)
+                Muls(df[h * stride], df[h * stride], wh[h], stride);
+            PipeBarrier<PIPE_V>();
+            for (int32_t h = 0; h < 8; ++h) {
+                Add(acc, acc, df[h * stride], valid);
+                PipeBarrier<PIPE_V>();
             }
         }
+        PipeBarrier<PIPE_ALL>();
         DataCopyExtParams cp_out{1, static_cast<uint32_t>(len * 4), 0, 0, 0};
         DataCopyPad(g_out[static_cast<uint64_t>(ti) * N + j0], acc, cp_out);
         PipeBarrier<PIPE_ALL>();
@@ -3587,7 +3555,7 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_vec_pos(
     pipe.InitBuffer(b_pr,   B_KV * sizeof(float));               // 128 B
     pipe.InitBuffer(b_dot,  64 * sizeof(float));                 // 256 B
     pipe.InitBuffer(b_idx,  B_KV * sizeof(int32_t));             // 128 B
-    pipe.InitBuffer(b_cidx, B_KV * sizeof(uint32_t));            // 128 B
+    pipe.InitBuffer(b_cidx, B_KV * 8 * sizeof(int32_t));
     pipe.InitBuffer(b_work, 512);
     pipe.InitBuffer(b_obf,  D * sizeof(bfloat16_t));             // 512 B
     // Total UB ~ 102 KB (< 192 KB)
@@ -3604,11 +3572,24 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_vec_pos(
     LocalTensor<float> probs = b_pr.Get<float>();
     LocalTensor<float> dot = b_dot.Get<float>();
     LocalTensor<int32_t> idx_ub = b_idx.Get<int32_t>();
-    LocalTensor<uint32_t> cidx_u32 = b_cidx.Get<uint32_t>();
+    auto idx = b_cidx.Get<int32_t>();
     LocalTensor<float> work = b_work.Get<float>();
     LocalTensor<bfloat16_t> obf = b_obf.Get<bfloat16_t>();
 
-    for (int32_t i = 0; i < B_KV; ++i) cidx_u32.SetValue(i, static_cast<uint32_t>(i * 8 * 4));
+    // WholeReduceSum consumes a 32-byte-aligned row per key. Expand
+    // the four partial sums per key to an eight-float row for that step.
+    auto delta = b_tmp.Get<int32_t>();
+    CreateVecIndex(idx, int32_t(0), B_KV * 8);
+    PipeBarrier<PIPE_V>();
+    Adds(delta, idx, int32_t(4), B_KV * 8);
+    PipeBarrier<PIPE_V>();
+    ShiftRight(delta, delta, int32_t(3), B_KV * 8);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(delta, delta, int32_t(2), B_KV * 8);
+    PipeBarrier<PIPE_V>();
+    Sub(idx, idx, delta, B_KV * 8);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(idx, idx, int32_t(2), B_KV * 8);
     int32_t p0 = static_cast<int32_t>(p0_64);
     int32_t N = static_cast<int32_t>(N64);
     int32_t K_len = static_cast<int32_t>(K_len64);
@@ -3684,23 +3665,25 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_vec_pos(
             Cast(V_f, V_bf, RoundMode::CAST_NONE, valid_cnt * D);
             PipeBarrier<PIPE_V>();
 
-            // Vectorized Q * K dot products for all valid_cnt keys (ZERO PIPE_ALL inside!)
-            for (int32_t bi = 0; bi < valid_cnt; ++bi) {
-                Mul(tmp, Q, K_f[bi * D], D);
-                PipeBarrier<PIPE_V>();
-                WholeReduceSum(dot, tmp, 64, 4, 1, 1, 8);
-                PipeBarrier<PIPE_V>();
-                WholeReduceSum(sc_pad[bi * 8], dot, 4, 1, 1, 1, 8);
-                PipeBarrier<PIPE_V>();
-            }
-            Gather(probs, sc_pad, cidx_u32, 0u, B_KV);
+            // Reuse each quarter of Q across all keys. Retain the exact
+            // reduction tree (4 x 64 terms, then 4) before the softmax.
+            const BinaryRepeatParams broadcast_q{1, 1, 1, 32, 0, 32};
+            for (int32_t i = 0; i < D; i += 64)
+                Mul(K_f[i], Q[i], K_f[i], 64, valid_cnt, broadcast_q);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(tmp, K_f, 64, valid_cnt * 4, 1, 1, 8);
+            PipeBarrier<PIPE_V>();
+            Gather(sc_pad, tmp, idx.ReinterpretCast<uint32_t>(), 0u, valid_cnt * 8);
+            PipeBarrier<PIPE_V>();
+            WholeReduceSum(probs, sc_pad, 4, valid_cnt, 1, 1, 1);
             PipeBarrier<PIPE_V>();
             Muls(probs, probs, scale, valid_cnt);
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t bi = valid_cnt; bi < B_KV; ++bi) {
-                probs.SetValue(bi, neg_inf);
+            PipeBarrier<PIPE_V>();
+            if (valid_cnt < B_KV) {
+                uint64_t tail[2] = {0xffffffffULL & (~0ULL << valid_cnt), 0};
+                Duplicate(probs, neg_inf, tail, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_ALL>();
 
             // Block softmax update (ONE ReduceMax + ONE Exp + ONE ReduceSum per 32 keys!)
             ReduceMax(dot, probs, work, B_KV, false);
@@ -3711,11 +3694,12 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_vec_pos(
             Adds(probs, probs, -m_new, B_KV);
             PipeBarrier<PIPE_V>();
             Exp(probs, probs, B_KV);
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t bi = valid_cnt; bi < B_KV; ++bi) {
-                probs.SetValue(bi, 0.0f);
+            PipeBarrier<PIPE_V>();
+            if (valid_cnt < B_KV) {
+                uint64_t tail[2] = {0xffffffffULL & (~0ULL << valid_cnt), 0};
+                Duplicate(probs, 0.0f, tail, 1, 1, 8);
+                PipeBarrier<PIPE_V>();
             }
-            PipeBarrier<PIPE_ALL>();
             ReduceSum(dot, probs, work, B_KV);
             PipeBarrier<PIPE_ALL>();
             const float l_blk = dot.GetValue(0);
