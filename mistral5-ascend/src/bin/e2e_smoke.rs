@@ -14,7 +14,7 @@ use image::{Rgb, RgbImage};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use mistral5_ascend::cluster::ClusterConfig;
@@ -155,7 +155,6 @@ fn write_moe_experts_shard(
 
 fn build_fixture(dir: &Path) -> Result<()> {
     let t0 = Instant::now();
-    fs::create_dir_all(dir)?;
 
     // Hybrid pattern "M-M*EM" (6 sublayers -> 4 blocks: GDP+Dense, GDP-only, DSA+MXFP4-MoE, GDP-only) + MTP + 2L Vision
     // Notice DSA topk=4 so any seq > 4 exercises FULL Lightning Indexer sparse scoring + aclnnTopk + sparse MQA!
@@ -364,11 +363,12 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let dir = PathBuf::from("/data/tmp/m5_e2e_fixture");
-    if dir.exists() { let _ = fs::remove_dir_all(&dir); }
-    build_fixture(&dir)?;
-
+    // Use a private directory so simultaneous baseline and candidate
+    // runs cannot remove each other's weights. Set TMPDIR to a large disk.
+    let dir = std::env::temp_dir().join(format!("m5-e2e-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir)?;
     let res = (|| -> Result<()> {
+        build_fixture(&dir)?;
         let prompt: Vec<i32> = vec![1, 17, 42, 105, 333, 512, 777]; // len=7 > topk=4 -> exercises sparse Lightning Indexer!
 
         // =========================================================================
@@ -500,6 +500,7 @@ fn main() -> Result<()> {
         Ok(())
     })();
 
-    let _ = fs::remove_dir_all(&dir);
-    res
+    let cleanup = fs::remove_dir_all(&dir);
+    res?;
+    Ok(cleanup?)
 }
