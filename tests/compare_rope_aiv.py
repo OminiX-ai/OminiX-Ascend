@@ -107,18 +107,62 @@ def check_queries(dev, bins, args):
                         max(2, min(64, 8192 // count)), args.trials, validate)
 
 
+def check_deepseek(dev, bins, args):
+    name = 'dsv41_fused_kv_norm_rope_scatter'
+    funcs = [dev.function(lib, name) for lib in bins]
+    for rows in (1, 2, 4, 6, 8, 16, 32, 47, 48, 49, 65, 96, 257, 512, 1024, 2048, 8192):
+        rng = np.random.default_rng(941 + rows)
+        cache_rows = rows + 16
+        for layout in (0, 1):
+            flat = (np.arange(rows, dtype=np.int32) + 7 if not layout else
+                    rng.permutation(cache_rows)[:rows].astype(np.int32))
+            if layout and rows > 2:
+                flat[1::5] = -1
+            unused = np.ones(cache_rows, bool)
+            unused[flat[flat >= 0]] = False
+            raw = bf16(rng.standard_normal((rows, 512), dtype=np.float32))
+            if rows > 2:
+                raw[2] = 0
+            gamma = bf16(rng.uniform(-2., 2., 512).astype('f'))
+            co, si = [np.repeat(v, 2, axis=1) for v in trig(rng, rows)]
+            if rows == 1:
+                phase = rng.uniform(-3., 3., 32).astype('f')
+                co[:] = np.repeat(np.cos(phase), 2)
+                si[:] = np.repeat(np.sin(phase), 2)
+            with Buffers(dev) as buf:
+                inputs = [buf.input(x) for x in (raw, gamma, co, si, flat)]
+                ops, reads = [], []
+                for side, fn in enumerate(funcs):
+                    out, read = buf.output(cache_rows * 1024, side)
+                    ops.append(dev.launch(fn, min(rows, 48), inputs + [out, rows, bits(1.e-6)]))
+
+                    def read_cache(fetch=read, mark=0xa5 if side else 0x5a):
+                        data = fetch().reshape(cache_rows, 1024)
+                        np.testing.assert_array_equal(data[unused], mark)
+                        return data[~unused].reshape(-1)
+
+                    reads.append(read_cache)
+                label = f'{name},{rows},1,{layout}'
+                measure(label, ops, reads, max(3, min(96, 32000 // rows)), args.trials)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('baseline', type=Path)
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--group', choices=['all', 'keys', 'queries'], default='all')
+    parser.add_argument('--group', choices=['all', 'keys', 'queries', 'deepseek'], default='all')
     args = parser.parse_args()
     if args.trials < 1:
         parser.error('--trials must be positive')
     print('kernel,rows,heads,mode,bytes,differences,trials,launches,base_us,new_us,speedup')
     with Device(args.device) as dev:
+        if args.group in ('all', 'deepseek'):
+            bins = [dev.load(root / 'dsv41_aiv_kernels.elf') for root in (args.baseline, args.candidate)]
+            check_deepseek(dev, bins, args)
+            if args.group == 'deepseek':
+                return
         bins = [dev.load(root / 'glm53_aiv_kernels.elf') for root in (args.baseline, args.candidate)]
         if args.group != 'keys':
             check_queries(dev, bins, args)

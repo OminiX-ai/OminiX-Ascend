@@ -40,7 +40,7 @@ for side in baseline candidate; do
     build_kernel "$tree/deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp" "$out/$side/dsv41_aiv_kernels"
     build_kernel "$tree/glm53-ascend/kernels/glm53_aiv_kernels.cpp" "$out/$side/glm53_aiv_kernels"
 done
-for case_name in qli rope mhc argmax mistral; do
+for case_name in qli rope mhc argmax mistral indices pool; do
     python3 -u "$here/compare_${case_name}_aiv.py" "$out/baseline" "$out/candidate" \
         --device "$device" --trials "$trials" | tee "$out/$case_name.csv"
 done

@@ -1574,7 +1574,7 @@ extern "C" __global__ __aicore__ void glm53_fused_mtp_eh_norm_cat(
 
 // =============================================================================
 // Kernel 13: glm53_fill_dense_sparse_indices
-// On-NPU fill of dense causal sparse_indices [T, topk] (topk <= 4096, multiple of 8):
+// On-NPU fill of dense causal sparse_indices [T, topk] (topk <= 4096):
 //   out[r, j] = (j <= pos[r]) ? j : -1
 // Eliminates CPU allocation + up to 2 MiB H2D upload per decode step when S <= 2048!
 // Runs inside AclGraph with only a tiny [T] I32 `pos_i32` input!
@@ -1594,51 +1594,53 @@ extern "C" __global__ __aicore__ void glm53_fill_dense_sparse_indices(
         return;
     }
 
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf_iota, buf_row, buf_pos;
-    pipe.InitBuffer(buf_iota, 4096 * sizeof(int32_t)); // 16 KB
-    pipe.InitBuffer(buf_row, 4096 * sizeof(int32_t));  // 16 KB
-    pipe.InitBuffer(buf_pos, 32);
+    constexpr int32_t MAX_ROWS = 32;
+    constexpr int32_t MAX_ELEMENTS = 32768;
+    const int32_t stride = (topk + 7) & ~7;
+    const int32_t capacity = MAX_ELEMENTS / stride;
+    const int32_t target = (T + blk_dim - 1) / blk_dim;
+    int32_t tile = target < capacity ? target : capacity;
+    if (tile > MAX_ROWS) tile = MAX_ROWS;
+    if (blk_idx * tile >= T) return;
 
-    LocalTensor<int32_t> u_iota = buf_iota.Get<int32_t>();
-    LocalTensor<int32_t> u_row = buf_row.Get<int32_t>();
-    LocalTensor<int32_t> u_pos = buf_pos.Get<int32_t>();
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf_row, buf_pos, buf_iota;
+    pipe.InitBuffer(buf_row, MAX_ELEMENTS * sizeof(int32_t));
+    pipe.InitBuffer(buf_pos, MAX_ROWS * sizeof(int32_t));
+    pipe.InitBuffer(buf_iota, 4096 * sizeof(int32_t));
+    auto row = buf_row.Get<int32_t>();
+    auto pos = buf_pos.Get<int32_t>();
+    auto iota = buf_iota.Get<int32_t>();
 
     GlobalTensor<int32_t> g_pos, g_out;
     g_pos.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(pos_i32), T);
     g_out.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(out_i32), (int64_t)T * topk);
-
-    // Pre-build [0, 1, 2, ..., topk-1] once per AIV core
-    for (int32_t j = 0; j < topk; ++j) {
-        u_iota.SetValue(j, j);
-    }
-    PipeBarrier<PIPE_ALL>();
-
-    DataCopyExtParams pos_in{1, 4, 0, 0, 0};
-    DataCopyPadExtParams<int32_t> pad_zero_i32{false, 0, 0, 0};
-
-    for (int32_t r = blk_idx; r < T; r += blk_dim) {
-        DataCopyPad(u_pos, g_pos[r], pos_in, pad_zero_i32);
+    if (tile > 1) CreateVecIndex(iota, int32_t(0), topk);
+    for (int32_t t = blk_idx * tile; t < T; t += blk_dim * tile) {
+        const int32_t rows = T - t < tile ? T - t : tile;
+        DataCopyPad(pos, g_pos[t], DataCopyExtParams{1, uint32_t(rows * 4), 0, 0, 0},
+                    DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        Duplicate(row, int32_t(-1), rows * stride);
         PipeBarrier<PIPE_ALL>();
-        int32_t p = u_pos.GetValue(0);
-        int32_t n_valid = p + 1;
-        if (n_valid < 0) n_valid = 0;
-        if (n_valid > topk) n_valid = topk;
-
-        Adds(u_row, u_iota, static_cast<int32_t>(0), topk);
-        PipeBarrier<PIPE_ALL>();
-
-        int32_t aligned = (n_valid + 7) & ~7;
-        if (aligned > topk) aligned = topk;
-        for (int32_t j = n_valid; j < aligned; ++j) {
-            u_row.SetValue(j, -1);
+        // The last vector updates only the valid prefix, including a partial
+        // block. The row stride is expressed in whole 32-byte blocks.
+        for (int32_t j = 0; j < rows; ++j) {
+            const int32_t p = pos.GetValue(j);
+            if (p < 0) continue;
+            const int32_t valid = p >= topk ? topk : p + 1;
+            if (tile == 1) {
+                CreateVecIndex(row, int32_t(0), valid);
+            } else {
+                Adds(row[j * stride], iota, int32_t(0), valid);
+            }
         }
         PipeBarrier<PIPE_ALL>();
-        if (aligned < topk) {
-            Duplicate(u_row[aligned], static_cast<int32_t>(-1), topk - aligned);
-            PipeBarrier<PIPE_ALL>();
+        if (stride == topk) {
+            DataCopy(g_out[int64_t(t) * topk], row, rows * topk);
+        } else {
+            DataCopyPad(g_out[int64_t(t) * topk], row,
+                        DataCopyExtParams{uint16_t(rows), uint32_t(topk * 4), 0, 0, 0});
         }
-        DataCopy(g_out[(int64_t)r * topk], u_row, topk);
         PipeBarrier<PIPE_ALL>();
     }
 }
