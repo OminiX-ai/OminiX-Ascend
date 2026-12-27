@@ -1,4 +1,4 @@
-//! Launchers for the 12 standalone Ascend C (`dav-c220-vec`) fused AIV kernels for GLM-5.3.
+//! Launchers for the standalone Ascend C (`dav-c220-vec`) fused AIV kernels for GLM-5.3.
 
 use super::ffi::*;
 use super::{check_acl, DType, DeviceCtx, Tensor};
@@ -467,6 +467,51 @@ pub fn glm53_fused_qli_q_prep(
     }
 }
 
+/// Only the compact prefix described by the grouped matmul's INT64 counts
+/// is valid. Both matmuls must use these same per-expert counts (type 1).
+pub(crate) fn glm53_routed_swiglu_f16(
+    ctx: &mut DeviceCtx,
+    x: &Tensor,
+    counts: &Tensor,
+    out: &mut Tensor,
+) -> Result<()> {
+    let rows = x.shape[0];
+    let experts = counts.shape[0];
+    if !(144..=16_777_216).contains(&rows)
+        || !(1..=64).contains(&experts)
+        || experts % 4 != 0
+        || x.shape[1] != 4096
+    {
+        return glm53_fused_swiglu(ctx, x, Some(out), None);
+    }
+    debug_assert!(x.dtype == DType::F16 && out.dtype == DType::F16);
+    debug_assert!(counts.dtype == DType::I64 && out.shape == [rows, 2048]);
+    #[repr(C)]
+    struct Args {
+        src: *mut c_void,
+        counts: *mut c_void,
+        dst: *mut c_void,
+        capacity: i64,
+        experts: i64,
+    }
+    let mut args = Args {
+        src: x.buf.ptr,
+        counts: counts.buf.ptr,
+        dst: out.buf.ptr,
+        capacity: rows,
+        experts,
+    };
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_routed_swiglu,
+            (rows as u32).min(48),
+            ctx.stream,
+            &mut args,
+            "glm53_routed_swiglu_f16",
+        )
+    }
+}
+
 /// Kernel 7: Unclipped SwiGLU (`N <= 4096`) outputting BF16 (W4A16 routed) OR dynamic INT8 (W8A8 dense/shared).
 pub fn glm53_fused_swiglu(
     ctx: &DeviceCtx,
@@ -635,6 +680,65 @@ pub fn glm53_fused_router_pack_ep8_bf16(
             ctx.stream,
             &mut args,
             "glm53_fused_router_pack_ep8_bf16",
+        )
+    }
+}
+
+/// Direct mode receives separate [T, 8] IDs. The router has already
+/// produced the FP16 mask. Packed mode extracts the mask during expansion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn glm53_expand_small_f16(
+    ctx: &DeviceCtx,
+    src: &Tensor,
+    ids: Option<&Tensor>,
+    expanded: &mut Tensor,
+    indices: &mut Tensor,
+    counts: &mut Tensor,
+    masked: &mut Tensor,
+    first: i32,
+) -> Result<()> {
+    let rows = src.shape[0];
+    let local = counts.shape[0];
+    debug_assert!((1..=8).contains(&rows) && (1..=64).contains(&local));
+    debug_assert!(expanded.shape == [rows * 8, 6144] && expanded.dtype == DType::F16);
+    debug_assert!(indices.shape == [rows * 8] && counts.dtype == DType::I64);
+    debug_assert!(masked.shape == [rows, 8] && masked.dtype == DType::F16);
+    if let Some(choices) = ids {
+        debug_assert!(src.shape[1] == 6144 && src.dtype == DType::F16);
+        debug_assert!(choices.shape == [rows, 8] && choices.dtype == DType::I32);
+    } else {
+        debug_assert!(src.shape[1] == 12352 && src.dtype == DType::I8);
+    }
+    #[repr(C)]
+    struct Args {
+        src: *mut c_void,
+        ids: *mut c_void,
+        expanded: *mut c_void,
+        indices: *mut c_void,
+        counts: *mut c_void,
+        masked: *mut c_void,
+        rows: i64,
+        first: i64,
+        last: i64,
+    }
+    let mut args = Args {
+        src: src.buf.ptr,
+        ids: ids.map_or(ptr::null_mut(), |choices| choices.buf.ptr),
+        expanded: expanded.buf.ptr,
+        indices: indices.buf.ptr,
+        counts: counts.buf.ptr,
+        masked: if ids.is_none() { masked.buf.ptr } else { ptr::null_mut() },
+        rows,
+        first: first as i64,
+        last: first as i64 + local,
+    };
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_expand_small_f16,
+            rows as u32 + 1,
+            ctx.stream,
+            &mut args,
+            "glm53_expand_small_f16",
         )
     }
 }

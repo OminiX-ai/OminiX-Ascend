@@ -5,6 +5,11 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 candidate=$(dirname -- "$here")
 baseline=$(cd -- "${1:?provide the baseline OminiX-Ascend checkout}" && pwd)
+shared=${OMINIX_AIV_ELF:-"$candidate/../ominix-aiv-kernels/prebuilt/dav-c220-vec/ominix_aiv_kernels.elf"}
+if [[ ! -f "$shared" ]]; then
+    echo "Set OMINIX_AIV_ELF to the shared kernel ELF used by GLM" >&2
+    exit 1
+fi
 device=${2:-0}
 trials=${3:-15}
 cann=${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:?source CANN set_env.sh first}}/aarch64-linux
@@ -46,3 +51,7 @@ for case_name in qli rope mhc argmax mistral indices pool router moe_dispatch; d
 done
 python3 -u "$here/compare_mistral_logits.py" "$out/candidate" \
     --device "$device" --trials "$trials" | tee "$out/mistral_logits.csv"
+python3 -u "$here/compare_routed_swiglu_aiv.py" "$shared" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/routed_swiglu.csv"
+python3 -u "$here/compare_routed_swiglu_aiv.py" "$shared" "$out/candidate" \
+    --device "$device" --trials "$trials" --family glm --boundary | tee "$out/glm_swiglu_boundary.csv"

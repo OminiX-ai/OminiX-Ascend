@@ -1285,3 +1285,24 @@ extern "C" __global__ __aicore__ void glm53_fill_dense_sparse_indices(
         PipeBarrier<PIPE_ALL>();
     }
 }
+
+#include "../../ascend_kernels/routed_swiglu.h"
+extern "C" __global__ __aicore__ void glm53_routed_swiglu_f16(
+    GM_ADDR src, GM_ADDR counts, GM_ADDR dst, int64_t capacity, int64_t experts) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_moe::routed_swiglu<half, 2048, false>(src, counts, dst, capacity, experts);
+}
+
+#include "../../ascend_kernels/moe_dispatch.h"
+extern "C" __global__ __aicore__ void glm53_expand_small_f16(
+    GM_ADDR src, GM_ADDR ids, GM_ADDR expanded, GM_ADDR row_idx, GM_ADDR group_counts,
+    GM_ADDR masked, int64_t rows, int64_t first, int64_t last) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (ids) {
+        ominix_moe::expand<12288, 8, false, true>(
+            src, ids, expanded, row_idx, group_counts, nullptr, rows, first, last);
+    } else {
+        ominix_moe::expand<12288, 8, true, true>(
+            src, nullptr, expanded, row_idx, group_counts, masked, rows, first, last);
+    }
+}

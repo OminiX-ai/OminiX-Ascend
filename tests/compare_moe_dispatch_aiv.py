@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare short W4A16 unpack and expansion to ACLNN routing on identical packets."""
+"""Compare short DeepSeek and GLM W4A16 expansion to ACLNN routing on identical packets."""
 import argparse
 import ctypes as c
 from pathlib import Path
@@ -81,11 +81,12 @@ def launch(dev, fn, blocks, values):
              c.byref(args), c.c_size_t(c.sizeof(args)), None, 0)
 
 
-def case(dev, unpack, route, rows, first, local, mode, trials):
-    k, h, experts = 6, 5120, 384
+def case(dev, unpack, route, rows, first, local, mode, trials, variant):
+    glm, direct = variant != 'deepseek', variant == 'glm-direct'
+    k, h, experts, dtype = (8, 6144, 256, 1) if glm else (6, 5120, 384, 27)
     pairs, last = rows * k, first + local
     rng = np.random.default_rng(4213 + rows + first)
-    pack = rng.integers(0, 256, size=(rows, 10304), dtype=np.uint8)
+    pack = rng.integers(0, 256, size=(rows, h * 2 + 64), dtype=np.uint8)
     ids = rng.integers(0, experts, size=(rows, k), dtype=np.int32)
     if mode == 'empty':
         ids.fill(last % experts)
@@ -94,7 +95,7 @@ def case(dev, unpack, route, rows, first, local, mode, trials):
     if mode == 'same':
         ids.fill(first)
     if mode == 'edges':
-        ids[:] = [first, last - 1, (first + experts - 1) % experts, last % experts, first + 1, last - 2]
+        ids[:] = [first, last - 1, (first + experts - 1) % experts, last % experts, first + 1, last - 2] + ([first, last - 1] if glm else [])
     weights = rng.uniform(0.01, 0.5, size=ids.shape).astype('f')
     meta = pack.view('i')[:, h // 2:]
     meta[:, :k] = ids
@@ -106,33 +107,50 @@ def case(dev, unpack, route, rows, first, local, mode, trials):
     idx_ref = np.full(pairs, -1, dtype='i')
     idx_ref[slots] = np.arange(active)
     counts = np.bincount(ids[valid] - first, minlength=local).astype('q')
-    expected = [pack[slots // k, :h * 2].flatten(), idx_ref.view('B'), counts.view('B'),
-                bf16(np.where(valid, weights, 0.)).view('B').flatten()]
+    expected = [pack[slots // k, :h * 2].flatten(), idx_ref.view('B'), counts.view('B')]
+    if not direct:
+        masked = np.where(valid, weights, 0.)
+        rounded = masked.astype('e') if glm else bf16(masked)
+        expected.append(rounded.view('B').flatten())
     expected = np.concatenate(expected)
     with Buffers(dev) as mem:
         ref = Ref(dev, mem)
-        src = mem.input(pack)
-        inp, _ = mem.output(rows * h * 2, 0)
-        ids_ptr, _ = mem.output(pairs * 4, 0)
+        if direct:
+            inp = mem.input(pack[:, :h * 2])
+            ids_ptr = mem.input(ids)
+        else:
+            src = mem.input(pack)
+            inp, _ = mem.output(rows * h * 2, 0)
+            ids_ptr, _ = mem.output(pairs * 4, 0)
         scale, _ = mem.output(pairs * 4, 0)
         ops, readers, graphs = [], [], []
         for side in (0, 1):
             out = [mem.output(size, side) for size in [pairs * h * 2, pairs * 4, local * 8, pairs * 2]]
             px, pi, pc, pw = [a for a, _ in out]
+            if direct:
+                out.pop()
             if side == 0:
                 t = ref.tensor
                 i = c.c_int64
-                # ACL_BF16 = 27, ACL_INT32 = 3, ACL_INT64 = 9, ACL_FLOAT = 0.
-                args = [t(inp, 27, (rows, h)), t(ids_ptr, 3, (rows, k)), None, None,
+                # ACL_FLOAT16 = 1, ACL_BF16 = 27, ACL_INT32 = 3, ACL_INT64 = 9, ACL_FLOAT = 0.
+                args = [t(inp, dtype, (rows, h)), t(ids_ptr, 3, (rows, k)), None, None,
                         i(pairs), i(0), i(experts), i(0), i(1), True, i(-1), ref.array(first, last), i(0),
-                        t(px, 27, (pairs, h)), t(pi, 3, (pairs,)), t(pc, 9, (local,)), t(scale, 0, (pairs,))]
+                        t(px, dtype, (pairs, h)), t(pi, 3, (pairs,)), t(pc, 9, (local,)), t(scale, 0, (pairs,))]
 
                 def run():
-                    launch(dev, unpack, rows, [src, inp, ids_ptr, pw, rows, first, last])
+                    if not direct:
+                        flag = first | (1 << 32) if glm else first
+                        launch(dev, unpack, rows, [src, inp, ids_ptr, pw, rows, flag, last])
                     ref.route(*args)
             else:
                 def run():
-                    launch(dev, route, rows + 1, [src, px, pi, pc, pw, rows, first, last])
+                    if direct:
+                        args_in = [inp, ids_ptr, px, pi, pc, 0]
+                    elif glm:
+                        args_in = [src, 0, px, pi, pc, pw]
+                    else:
+                        args_in = [src, px, pi, pc, pw]
+                    launch(dev, route, rows + 1, args_in + [rows, first, last])
 
             run()
             dev.sync()
@@ -153,7 +171,7 @@ def case(dev, unpack, route, rows, first, local, mode, trials):
             def validate(data):
                 np.testing.assert_array_equal(data, expected)
 
-            measure(f'dsv41_unpack_route_small_bf16,{rows},{first},{local},{mode}',
+            measure(f'{variant},{rows},{first},{local},{mode}',
                     ops, readers, 128, trials, validate)
         finally:
             for graph in graphs:
@@ -167,16 +185,31 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
+    parser.add_argument('--family', choices=['all', 'deepseek', 'glm-direct', 'glm-packed'], default='all')
     args = parser.parse_args()
+    if args.trials < 1:
+        parser.error('expected a positive trial count')
     print('kernel,rows,first,local,mode,bytes,differences,trials,launches,base_us,new_us,speedup')
     with Device(args.device) as dev:
-        name = 'dsv41_aiv_kernels.elf'
-        unpack = dev.function(dev.load(args.baseline / name), 'dsv41_fused_unpack_mask_bf16_384')
-        route = dev.function(dev.load(args.candidate / name), 'dsv41_unpack_route_small_bf16')
-        for rows in range(1, 9):
-            for first, local in [(0, 48), (144, 48), (336, 48), (216, 24)]:
-                for mode in ('random', 'empty', 'edges', 'full', 'same'):
-                    case(dev, unpack, route, rows, first, local, mode, args.trials)
+        for variant in ('deepseek', 'glm-direct', 'glm-packed'):
+            if args.family not in ('all', variant):
+                continue
+            if variant == 'deepseek':
+                name = 'dsv41_aiv_kernels.elf'
+                unpack_name = 'dsv41_fused_unpack_mask_bf16_384'
+                new_name = 'dsv41_unpack_route_small_bf16'
+                ranks = [(0, 48), (144, 48), (336, 48), (216, 24)]
+            else:
+                name = 'glm53_aiv_kernels.elf'
+                unpack_name = 'glm53_fused_unpack_mask_ep8_bf16'
+                new_name = 'glm53_expand_small_f16'
+                ranks = [(0, 32), (96, 32), (224, 32), (144, 16)]
+            unpack = dev.function(dev.load(args.baseline / name), unpack_name)
+            route = dev.function(dev.load(args.candidate / name), new_name)
+            for rows in range(1, 9):
+                for first, local in ranks:
+                    for mode in ('random', 'empty', 'edges', 'full', 'same'):
+                        case(dev, unpack, route, rows, first, local, mode, args.trials, variant)
 
 
 if __name__ == '__main__':

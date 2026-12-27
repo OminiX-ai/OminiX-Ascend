@@ -3940,7 +3940,7 @@ where
             )?;
 
             let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+            ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
 
             let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
             ops::grouped_matmul_w4a16_v5(
@@ -5904,7 +5904,7 @@ fn tbo_mb_moe_compute(
             )?;
 
             let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-            ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
+            ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
 
             let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
             ops::grouped_matmul_w4a16_v5(

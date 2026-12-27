@@ -191,6 +191,7 @@ pub struct CustomAivKernels {
     pub fn_rms_norm_bf16_i8: AclrtFuncHandle,
     pub fn_engram_gate: AclrtFuncHandle,
     pub fn_mhc_collapse: AclrtFuncHandle,
+    pub fn_routed_swiglu: AclrtFuncHandle,
     pub fn_clipped_swiglu_quant_i8: AclrtFuncHandle,
     pub fn_qli_prep: AclrtFuncHandle,
     pub fn_c2_pool_norm: AclrtFuncHandle,
@@ -248,6 +249,7 @@ impl CustomAivKernels {
             fn_rms_norm_bf16_i8: get_fn("dsv41_fused_rms_norm_bf16_i8")?,
             fn_engram_gate: get_fn("dsv41_fused_engram_gate")?,
             fn_mhc_collapse: get_fn("dsv41_fused_mhc_collapse")?,
+            fn_routed_swiglu: get_fn("dsv41_routed_swiglu_bf16")?,
             fn_clipped_swiglu_quant_i8: get_fn("dsv41_fused_clipped_swiglu_quant_i8")?,
             fn_qli_prep: get_fn("dsv41_fused_qli_prep")?,
             fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
@@ -2097,6 +2099,57 @@ pub mod ops {
         check_aclnn(
             unsafe { aclnnRmsNormDynamicQuant(ws, len, exec, ctx.stream) },
             "aclnnRmsNormDynamicQuant",
+        )
+    }
+
+    /// Only the compact prefix described by the grouped matmul's INT64 counts
+    /// is valid. Both matmuls must use these same per-expert counts (type 1).
+    pub(crate) fn dsv41_routed_swiglu_bf16(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        counts: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        let rows = x.shape[0];
+        let experts = counts.shape[0];
+        if !(1..=16_777_216).contains(&rows)
+            || !(1..=64).contains(&experts)
+            || experts % 4 != 0
+            || x.shape[1] != 4608
+        {
+            return clipped_swiglu(ctx, x, 10.0, out);
+        }
+        debug_assert!(x.dtype == DType::BF16 && out.dtype == DType::BF16);
+        debug_assert!(counts.dtype == DType::I64 && out.shape == [rows, 2304]);
+        #[repr(C)]
+        struct Args {
+            src: *mut c_void,
+            counts: *mut c_void,
+            dst: *mut c_void,
+            capacity: i64,
+            experts: i64,
+        }
+        let mut args = Args {
+            src: x.buf.ptr,
+            counts: counts.buf.ptr,
+            dst: out.buf.ptr,
+            capacity: rows,
+            experts,
+        };
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_routed_swiglu,
+                    (rows as u32).min(48),
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_routed_swiglu_bf16)",
         )
     }
 
@@ -4523,7 +4576,7 @@ pub mod ops {
 
     /// Directly expand up to eight BF16 EP rows for GroupedMatmulV5.
     #[allow(clippy::too_many_arguments)]
-    pub fn dsv41_unpack_route_small_bf16(
+    pub(crate) fn dsv41_unpack_route_small_bf16(
         ctx: &DeviceCtx,
         packets: &Tensor,
         expanded: &mut Tensor,
@@ -4535,6 +4588,11 @@ pub mod ops {
     ) -> Result<()> {
         let rows = packets.shape[0];
         debug_assert!((1..=8).contains(&rows) && (1..=64).contains(&(last - first)));
+        debug_assert!(packets.shape[1] == 10304 && packets.dtype == DType::I8);
+        debug_assert!(expanded.shape == [rows * 6, 5120] && expanded.dtype == DType::BF16);
+        debug_assert!(indices.shape == [rows * 6] && indices.dtype == DType::I32);
+        debug_assert!(masked.shape == [rows, 6] && masked.dtype == DType::BF16);
+        debug_assert!(counts.shape == [last - first] && counts.dtype == DType::I64);
         #[repr(C)]
         struct Args {
             packets: *mut c_void,

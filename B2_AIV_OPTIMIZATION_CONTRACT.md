@@ -12,6 +12,8 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 444 router and exchange cases, 268 private Mistral cases, 45 greedy readout cases, 81 visual cases, 75 H3 attention cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all eleven native operator suites passed on each chip type. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. The baseline and optimized text-only Mistral runs on B1 agreed on 89,300,992 bytes of block values and logits with host-staged experts. The first short expert path passed 160 additional dispatch cases on both chips, followed by a 22-shape full-graph test on B2. Ten same-process Qwen Image requests matched fresh runs at equal parallelism.
 
+Each decoder suite now covers 1,635 cases on each chip type. The GLM engine ran both parallel modes with 11 text layers from a local compatible fixture. An initial DP2 repeat stalled after prefill. The retry and four further DP2 runs completed with exact outputs.
+
 ## 4. Architecture target
 
 ```text
@@ -52,10 +54,12 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Check text-only Mistral with the real checkpoint, including resident expert timings.
    - [x] Measure small DeepSeek expert batches and verify placement against the original operator.
    - [x] Check changing Qwen Image inputs in a single process.
-   - [ ] Check compact grouped activations against the DeepSeek and GLM production operators.
-   - [ ] Check direct and packet-based GLM expansion and the full GLM engine using a local prefix fixture.
+   - [x] Check compact grouped activations against the DeepSeek and GLM production operators.
+   - [x] Check direct and packet-based GLM expansion and the full GLM engine using a local prefix fixture.
    - [ ] Recheck DeepSeek short-batch regressions and tune selection by shape.
    - [ ] Check the active RAM block plan on nodes with unequal free memory.
+   - [ ] Benchmark weighted expert output restoration and padded dispatch on both chip types.
+   - [ ] Verify image weight conversion on both checkpoints and on nonzero device groups.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -113,6 +117,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Keep full HCCL counts and skip the extra sequence rows only in the W4A16 branch with one row per rank and matching TP/EP groups. Check compact expansion with an independent stable sort and ACLNN inverse positions. Median single-token graph latency at context 64 fell from 30.20 to 26.05 ms. Six and eight sequences were slower and need a follow-up comparison. The 528 timing groups include 8 replays each. Compare greedy choices and top-three log-probability bits separately before timing.
 - 2026-12-27. Use the same SP size for the Qwen Image cache check. A four-rank comparison gave different bytes from an eight-rank run. Ten requests at SP8, including a width and height swap and same-length prompt changes, matched five fresh SP8 inputs exactly in both latents and PNGs.
 
+- 2026-12-27. Use the INT64 expert counts of both W4A16 grouped matmuls to skip uninitialized capacity. Keep GLM's shared activation below 144 rows based on the 32 boundary measurements. Verify all 59 activation cases per chip against the operator actually used by the model.
+- 2026-12-27. Compare the GLM direct and packed paths against ACLNN and an independent stable sort. The 480 dispatch cases including DeepSeek improved on both chips. The GLM fixture used an INT4 conversion of a local GLM-5.4-FP8 prefix with eight routed layers. No GLM-5.3 checkpoint or model-quality result is implied. A scratch DP2 graph stalled on all ranks after context 512, before the final two measurements. Retain this as an unresolved reliability observation and exclude the incomplete run from timing.
+- 2026-12-27. Compare the real DeepSeek 40-layer graph over 880 groups. The one-token median at context 64 was 30.16 ms originally and 26.51 ms with dispatch and compact activation. Paired results at six and eight independent sequences were 0.992× and 0.968×. Test output restoration before fixing the final shape limits.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -132,6 +140,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Router and greedy tests use `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py`, `tests/compare_mistral_{aiv,logits}.py`. Results are in `router.csv`, `mistral*.csv`.
 - Small expert tests run in `tests/compare_moe_dispatch_aiv.py`. See `deepseek_dispatch.csv`, `910b2/deepseek_dispatch_graph.csv` and `910b2/image_layout.csv` for this round.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
+- Shared expansion and grouped activations live in `ascend_kernels/{moe_dispatch,routed_swiglu}.h`. See `moe_dispatch.csv`, `routed_swiglu.csv`, `glm_swiglu_boundary.csv`, `910b1/glm_fixture.csv` and `910b2/deepseek_activation_graph.csv`.
 
 ## 11. Session boot checklist
 

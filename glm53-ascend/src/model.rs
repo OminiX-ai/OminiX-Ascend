@@ -958,10 +958,18 @@ fn run_layer_ffn_and_exit(
                     let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
                     let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
                     let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
-                    ops::moe_init_routing_v3(
-                        ctx, &x_ffn, &topk_ids, None, m_act, e_total, 1, -1,
-                        [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx, &mut group_list, None,
-                    )?;
+                    if (1..=8).contains(&t) && e_local <= 64 && h == 6144 && k_top == 8 {
+                        ops::glm53_expand_small_f16(
+                            ctx, &x_ffn, Some(&topk_ids), &mut exp_x, &mut exp_row_idx,
+                            &mut group_list, &mut masked_w, first_exp,
+                        )?;
+                    } else {
+                        ops::moe_init_routing_v3(
+                            ctx, &x_ffn, &topk_ids, None, m_act, e_total, 1, -1,
+                            [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx,
+                            &mut group_list, None,
+                        )?;
+                    }
                     if let (Some(ts), Some(p)) = (t_rt, prof.as_deref_mut()) {
                         ctx.sync()?;
                         p.moe_router_ms += ts.elapsed().as_secs_f64() * 1e3;
@@ -996,7 +1004,7 @@ fn run_layer_ffn_and_exit(
 
                     let t_sw = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut sw_out = ctx.arena_alloc(&[m_act, inter_moe], DType::F16)?;
-                    ops::glm53_fused_swiglu(ctx, &gmm1_out, Some(&mut sw_out), None)?;
+                    ops::glm53_routed_swiglu_f16(ctx, &gmm1_out, &group_list, &mut sw_out)?;
                     if let (Some(ts), Some(p)) = (t_sw, prof.as_deref_mut()) {
                         ctx.sync()?;
                         p.moe_swiglu_ms += ts.elapsed().as_secs_f64() * 1e3;
@@ -1059,26 +1067,35 @@ fn run_layer_ffn_and_exit(
                     let pack_ep = ctx.arena_alloc(&[t_ep, 12352], DType::I8)?;
                     ep_comm.all_gather(pack_local.buf.ptr, pack_ep.buf.ptr, (t_sp * 12352) as u64, DType::I8, ctx.stream)?;
 
-                    let mut x_ep = ctx.arena_alloc(&[t_ep, h], DType::F16)?;
-                    let mut ids_ep = ctx.arena_alloc(&[t_ep, k_top], DType::I32)?;
-                    let mut mw_ep = ctx.arena_alloc(&[t_ep, k_top], DType::F16)?;
-                    ops::glm53_fused_unpack_mask_ep8_bf16(ctx, &pack_ep, &mut x_ep, &mut ids_ep, &mut mw_ep, first_exp, last_exp)?;
-
                     let m_act = t_ep * k_top;
+                    let mut mw_ep = ctx.arena_alloc(&[t_ep, k_top], DType::F16)?;
                     let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
                     let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
                     let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
-                    ops::moe_init_routing_v3(
-                        ctx, &x_ep, &ids_ep, None, m_act, e_total, 1, -1,
-                        [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx, &mut group_list, None,
-                    )?;
+                    if (1..=8).contains(&t_ep) && e_local <= 64 && h == 6144 && k_top == 8 {
+                        ops::glm53_expand_small_f16(
+                            ctx, &pack_ep, None, &mut exp_x, &mut exp_row_idx,
+                            &mut group_list, &mut mw_ep, first_exp,
+                        )?;
+                    } else {
+                        let mut x_ep = ctx.arena_alloc(&[t_ep, h], DType::F16)?;
+                        let mut ids_ep = ctx.arena_alloc(&[t_ep, k_top], DType::I32)?;
+                        ops::glm53_fused_unpack_mask_ep8_bf16(
+                            ctx, &pack_ep, &mut x_ep, &mut ids_ep, &mut mw_ep, first_exp, last_exp,
+                        )?;
+                        ops::moe_init_routing_v3(
+                            ctx, &x_ep, &ids_ep, None, m_act, e_total, 1, -1,
+                            [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx,
+                            &mut group_list, None,
+                        )?;
+                    }
 
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
                     ops::grouped_matmul_w4a16_v5(
                         ctx, &exp_x, moe.routed.w13_packed.to_acl()?, &moe.routed.w13_scale, None, &group_list, 1, None, &mut gmm1_out,
                     )?;
                     let mut sw_out = ctx.arena_alloc(&[m_act, inter_moe], DType::F16)?;
-                    ops::glm53_fused_swiglu(ctx, &gmm1_out, Some(&mut sw_out), None)?;
+                    ops::glm53_routed_swiglu_f16(ctx, &gmm1_out, &group_list, &mut sw_out)?;
                     let mut gmm2_out = ctx.arena_alloc(&[m_act, h], DType::F16)?;
                     ops::grouped_matmul_w4a16_v5(
                         ctx, &sw_out, moe.routed.w2_packed.to_acl()?, &moe.routed.w2_scale, None, &group_list, 1, None, &mut gmm2_out,
