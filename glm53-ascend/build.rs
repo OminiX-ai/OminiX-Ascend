@@ -33,6 +33,7 @@ fn build_ascendc_kernels(cann_home: &str) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let kernel_src = manifest_dir.join("kernels/glm53_aiv_kernels.cpp");
     println!("cargo:rerun-if-changed={}", kernel_src.display());
+    println!("cargo:rerun-if-changed=../ascend_kernels/qli_q_prep.h");
 
     let obj_path = out_dir.join("glm53_aiv_kernels.o");
     let elf_path = out_dir.join("glm53_aiv_kernels.elf");

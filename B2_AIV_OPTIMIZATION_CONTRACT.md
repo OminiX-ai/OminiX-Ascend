@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Both chip types passed 28 shared reference checks, 155 shared comparisons, 24 private query cases and 72 private visual cases. The Mistral end-to-end fixture passed on eight B2s. All 113 workspace tests passed on aarch64. Private kernel tuning and model benchmarks are in progress.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Both chip types passed 28 shared reference checks, 155 shared comparisons, 183 DeepSeek and GLM cases and 75 private visual cases. The Mistral end-to-end fixture passed on eight B2s. All 113 workspace tests passed on aarch64. Private kernel tuning and model benchmarks are in progress.
 
 ## 4. Architecture target
 
@@ -41,7 +41,10 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Compare all five Mistral fixture suites on a baseline and candidate with private weights.
    - [x] Verify the shared candidate against baseline on both chip types, including the full 28-kernel suite.
    - [x] Match the generated C header and Rust prebuilt ELF with independent B1 and B2 builds.
-   - [ ] Verify the private C++ and Rust kernels and run available engine tests.
+   - [x] Compare the private DeepSeek and GLM kernels, including grouped rotary embedding, Engram, residuals and argmax tails. Run the model operator binaries and DeepSeek golden checks.
+   - [ ] Check the private image and H3 kernels, non-aligned VAE sizes and media outputs.
+   - [ ] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
+   - [ ] Check Mistral private kernels and repeat available engine tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
 
 ## 6. Acceptance criteria
@@ -67,6 +70,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Use the synchronized identity-modulation path as a reference for narrow `NO_ADALN` cases. The original can read before normalization weight multiplication finishes. Separate all independent oracle cases from timed comparisons.
 - 2026-12-27. Keep both C and Rust block-count choices with the shared ELF in `80bbfe0`. The isolated test script compares the prebuilt Rust ELF with the generated C header in both versions and checks the original 28 operators.
 - 2026-12-27. Run stock and optimized DeepSeek releases with the same 1214 weights and a short-context allocation alongside existing services. Check exact tokens and log probabilities in addition to the CLI's own golden checks.
+- 2026-12-27. Verify 529,789,062 output bytes per chip across 183 private DeepSeek and GLM cases. Use host results for 22 argmax cases with missing stock writes. Keep individual timing regressions visible. The B2 DeepSeek six-case run averaged 100.8 tokens/s against 104.8 in the reverse-order baseline, with the same token and log-probability digest. Investigate with fixed-work graph replays.
+- 2026-12-27. Keep only the supported exact FP64 accumulation order for the H3 CPU projections. Compare all generated files after removing redundant final state replication.
+- 2026-12-27. Require a synchronized reference for the original TTS multi-tile flash decoder. Compare large batches with smaller calls that keep processed rows in local memory.
 
 ## 9. Parallelism playbook
 
@@ -77,6 +83,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Shared C and Rust dispatch, Ascend C kernels, tests and generated artifacts are in the sibling repository `../ominix-aiv-kernels`. See `scripts/compare_aiv.sh` and `benchmarks/910b/` there.
 - Native models call these through `*/src/cann`, `qwen_common/ascend_kernels`, `qwen_image21` and `minimax_h3`.
 - Mistral history uses `mistral5-ascend/src/model.rs`, `src/cann/mod.rs`, `src/bin/kernel_smoke.rs`. The full fixture lives in `src/bin/e2e_smoke.rs`.
+- Shared query preparation lives in `ascend_kernels/qli_q_prep.h`. Run `tests/compare_decoder_aiv.sh BASELINE DEVICE TRIALS` after sourcing CANN with NumPy installed. Raw paired timings are under `docs/benchmarks/910b/910b{1,2}`.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist

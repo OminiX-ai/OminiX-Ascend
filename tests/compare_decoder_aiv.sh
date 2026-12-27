@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Rebuild model-local Ascend C objects with the Cargo flags, outside both trees.
+# Usage: tests/compare_decoder_aiv.sh /path/to/baseline-source [device] [trials]
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+candidate=$(dirname -- "$here")
+baseline=$(cd -- "${1:?provide the baseline OminiX-Ascend checkout}" && pwd)
+device=${2:-0}
+trials=${3:-15}
+cann=${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:?source CANN set_env.sh first}}/aarch64-linux
+out=$(mktemp -d "${TMPDIR:-/tmp}/decoder-aiv.XXXXXXXX")
+printf 'Saving builds and timings under %s\n' "$out"
+export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+includes=()
+while IFS= read -r dir; do
+    includes+=(-isystem "$dir")
+done < <(g++ -E -x c++ - -v </dev/null 2>&1 | awk '
+    /#include <...> search starts here:/ { inside=1; next }
+    /End of search list\./ { exit }
+    inside { sub(/^[[:space:]]+/, ""); print }')
+build_kernel() {
+    local src=$1 stem=$2
+    "$cann/bin/ccec" --cce-aicore-only --cce-aicore-arch=dav-c220-vec \
+        -O2 -x cce -std=c++17 -I"$cann/asc" -I"$cann/asc/include" \
+        -I"$cann/ascendc/include/basic_api" -I"$cann/ascendc/include/basic_api/interface" \
+        -I"$cann/ascendc/include/basic_api/impl" -I"$cann/ascendc/include/basic_api/impl/utils" \
+        -I"$cann/include" "${includes[@]}" -c "$src" -o "$stem.o"
+    "$cann/bin/ld.lld" -m aicorelinux -Ttext=0 "$stem.o" -static -o "$stem.elf"
+    sha256sum "$stem.elf"
+}
+for side in baseline candidate; do
+    tree=${!side}
+    mkdir "$out/$side"
+    build_kernel "$tree/deepseek-v41-ascend/kernels/dsv41_aiv_kernels.cpp" "$out/$side/dsv41_aiv_kernels"
+    build_kernel "$tree/glm53-ascend/kernels/glm53_aiv_kernels.cpp" "$out/$side/glm53_aiv_kernels"
+done
+for case_name in qli rope mhc argmax; do
+    python3 -u "$here/compare_${case_name}_aiv.py" "$out/baseline" "$out/candidate" \
+        --device "$device" --trials "$trials" | tee "$out/$case_name.csv"
+done
