@@ -1,4 +1,5 @@
 #include <thread>
+#include "../qwen_common/qwen_gguf_reader.h"
 #include "speech_tokenizer_decoder_cann.h"
 #include "../qwen_common/ascend_kernels/qwen_aiv_runtime.h"
 #include "../qwen_common/qwen_cann_nz_ops.h"
@@ -156,11 +157,9 @@ bool SpeechTokenizerDecoderCann::load(const std::string &gguf_path, int device_i
     }
     if (g_cann.aclrtCreateStream(&stream_) != ACL_SUCCESS) return false;
 
-    ggml_context *ctx = nullptr;
-    gguf_init_params params{};
-    params.no_alloc = false;
-    params.ctx = &ctx;
-    gguf_context *gg = gguf_init_from_file(gguf_path.c_str(), params);
+    qwen_cann::GgufReader weights(gguf_path);
+    auto *ctx = weights.tensors();
+    auto *gg = weights.metadata();
     if (!gg || !ctx) {
         fprintf(stderr, "[voc_cann] failed to open %s\n", gguf_path.c_str());
         return false;
@@ -330,8 +329,7 @@ bool SpeechTokenizerDecoderCann::load(const std::string &gguf_path, int device_i
                load_upload("decoder.6.conv.weight", voc_final_w_) &&
                load_upload("decoder.6.conv.bias",   voc_final_b_);
 
-    gguf_free(gg);
-    ggml_free(ctx);
+    weights.reset();
 
     if (!ok) {
         release_all_();

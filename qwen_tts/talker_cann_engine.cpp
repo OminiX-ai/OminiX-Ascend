@@ -13,6 +13,7 @@
 // path that sounds right at 12 fps today).
 // ============================================================================
 
+#include "../qwen_common/qwen_gguf_reader.h"
 #include "talker_cann_engine.h"
 #include "cp_cann_symbols.h"
 #include "talker.h"
@@ -189,7 +190,7 @@ std::vector<float> load_gguf_tensor_f32(ggml_context *ggml_ctx,
         std::memcpy(out.data(), t->data, n * sizeof(float));
     } else if (t->type == GGML_TYPE_F16) {
         const ggml_fp16_t *src = (const ggml_fp16_t *)t->data;
-        for (size_t i = 0; i < n; ++i) out[i] = ggml_fp16_to_fp32(src[i]);
+        ggml_fp16_to_fp32_row(src, out.data(), n);
     } else {
         // Quantized block formats (Q8_0, Q4_K, ...). Use ggml's type traits
         // dequantizer — same code llama.cpp's CPU backend uses, so the
@@ -919,12 +920,9 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
     rope_theta_ = cfg.rope_theta;
     rope_speed_factor_ = 1.0f;
 
-    // Open GGUF via ggml's standard path.
-    ggml_context *ggml_ctx = nullptr;
-    gguf_init_params params;
-    params.no_alloc = false;
-    params.ctx      = &ggml_ctx;
-    gguf_context *gguf_ctx = gguf_init_from_file(gguf_path.c_str(), params);
+    qwen_cann::GgufReader weights(gguf_path);
+    auto *ggml_ctx = weights.tensors();
+    auto *gguf_ctx = weights.metadata();
     if (!gguf_ctx || !ggml_ctx) {
         fprintf(stderr, "[talker_cann] failed to load GGUF: %s\n",
                 gguf_path.c_str());
@@ -1006,8 +1004,6 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
                 fprintf(stderr, "[talker_cann] FATAL: mrope_temporal_section "
                         "%d exceeds head_dim/2 (%d)\n",
                         mrope_temporal_section_, head_dim_ / 2);
-                gguf_free(gguf_ctx);
-                ggml_free(ggml_ctx);
                 return false;
             }
             // Emit a one-shot diagnostic so anyone who adds a non-zero h/w
@@ -1236,10 +1232,7 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
     } // end legacy weight load branch
 
     // GGUF no longer needed after we've pulled everything.
-    gguf_free(gguf_ctx);
-    ggml_free(ggml_ctx);
-    gguf_ctx = nullptr;
-    ggml_ctx = nullptr;
+    weights.reset();
 
     // ---- Per-forward working buffers (single-token path: F16) ----
     {
@@ -1575,8 +1568,6 @@ bool TalkerCannEngine::init_from_gguf(const std::string &gguf_path,
     return true;
 
 fail:
-    if (gguf_ctx) gguf_free(gguf_ctx);
-    if (ggml_ctx) ggml_free(ggml_ctx);
     fprintf(stderr, "[talker_cann] init_from_gguf failed\n");
     return false;
 }

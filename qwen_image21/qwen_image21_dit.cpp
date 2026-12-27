@@ -122,7 +122,7 @@ void QwenImage21DiT::release() {
 bool QwenImage21DiT::init(const std::string &model_dir, bool baseline_mode,
                           aclrtStream stream, void *&ws, size_t &ws_cap,
                           int dev_id, int tp_rank, int tp_world, HcclComm hccl_comm,
-                          int sp_rank, int sp_world) {
+                          int sp_rank, int sp_world, WeightLoadBarrier *load_barrier) {
     release();
     baseline_ = baseline_mode;
     dev_id_ = dev_id;
@@ -153,21 +153,20 @@ bool QwenImage21DiT::init(const std::string &model_dir, bool baseline_mode,
     const bool sp_bcast = (sp_world_ > 1 && hccl_comm_ != nullptr && !baseline_);
     const bool is_loader = (!sp_bcast || sp_rank_ == 0);
     SafetensorsDir st;
-    if (is_loader) {
-        if (!st.open_dir(model_dir + "/transformer")) return false;
-    }
+    if (!st.open_dir(model_dir + "/transformer")) return false;
 
-    auto bcast_dev = [&](void *&ptr, uint64_t count, HcclDataType dt, size_t elem_sz) -> bool {
+    auto bcast_dev = [&](void *&ptr, uint64_t count, HcclDataType dt, size_t elem_sz, int root = 0) -> bool {
         if (!sp_bcast) return true;
-        if (sp_rank_ > 0) {
+        if (sp_rank_ != root) {
             if (g_cann.aclrtMalloc(&ptr, static_cast<size_t>(count) * elem_sz, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
                 return false;
             }
         }
-        return HcclBroadcast(ptr, count, dt, 0, hccl_comm_, stream_) == HCCL_SUCCESS;
+        if (load_barrier && !load_barrier->arrive()) return false;
+        return HcclBroadcast(ptr, count, dt, root, hccl_comm_, stream_) == HCCL_SUCCESS;
     };
 
-    auto bcast_w8a8_nz = [&](int64_t K, int64_t N, qwen_cann::W8A8Weight &w) -> bool {
+    auto bcast_w8a8_nz = [&](int64_t K, int64_t N, qwen_cann::W8A8Weight &w, int root) -> bool {
         if (!sp_bcast) return true;
         const int64_t n_pad = (N + 15) & ~15LL;
         size_t nz_bytes = static_cast<size_t>(K) * static_cast<size_t>(N);
@@ -192,7 +191,7 @@ bool QwenImage21DiT::init(const std::string &model_dir, bool baseline_mode,
             nz_bytes = static_cast<size_t>(total_elems);
         }
 
-        if (sp_rank_ > 0) {
+        if (sp_rank_ != root) {
             w.release();
             w.K = K;
             w.N = N;
@@ -222,8 +221,12 @@ bool QwenImage21DiT::init(const std::string &model_dir, bool baseline_mode,
         }
         if (dst_shape) std::free(dst_shape);
 
-        if (HcclBroadcast(w.w_dev, static_cast<uint64_t>(nz_bytes), HCCL_DATA_TYPE_INT8, 0, hccl_comm_, stream_) != HCCL_SUCCESS ||
-            HcclBroadcast(w.scale_dev, static_cast<uint64_t>(n_pad), HCCL_DATA_TYPE_FP32, 0, hccl_comm_, stream_) != HCCL_SUCCESS) {
+        // A failed NZ cast falls back to ND locally. Broadcasting such a
+        // buffer to a rank with NZ descriptors would silently change values.
+        if (w.is_nz != use_nz || !w.w_dev || !w.scale_dev) return false;
+        if (load_barrier && !load_barrier->arrive()) return false;
+        if (HcclBroadcast(w.w_dev, static_cast<uint64_t>(nz_bytes), HCCL_DATA_TYPE_INT8, root, hccl_comm_, stream_) != HCCL_SUCCESS ||
+            HcclBroadcast(w.scale_dev, static_cast<uint64_t>(n_pad), HCCL_DATA_TYPE_FP32, root, hccl_comm_, stream_) != HCCL_SUCCESS) {
             return false;
         }
         return true;
@@ -279,36 +282,47 @@ bool QwenImage21DiT::init(const std::string &model_dir, bool baseline_mode,
         }
     } else {
         opt_layers_.resize(N_LAYERS_);
-        for (int il = 0; il < N_LAYERS_; ++il) {
+        auto load_layer = [&](int il) {
             auto &L = opt_layers_[il];
             std::string p = "transformer_blocks." + std::to_string(il) + ".";
-            if (is_loader) {
-                if (!st.upload_f32_dev(p + "attn.norm_q.weight", L.norm_q_w) ||
-                    !st.upload_f32_dev(p + "attn.norm_k.weight", L.norm_k_w) ||
-                    !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_,
-                        {p + "attn.to_q.weight", p + "attn.to_k.weight", p + "attn.to_v.weight"}, L.qkv, tp_rank_, tp_world_, 0, 1) ||
-                    !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_, {p + "attn.to_out.0.weight"}, L.o, 0, 1, tp_rank_, tp_world_) ||
-                    !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_,
-                        {p + "img_mlp.gate_layer.weight", p + "img_mlp.proj.weight"}, L.gu, tp_rank_, tp_world_, 0, 1) ||
-                    !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_, {p + "img_mlp.out.weight"}, L.dn, 0, 1, tp_rank_, tp_world_)) {
-                    fprintf(stderr, "[qimg21_dit] failed loading opt layer %d (rank %d/%d)\n", il, tp_rank_, tp_world_);
-                    return false;
-                }
+            if (!st.upload_f32_dev(p + "attn.norm_q.weight", L.norm_q_w) ||
+                !st.upload_f32_dev(p + "attn.norm_k.weight", L.norm_k_w) ||
+                !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_,
+                    {p + "attn.to_q.weight", p + "attn.to_k.weight", p + "attn.to_v.weight"}, L.qkv, tp_rank_, tp_world_, 0, 1) ||
+                !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_, {p + "attn.to_out.0.weight"}, L.o, 0, 1, tp_rank_, tp_world_) ||
+                !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_,
+                    {p + "img_mlp.gate_layer.weight", p + "img_mlp.proj.weight"}, L.gu, tp_rank_, tp_world_, 0, 1) ||
+                !st.upload_concat_w8a8_nz_slice(stream_, *ws_ptr_, *ws_cap_ptr_, {p + "img_mlp.out.weight"}, L.dn, 0, 1, tp_rank_, tp_world_)) {
+                fprintf(stderr, "[qimg21_dit] failed loading opt layer %d (rank %d/%d)\n", il, tp_rank_, tp_world_);
+                return false;
             }
-            if (sp_bcast) {
-                if (!bcast_dev(L.norm_q_w, static_cast<uint64_t>(HD_), HCCL_DATA_TYPE_FP32, sizeof(float)) ||
-                    !bcast_dev(L.norm_k_w, static_cast<uint64_t>(HD_), HCCL_DATA_TYPE_FP32, sizeof(float)) ||
-                    !bcast_w8a8_nz(D_, 3 * D_, L.qkv) ||
-                    !bcast_w8a8_nz(D_, D_,     L.o) ||
-                    !bcast_w8a8_nz(D_, 2 * INTER_, L.gu) ||
-                    !bcast_w8a8_nz(INTER_, D_, L.dn)) {
+            return true;
+        };
+
+        // SP ranks use identical full weights. Stage one distinct layer
+        // per rank in parallel, then broadcast the finished NZ matrices
+        // and scales in layer order. TP ranks still load their own shards.
+        const int group = sp_bcast ? sp_world_ : 1;
+        for (int base = 0; base < N_LAYERS_; base += group) {
+            const int owned = base + (sp_bcast ? sp_rank_ : 0);
+            if (owned < N_LAYERS_ && !load_layer(owned)) return false;
+            if (!sp_bcast) continue;
+            for (int root = 0; root < group && base + root < N_LAYERS_; ++root) {
+                const int il = base + root;
+                auto &L = opt_layers_[il];
+                if (!bcast_dev(L.norm_q_w, static_cast<uint64_t>(HD_), HCCL_DATA_TYPE_FP32, sizeof(float), root) ||
+                    !bcast_dev(L.norm_k_w, static_cast<uint64_t>(HD_), HCCL_DATA_TYPE_FP32, sizeof(float), root) ||
+                    !bcast_w8a8_nz(D_, 3 * D_, L.qkv, root) ||
+                    !bcast_w8a8_nz(D_, D_,     L.o, root) ||
+                    !bcast_w8a8_nz(D_, 2 * INTER_, L.gu, root) ||
+                    !bcast_w8a8_nz(INTER_, D_, L.dn, root)) {
                     fprintf(stderr, "[qimg21_dit] failed broadcasting opt layer %d (sp_rank %d/%d)\n", il, sp_rank_, sp_world_);
                     return false;
                 }
             }
         }
     }
-    g_cann.aclrtSynchronizeStream(stream_);
+    if (g_cann.aclrtSynchronizeStream(stream_) != ACL_SUCCESS) return false;
 
     // Allocate modulation buffers
     auto alloc = [&](void *&p, size_t sz) -> bool {

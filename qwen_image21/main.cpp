@@ -10,6 +10,7 @@
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -144,9 +145,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     aclInit(nullptr);
-    aclrtSetDevice(device_id);
+    if (aclrtSetDevice(device_id) != ACL_SUCCESS) return 1;
     aclrtStream stream = nullptr;
-    aclrtCreateStream(&stream);
+    if (aclrtCreateStream(&stream) != ACL_SUCCESS) return 1;
 
     if (!qimg21::Qimg21AivRuntime::for_device(device_id).ensure_loaded(device_id)) {
         fprintf(stderr, "[qimg21] failed loading custom AIV kernels\n");
@@ -163,6 +164,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    struct TextResources {
+        aclrtStream stream = nullptr;
+        void *ws = nullptr;
+        size_t cap = 0;
+        void release() {
+            qwen_cann::free_dev_ptr(ws);
+            if (stream) aclrtDestroyStream(stream);
+            stream = nullptr;
+        }
+        ~TextResources() { release(); }
+    } text;
     qimg21::Qwen3VLTextEncoder te;
     qimg21::QwenImage21VAE vae;
 
@@ -182,12 +194,23 @@ int main(int argc, char **argv) {
     std::vector<RankWorker> workers(n_ranks);
     workers[0].dev = device_id;
     workers[0].stream = stream;
-    qwen_cann::ensure_workspace(workers[0].ws, workers[0].ws_cap, 2048ULL << 20);
+    if (!qwen_cann::ensure_workspace(workers[0].ws, workers[0].ws_cap, 2048ULL << 20)) return 1;
     workers[0].dit = std::make_unique<qimg21::QwenImage21DiT>();
     const size_t lat_elems = static_cast<size_t>(S_img) * 64;
 
     auto t_load0 = std::chrono::high_resolution_clock::now();
-    if (!te.init(model_dir, stream, workers[0].ws, workers[0].ws_cap)) return 1;
+    // A separate stream and workspace let the text encoder load while
+    // the ranks prepare the VAE and DiT. encode_prompt synchronizes its
+    // stream before the first DiT step reads the encoded prompt.
+    std::future<bool> text_ready;
+    if (n_ranks > 1 && aclrtCreateStream(&text.stream) == ACL_SUCCESS) {
+        text_ready = std::async(std::launch::async, [&]() {
+            if (aclrtSetDevice(device_id) != ACL_SUCCESS) return false;
+            return te.init(model_dir, text.stream, text.ws, text.cap);
+        });
+    } else if (!te.init(model_dir, stream, workers[0].ws, workers[0].ws_cap)) {
+        return 1;
+    }
     if (!vae.init(model_dir, stream, workers[0].ws, workers[0].ws_cap, device_id, false)) return 1;
 
     bool init_ok = true;
@@ -198,16 +221,22 @@ int main(int argc, char **argv) {
         g_cann.aclrtMalloc(&workers[0].pred_dev,    lat_elems * sizeof(uint16_t), ACL_MEM_MALLOC_HUGE_FIRST);
     } else {
         std::vector<std::thread> ths;
+        qimg21::WeightLoadBarrier loading(n_ranks);
         std::vector<int> oks(n_ranks, 0);
         for (int r = 0; r < n_ranks; ++r) {
             ths.emplace_back([&, r]() {
-                int d = rank_devs[r];
-                g_cann.aclrtSetDevice(d);
+                struct CancelOnFailure {
+                    qimg21::WeightLoadBarrier &group;
+                    int &ok;
+                    ~CancelOnFailure() { if (!ok) group.cancel(); }
+                } guard{loading, oks[r]};
+                const int d = rank_devs[r];
+                if (g_cann.aclrtSetDevice(d) != ACL_SUCCESS) return;
                 if (!qimg21::Qimg21AivRuntime::for_device(d).ensure_loaded(d)) return;
                 if (r > 0) {
                     workers[r].dev = d;
-                    aclrtCreateStream(&workers[r].stream);
-                    qwen_cann::ensure_workspace(workers[r].ws, workers[r].ws_cap, 1024ULL << 20);
+                    if (aclrtCreateStream(&workers[r].stream) != ACL_SUCCESS) return;
+                    if (!qwen_cann::ensure_workspace(workers[r].ws, workers[r].ws_cap, 1024ULL << 20)) return;
                     workers[r].dit = std::make_unique<qimg21::QwenImage21DiT>();
                     if (vae_halo > 0) {
                         workers[r].vae = std::make_unique<qimg21::QwenImage21VAE>();
@@ -217,7 +246,7 @@ int main(int argc, char **argv) {
                 const int tp_r = (sp > 1) ? 0 : r;
                 const int sp_r = (sp > 1) ? r : 0;
                 if (!workers[r].dit->init(model_dir, false, workers[r].stream, workers[r].ws, workers[r].ws_cap,
-                                          d, tp_r, tp, rank_comms[r], sp_r, sp)) return;
+                                          d, tp_r, tp, rank_comms[r], sp_r, sp, &loading)) return;
                 g_cann.aclrtMalloc(&workers[r].lat_dev,     lat_elems * sizeof(uint16_t), ACL_MEM_MALLOC_HUGE_FIRST);
                 if (sp <= 1) {
                     g_cann.aclrtMalloc(&workers[r].lat_f32_dev, lat_elems * sizeof(float),    ACL_MEM_MALLOC_HUGE_FIRST);
@@ -230,6 +259,7 @@ int main(int argc, char **argv) {
         g_cann.aclrtSetDevice(device_id);
         for (int ok : oks) if (!ok) init_ok = false;
     }
+    if (text_ready.valid() && !text_ready.get()) return 1;
     if (!init_ok) return 1;
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t_load0).count();
     fprintf(stderr, "[qimg21] all 3 models ready in %.1f ms (%s, tp=%d sp=%d)\n", load_ms, baseline ? "BASELINE" : "OPTIMIZED", tp, sp);
@@ -529,6 +559,7 @@ int main(int argc, char **argv) {
     g_cann.aclrtSetDevice(device_id);
     qwen_cann::free_dev_ptr(workers[0].ws);
     te.release(); vae.release();
+    text.release();
     for (int r = 0; r < n_ranks; ++r) if (rank_comms[r]) HcclCommDestroy(rank_comms[r]);
     aclrtDestroyStream(stream);
     aclFinalize();

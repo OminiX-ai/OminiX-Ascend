@@ -7,6 +7,7 @@
 // `aclGraph` replay + ONE 60-byte D2H!
 // ============================================================================
 
+#include "../qwen_common/qwen_speech_weights.h"
 #include "cp_cann_engine.h"
 #include "cp_cann_symbols.h"
 #include "../qwen_common/ascend_kernels/qwen_aiv_runtime.h"
@@ -72,9 +73,8 @@ bool CpCannEngine::init_v2_w8a8_nz_(const CpWeightsF32 &cp_f32) {
     // 1. Input projection [cp_hidden, talker_hidden] -> W8A8 NZ [talker_hidden, cp_hidden]
     v2_proj_w_f32_host_ = cp_f32.proj_w;
     v2_proj_b_f32_host_ = cp_f32.proj_b;
-    if (!v2_proj_w8a8_.upload_from_f32_nk(
-            stream_, workspace_dev_, workspace_size_,
-            cp_f32.proj_w.data(), cp_hidden_, talker_hidden_, true, /*also_rm=*/true)) {
+    qwen_cann::SpeechWeightLoader uploader(stream_, workspace_dev_, workspace_size_);
+    if (!uploader.from_f32(v2_proj_w8a8_, talker_hidden_, {{cp_f32.proj_w.data(), cp_hidden_}}, true)) {
         return false;
     }
     alloc_dev(&v2_proj_b_f16_dev_, static_cast<size_t>(cp_hidden_) * sizeof(uint16_t));
@@ -95,43 +95,13 @@ bool CpCannEngine::init_v2_w8a8_nz_(const CpWeightsF32 &cp_f32) {
         const auto &src = cp_f32.layers[static_cast<size_t>(il)];
         auto &dst = v2_layers_[static_cast<size_t>(il)];
 
-        std::vector<int8_t> iq, ik, iv, iqkv;
-        std::vector<float>  sq, sk, sv, sqkv;
-        qwen_quant::quantize_f32_nk_to_i8_kn(src.q_proj_w.data(), q_dim_,  cp_hidden_, iq, sq);
-        qwen_quant::quantize_f32_nk_to_i8_kn(src.k_proj_w.data(), kv_dim_, cp_hidden_, ik, sk);
-        qwen_quant::quantize_f32_nk_to_i8_kn(src.v_proj_w.data(), kv_dim_, cp_hidden_, iv, sv);
-        qwen_quant::concat_i8_kn_along_n(
-            cp_hidden_,
-            {{iq.data(), sq.data(), q_dim_},
-             {ik.data(), sk.data(), kv_dim_},
-             {iv.data(), sv.data(), kv_dim_}},
-            iqkv, sqkv);
-        if (!dst.qkv_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
-                                            iqkv.data(), sqkv.data(),
-                                            cp_hidden_, q_dim_ + 2 * kv_dim_, true, /*also_rm=*/true)) {
-            return false;
-        }
-        if (!dst.o_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                           src.o_proj_w.data(), cp_hidden_, q_dim_, true, /*also_rm=*/true)) {
-            return false;
-        }
-
-        std::vector<int8_t> ig, iu, igu;
-        std::vector<float>  sg, su, sgu;
-        qwen_quant::quantize_f32_nk_to_i8_kn(src.gate_proj_w.data(), inter_, cp_hidden_, ig, sg);
-        qwen_quant::quantize_f32_nk_to_i8_kn(src.up_proj_w.data(),   inter_, cp_hidden_, iu, su);
-        qwen_quant::concat_i8_kn_along_n(
-            cp_hidden_,
-            {{ig.data(), sg.data(), inter_},
-             {iu.data(), su.data(), inter_}},
-            igu, sgu);
-        if (!dst.gate_up_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
-                                                igu.data(), sgu.data(),
-                                                cp_hidden_, 2 * inter_, true, /*also_rm=*/true)) {
-            return false;
-        }
-        if (!dst.down_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                              src.down_proj_w.data(), cp_hidden_, inter_, true, /*also_rm=*/true)) {
+        if (!uploader.from_f32(dst.qkv_w8a8, cp_hidden_,
+                {{src.q_proj_w.data(), q_dim_}, {src.k_proj_w.data(), kv_dim_},
+                 {src.v_proj_w.data(), kv_dim_}}, true) ||
+            !uploader.from_f32(dst.o_w8a8, q_dim_, {{src.o_proj_w.data(), cp_hidden_}}, true) ||
+            !uploader.from_f32(dst.gate_up_w8a8, cp_hidden_,
+                {{src.gate_proj_w.data(), inter_}, {src.up_proj_w.data(), inter_}}, true) ||
+            !uploader.from_f32(dst.down_w8a8, inter_, {{src.down_proj_w.data(), cp_hidden_}}, true)) {
             return false;
         }
         nz_mats += (dst.qkv_w8a8.is_nz ? 1 : 0) + (dst.o_w8a8.is_nz ? 1 : 0) +
@@ -149,10 +119,8 @@ bool CpCannEngine::init_v2_w8a8_nz_(const CpWeightsF32 &cp_f32) {
     }
     v2_lm_heads_.resize(n_groups);
     for (int g = 0; g < n_groups; ++g) {
-        if (!v2_lm_heads_[static_cast<size_t>(g)].upload_from_f32_nk(
-                stream_, workspace_dev_, workspace_size_,
-                cp_f32.lm_head_w[static_cast<size_t>(g)].data(),
-                vocab, cp_hidden_, true, /*also_rm=*/true)) {
+        if (!uploader.from_f32(v2_lm_heads_[g], cp_hidden_,
+                               {{cp_f32.lm_head_w[g].data(), vocab}}, true)) {
             return false;
         }
     }

@@ -3,6 +3,8 @@
 // AudioEncoderCann — Native CANN 9.3+ Qwen3-ASR Audio Encoder on Ascend NPU.
 // ============================================================================
 
+#include "../../qwen_common/qwen_gguf_reader.h"
+#include "../../qwen_common/qwen_speech_weights.h"
 #include "audio_encoder_cann.h"
 #include "../../qwen_tts/cp_cann_symbols.h"
 #include "../../qwen_common/ascend_kernels/qwen_aiv_runtime.h"
@@ -75,7 +77,7 @@ std::vector<float> ae_read_gguf_f32(ggml_context *ctx, const std::string &name,
         std::memcpy(out.data(), t->data, n * sizeof(float));
     } else if (t->type == GGML_TYPE_F16) {
         const auto *src = reinterpret_cast<const ggml_fp16_t *>(t->data);
-        for (size_t i = 0; i < n; ++i) out[i] = ggml_fp16_to_fp32(src[i]);
+        ggml_fp16_to_fp32_row(src, out.data(), n);
     } else {
         const auto *tr = ggml_get_type_traits(t->type);
         if (!tr || !tr->to_float) return {};
@@ -276,11 +278,9 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
     uint16_t one_bits = qwen_quant::f32_to_f16(1.0f);
     one_scalar_f16_ = g_cann.aclCreateScalar(&one_bits, ACL_FLOAT16);
 
-    ggml_context *ggml_ctx = nullptr;
-    gguf_init_params params{};
-    params.no_alloc = false;
-    params.ctx = &ggml_ctx;
-    gguf_context *gg = gguf_init_from_file(gguf_path.c_str(), params);
+    qwen_cann::GgufReader weights(gguf_path);
+    auto *ggml_ctx = weights.tensors();
+    auto *gg = weights.metadata();
     if (!gg || !ggml_ctx) {
         fprintf(stderr, "[audio_enc_cann] failed to open %s\n", gguf_path.c_str());
         release();
@@ -300,14 +300,13 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
     conv_out_dim_            = read_gguf_u32_or(gg, "conv_out_dim", conv_out_dim_);
 
     auto fail = [&]() {
-        gguf_free(gg);
-        ggml_free(ggml_ctx);
         release();
         return false;
     };
 
     // 1. Conv2d1/2/3 weights + biases (GGML stores [KW, KH, IC, OC] which in
     //    memory layout is identically NCHW row-major [OC, IC, KH, KW]!)
+    qwen_cann::SpeechWeightLoader uploader(stream_, workspace_dev_, workspace_size_);
     {
         const size_t C = static_cast<size_t>(downsample_hidden_size_);
         auto w1 = ae_read_gguf_f32(ggml_ctx, "conv2d1.weight", C * 1 * 3 * 3);
@@ -328,9 +327,7 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
             !ae_upload_f16(w3.data(), w3.size(), conv3_w_f16_) ||
             !ae_upload_f16(b3.data(), b3.size(), conv3_b_f16_)) return fail();
 
-        if (!conv_out_w8a8_.upload_from_f32_nk(
-                stream_, workspace_dev_, workspace_size_,
-                co.data(), d_model_, conv_out_dim_, true)) return fail();
+        if (!uploader.from_f32(conv_out_w8a8_, conv_out_dim_, {{co.data(), d_model_}}, false)) return fail();
     }
 
     // 2. 24 Transformer layers: fused QKV + O + FC1 + FC2 in W8A8 FRACTAL_NZ
@@ -374,22 +371,8 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
         }
 
         // Fuse Q/K/V weights & biases into one [d_model, 3*d_model] W8A8 NZ matmul
-        std::vector<int8_t> iq, ik, iv, iqkv;
-        std::vector<float>  sq, sk, sv, sqkv;
-        qwen_quant::quantize_f32_nk_to_i8_kn(qw.data(), d_model_, d_model_, iq, sq);
-        qwen_quant::quantize_f32_nk_to_i8_kn(kw.data(), d_model_, d_model_, ik, sk);
-        qwen_quant::quantize_f32_nk_to_i8_kn(vw.data(), d_model_, d_model_, iv, sv);
-        qwen_quant::concat_i8_kn_along_n(
-            d_model_,
-            {{iq.data(), sq.data(), d_model_},
-             {ik.data(), sk.data(), d_model_},
-             {iv.data(), sv.data(), d_model_}},
-            iqkv, sqkv);
-        if (!L.qkv_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
-                                          iqkv.data(), sqkv.data(),
-                                          d_model_, 3 * d_model_, true)) {
-            return fail();
-        }
+        if (!uploader.from_f32(L.qkv_w8a8, d_model_,
+                {{qw.data(), d_model_}, {kw.data(), d_model_}, {vw.data(), d_model_}}, false)) return fail();
 
         std::vector<float> qkv_b(static_cast<size_t>(3) * d_model_);
         std::memcpy(qkv_b.data(),               qb.data(), d_model_ * sizeof(float));
@@ -401,12 +384,9 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
         L.fc1_b_t = ae_t1d(L.fc1_b_f16, encoder_ffn_dim_, ACL_FLOAT16);
         L.fc2_b_t = ae_t1d(L.fc2_b_f16, d_model_,     ACL_FLOAT16);
 
-        if (!L.o_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                         ow.data(), d_model_, d_model_, true) ||
-            !L.fc1_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                           f1w.data(), encoder_ffn_dim_, d_model_, true) ||
-            !L.fc2_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                           f2w.data(), d_model_, encoder_ffn_dim_, true)) {
+        if (!uploader.from_f32(L.o_w8a8, d_model_, {{ow.data(), d_model_}}, false) ||
+            !uploader.from_f32(L.fc1_w8a8, d_model_, {{f1w.data(), encoder_ffn_dim_}}, false) ||
+            !uploader.from_f32(L.fc2_w8a8, encoder_ffn_dim_, {{f2w.data(), d_model_}}, false)) {
             return fail();
         }
         nz_count += (L.qkv_w8a8.is_nz ? 1 : 0) + (L.o_w8a8.is_nz ? 1 : 0) +
@@ -428,18 +408,15 @@ bool AudioEncoderCann::init(const std::string &gguf_path, int device,
             !ae_upload_f16(p1b.data(), p1b.size(), proj1_b_f16_) ||
             !ae_upload_f16(p2b.data(), p2b.size(), proj2_b_f16_)) return fail();
 
-        if (!proj1_w8a8_.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                            p1w.data(), d_model_, d_model_, true) ||
-            !proj2_w8a8_.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                            p2w.data(), output_dim_, d_model_, true)) {
+        if (!uploader.from_f32(proj1_w8a8_, d_model_, {{p1w.data(), d_model_}}, false) ||
+            !uploader.from_f32(proj2_w8a8_, d_model_, {{p2w.data(), output_dim_}}, false)) {
             return fail();
         }
         proj1_b_t_ = ae_t1d(proj1_b_f16_, d_model_, ACL_FLOAT16);
         proj2_b_t_ = ae_t1d(proj2_b_f16_, output_dim_, ACL_FLOAT16);
     }
 
-    gguf_free(gg);
-    ggml_free(ggml_ctx);
+    weights.reset();
 
     compute_sinusoidal_pos_emb_();
     {

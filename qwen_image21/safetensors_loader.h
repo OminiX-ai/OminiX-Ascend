@@ -1,6 +1,7 @@
 #pragma once
 
-#include "../qwen_common/qwen_cann_nz_ops.h"
+#include "../qwen_common/qwen_cann_weight_loader.h"
+#include "qimg21_aiv_runtime.h"
 #include <nlohmann/json.hpp>
 #include <acl/acl.h>
 #include <sys/mman.h>
@@ -202,9 +203,11 @@ public:
         const std::vector<std::string> &names,
         qwen_cann::W8A8Weight &w_out,
         int row_rank, int row_world, int col_rank, int col_world) const {
-        if (names.empty() || row_world <= 0 || col_world <= 0) return false;
+        if (names.empty() || row_rank < 0 || row_rank >= row_world ||
+            col_rank < 0 || col_rank >= col_world) return false;
         int64_t K_full = -1;
         int64_t N_tot = 0;
+        bool bf16 = true;
         std::vector<const TensorInfo *> tis;
         for (const auto &nm : names) {
             const TensorInfo *ti = info(nm);
@@ -215,11 +218,31 @@ public:
             if (K_full < 0) K_full = ti->shape[1];
             else if (ti->shape[1] != K_full) return false;
             if (ti->shape[0] % row_world != 0 || K_full % col_world != 0) return false;
-            N_tot += ti->shape[0] / row_world;
+            if (ti->shape[0] <= 0 || K_full <= 0 || K_full > INT32_MAX ||
+                (ti->dtype != "BF16" && ti->dtype != "F32" && ti->dtype != "F16")) return false;
+            const size_t row_bytes = size_t(K_full) * (ti->dtype == "F32" ? 4 : 2);
+            if (ti->nbytes / row_bytes != size_t(ti->shape[0]) || ti->nbytes % row_bytes) return false;
+            bf16 &= ti->dtype == "BF16";
+            const int64_t rows = ti->shape[0] / row_world;
+            if (rows > INT32_MAX - N_tot) return false;
+            N_tot += rows;
             tis.push_back(ti);
         }
         const int64_t K = K_full / col_world;
         const int64_t c_lo = static_cast<int64_t>(col_rank) * K;
+
+        if (bf16 && Qimg21AivRuntime::instance().is_ready()) {
+            std::vector<qwen_cann::WeightRows> parts;
+            for (size_t i = 0; i < names.size(); ++i) {
+                const int64_t rows = tis[i]->shape[0] / row_world;
+                const size_t off = static_cast<size_t>(row_rank) * rows * K_full * 2;
+                parts.push_back({raw_ptr(names[i]) + off, rows});
+            }
+            auto &aiv = Qimg21AivRuntime::instance();
+            auto convert = [&](auto... args) { return aiv.launch_weight_quant_bf16_i8(args...); };
+            if (qwen_cann::try_quantized_upload(stream, ws, ws_cap, parts,
+                    K, K_full, c_lo, 2, false, w_out, convert)) return true;
+        }
 
         std::vector<int8_t> w_nk(static_cast<size_t>(N_tot) * static_cast<size_t>(K));
         std::vector<int8_t> w_kn(static_cast<size_t>(K) * static_cast<size_t>(N_tot));
@@ -233,7 +256,12 @@ public:
             const uint8_t *p = raw_ptr(names[idx]);
             const bool is_bf16 = (ti->dtype == "BF16");
             const uint16_t *src_bf = reinterpret_cast<const uint16_t *>(p);
-            const float    *src_f3 = reinterpret_cast<const float *>(p);
+            const float *src_f3 = reinterpret_cast<const float *>(p);
+            std::vector<float> fp32;
+            if (ti->dtype == "F16") {
+                if (!read_f32(names[idx], fp32)) return false;
+                src_f3 = fp32.data();
+            }
 
             // Step 1: Sequential row-major quantization into w_nk [N_tot, K] (100% L1-friendly!)
 #pragma omp parallel for schedule(static)
@@ -322,7 +350,7 @@ private:
 
         uint64_t hdr_len = 0;
         std::memcpy(&hdr_len, base, 8);
-        if (8 + hdr_len > static_cast<uint64_t>(st.st_size)) {
+        if (hdr_len > static_cast<uint64_t>(st.st_size) - 8) {
             munmap(base, static_cast<size_t>(st.st_size)); ::close(fd); return false;
         }
         int sidx = static_cast<int>(shards_.size());
@@ -338,6 +366,8 @@ private:
             ti.dtype = it.value().at("dtype").get<std::string>();
             ti.shape = it.value().at("shape").get<std::vector<int64_t>>();
             auto offs = it.value().at("data_offsets").get<std::vector<size_t>>();
+            if (offs.size() != 2 || offs[0] > offs[1] ||
+                offs[1] > static_cast<size_t>(st.st_size) - data_base) return false;
             ti.data_offset = data_base + offs[0];
             ti.nbytes = offs[1] - offs[0];
             tensors_[it.key()] = std::move(ti);

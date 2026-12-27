@@ -1,5 +1,6 @@
 #pragma once
 #include "safetensors_loader.h"
+#include "weight_load_barrier.h"
 #include "qimg21_aiv_runtime.h"
 #include "../qwen_common/qwen_cann_nz_ops.h"
 #include <acl/acl.h>
@@ -15,7 +16,7 @@ public:
 
     bool init(const std::string &model_dir, bool baseline_mode, aclrtStream stream, void *&ws, size_t &ws_cap,
               int dev_id = 0, int tp_rank = 0, int tp_world = 1, HcclComm hccl_comm = nullptr,
-              int sp_rank = 0, int sp_world = 1);
+              int sp_rank = 0, int sp_world = 1, WeightLoadBarrier *load_barrier = nullptr);
     void release();
 
     // Precompute text projection + 3D RoPE + block-causal mask for (L_txt, lat_H, lat_W).

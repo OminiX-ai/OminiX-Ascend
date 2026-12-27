@@ -63,6 +63,7 @@ void QwenAivRuntime::release() {
         g_cann.aclrtBinaryUnLoad(bin_handle_);
     }
     bin_handle_ = nullptr;
+    fn_weights_f16_ = fn_weights_f32_ = nullptr;
     fn_add_rmsnorm_quant_i8_ = nullptr;
     fn_qk_norm_rope_kv_write_ = nullptr;
     fn_swiglu_quant_i8_ = nullptr;
@@ -124,6 +125,8 @@ bool QwenAivRuntime::init() {
     };
 
     bool ok = true;
+    ok &= load_fn("qwen_weight_quant_f16_i8", fn_weights_f16_);
+    ok &= load_fn("qwen_weight_quant_f32_i8", fn_weights_f32_);
     ok &= load_fn("qwen_fused_add_rmsnorm_quant_i8_f16", fn_add_rmsnorm_quant_i8_);
     ok &= load_fn("qwen_fused_qk_norm_rope_kv_write_f16", fn_qk_norm_rope_kv_write_);
     ok &= load_fn("qwen_fused_swiglu_quant_i8_f16", fn_swiglu_quant_i8_);
@@ -155,11 +158,11 @@ bool QwenAivRuntime::init() {
 #ifdef OMINIX_HAS_SHARED_AIV
     shared_aiv_ = ominix_aiv_get_device_handle(-1, nullptr);
     fprintf(stderr,
-            "[qwen_aiv] Loaded 16 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
+            "[qwen_aiv] Loaded 18 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
             QWEN_AIV_KERNELS_ELF_LEN, shared_aiv_ ? "ACTIVE: 4 ops routed" : "fallback");
 #else
     fprintf(stderr,
-            "[qwen_aiv] Loaded 16 dav-c220-vec AIV kernels (%zu bytes ELF)\n",
+            "[qwen_aiv] Loaded 18 dav-c220-vec AIV kernels (%zu bytes ELF)\n",
             QWEN_AIV_KERNELS_ELF_LEN);
 #endif
     return true;
@@ -272,6 +275,20 @@ bool QwenAivRuntime::launch_swiglu_quant_i8(
     return g_cann.aclrtLaunchKernelWithHostArgs(
                fn_swiglu_quant_i8_, blocks, stream, nullptr,
                &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool QwenAivRuntime::launch_weight_quant_i8(
+    aclrtStream stream, void *src, void *dst, void *scales,
+    int64_t rows, int64_t cols, int64_t stride, bool f32) const {
+    void *fn = f32 ? fn_weights_f32_ : fn_weights_f16_;
+    if (!ready_ || !fn || rows < 1 || rows > INT32_MAX || cols < 32 ||
+        cols > 12288 || cols % 32 || stride < cols || stride % 16) return false;
+    struct Args {
+        void *src, *dst, *scales;
+        int64_t rows, cols, stride;
+    } args = {src, dst, scales, rows, cols, stride};
+    return g_cann.aclrtLaunchKernelWithHostArgs(
+        fn, choose_blocks(rows), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool QwenAivRuntime::launch_dynamic_quant_f16_i8(

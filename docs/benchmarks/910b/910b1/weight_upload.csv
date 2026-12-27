@@ -1,0 +1,4 @@
+model,matrices,compared_bytes,differences
+TTS,149,3058229248,0
+ASR,212,4070704640,0
+Turbo,656,27864694784,0

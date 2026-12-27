@@ -69,13 +69,18 @@ public:
     static QwenAivRuntime &instance();
 
     // Loads embedded dav-c220-vec ELF into the current Ascend device context
-    // and resolves all 7 kernel entry points. Idempotent once initialized.
+    // and resolves the kernel entry points. Idempotent once initialized.
     bool init();
 
     // Unloads the ELF handle (optional; normally freed on destruction).
     void release();
 
     bool is_ready() const { return ready_; }
+
+    // Convert FP16 GGUF weights or already-expanded FP32 rows on device.
+    bool launch_weight_quant_i8(
+        aclrtStream stream, void *src, void *dst, void *scales,
+        int64_t rows, int64_t cols, int64_t stride, bool f32) const;
 
     // ------------------------------------------------------------------------
     // Kernel 1: Fused Residual Add + RMSNorm (F32 gamma) + Dynamic INT8 Quant
@@ -265,6 +270,8 @@ private:
     bool ready_ = false;
     void *shared_aiv_ = nullptr;
     void *bin_handle_ = nullptr;
+    void *fn_weights_f16_ = nullptr;
+    void *fn_weights_f32_ = nullptr;
     void *fn_add_rmsnorm_quant_i8_ = nullptr;
     void *fn_qk_norm_rope_kv_write_ = nullptr;
     void *fn_swiglu_quant_i8_ = nullptr;

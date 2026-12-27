@@ -15,6 +15,7 @@ echo "Saving builds and results under $out"
 export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 q=qwen_common/ascend_kernels
 mkdir -p "$work/$q"
+cp "$src/$q/weight_quant.h" "$work/$q/"
 
 # Compile only private copies. The caller's checkout and generated headers
 # are read-only inputs. CANN 9.3.0 is required to reproduce the exact bytes.
@@ -41,6 +42,8 @@ if [[ $group != visual ]]; then
         exit 1
     }
     build "$q" compile_kernels.sh qwen_aiv_kernels
+    python3 -u "$here/compare_weight_quant_aiv.py" "$work/$q/qwen_aiv_kernels.elf" \
+        --device "$device" --trials "$trials" --speech | tee "$out/weight_speech.csv"
     compare speech "$out/reference"
     compare tts_projection "$base"
 fi
@@ -49,6 +52,8 @@ if [[ $group != speech ]]; then
     build qwen_image21 compile_qimg21_kernels.sh qimg21_aiv_kernels
     build minimax_h3 compile_h3_kernels.sh h3_aiv_kernels
     build minimax_h3 compile_h3_dec_kernels.sh h3_dec_kernels
+    python3 -u "$here/compare_weight_quant_aiv.py" "$work/qwen_image21/qimg21_aiv_kernels.elf" \
+        --device "$device" --trials "$trials" | tee "$out/weight_image.csv"
     compare model "$base"
     compare vae "$base"
     compare h3_decoder "$base"

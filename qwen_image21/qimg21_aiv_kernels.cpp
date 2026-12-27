@@ -1361,3 +1361,10 @@ extern "C" __global__ __aicore__ void qimg21_ulysses_unpack_out_i8_q8(
         }
     }
 }
+
+#include "../qwen_common/ascend_kernels/weight_quant.h"
+extern "C" __global__ __aicore__ void qimg21_weight_quant_bf16_i8(
+    GM_ADDR src, GM_ADDR dst, GM_ADDR scales, int64_t rows, int64_t cols, int64_t stride) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    qwen_weight::quantize<bfloat16_t, true>(src, dst, scales, rows, cols, stride);
+}

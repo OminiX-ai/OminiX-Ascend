@@ -1,0 +1,5 @@
+variant,process,asr_ready_s,asr_14_ms,tts_stream_load_s,tts_batch8_load_s,tts_batch8_generate_ms,tts_first_cold_ms,tts_first_warm_ms,tts_total_warm_ms,tts_frames,tts_warm_repeats
+stock,1,31.4791,294.0,22.5,22.1,621.6,345.1,34.45,457.25,64,10
+optimized,2,5.7812,247.0,7.1,7.0,490.4,287.4,33.0,450.7,64,10
+optimized,3,5.6649,249.0,6.9,6.8,494.8,324.7,32.7,446.55,64,10
+stock,4,31.7819,290.0,22.6,24.3,616.5,379.8,33.5,442.4,64,10

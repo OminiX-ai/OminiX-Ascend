@@ -26,6 +26,10 @@ public:
     bool ensure_loaded(int dev_id = -1);
     bool is_ready() const { return ready_; }
 
+    bool launch_weight_quant_bf16_i8(
+        aclrtStream stream, void *src, void *dst, void *scales,
+        int64_t rows, int64_t cols, int64_t stride) const;
+
     bool launch_adaln_quant_i8_f16(
         aclrtStream stream,
         void *h_f16, void *delta_f16, void *scale_p1_f32, void *gate_tanh_f32,
@@ -95,6 +99,7 @@ private:
     bool attempted_ = false;
     void *shared_aiv_ = nullptr;
     aclrtBinHandle bin_ = nullptr;
+    aclrtFuncHandle fn_weights_ = nullptr;
     aclrtFuncHandle fn_adaln_ = nullptr;
     aclrtFuncHandle fn_qk_rope_ = nullptr;
     aclrtFuncHandle fn_swiglu_ = nullptr;

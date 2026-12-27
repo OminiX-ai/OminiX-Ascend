@@ -4,6 +4,7 @@
 // A16W4 Group-128 + KV Prefix Snapshot + Batched Decode (B=1..16).
 // ============================================================================
 
+#include "../qwen_common/qwen_speech_weights.h"
 #include "talker_cann_engine.h"
 #include "cp_cann_symbols.h"
 #include "../qwen_common/ascend_kernels/qwen_aiv_runtime.h"
@@ -151,6 +152,29 @@ bool TalkerCannEngine::init_v2_weights_from_gguf_(void *ggml_ctx_opaque) {
         return false;
     }
 
+    qwen_cann::SpeechWeightLoader uploader(stream_, workspace_dev_, workspace_size_);
+    auto load = [&](qwen_cann::W8A8Weight &out, int64_t k,
+                    std::initializer_list<std::pair<std::string, int64_t>> names) {
+        std::vector<qwen_cann::WeightRows> parts;
+        for (const auto &entry : names) {
+            auto *t = ggml_get_tensor(ggml_ctx, entry.first.c_str());
+            if (!t || t->type != GGML_TYPE_F16 || t->ne[0] != k ||
+                ggml_nelements(t) != entry.second * k || !ggml_is_contiguous(t)) break;
+            parts.push_back({t->data, entry.second});
+        }
+        if (parts.size() == names.size() && uploader.device(out, k, parts, false, true)) return true;
+
+        // Use the existing GGUF decoder for mixed/quantized inputs.
+        std::vector<std::vector<float>> decoded;
+        parts.clear();
+        for (const auto &entry : names) {
+            decoded.push_back(read_gguf_f32_v2(ggml_ctx, entry.first.c_str(), entry.second * k));
+            if (decoded.back().empty()) return false;
+            parts.push_back({decoded.back().data(), entry.second});
+        }
+        return uploader.from_f32(out, k, parts, true);
+    };
+
     char name[128];
     int nz_count = 0;
     int total_mats = 0;
@@ -159,65 +183,14 @@ bool TalkerCannEngine::init_v2_weights_from_gguf_(void *ggml_ctx_opaque) {
         auto &lw = layer_w_[il];
 #define TFMT(fmt) (snprintf(name, sizeof(name), fmt, il), name)
 
-        auto w_q = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_q.weight"),
-                                    static_cast<size_t>(q_dim_) * n_embd_);
-        auto w_k = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_k.weight"),
-                                    static_cast<size_t>(kv_dim_) * n_embd_);
-        auto w_v = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_v.weight"),
-                                    static_cast<size_t>(kv_dim_) * n_embd_);
-        auto w_o = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_output.weight"),
-                                    static_cast<size_t>(n_embd_) * q_dim_);
-        auto w_g = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_gate.weight"),
-                                    static_cast<size_t>(inter_) * n_embd_);
-        auto w_u = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_up.weight"),
-                                    static_cast<size_t>(inter_) * n_embd_);
-        auto w_d = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_down.weight"),
-                                    static_cast<size_t>(n_embd_) * inter_);
-        if (w_q.empty() || w_k.empty() || w_v.empty() || w_o.empty() ||
-            w_g.empty() || w_u.empty() || w_d.empty()) {
-            return false;
-        }
-
         if (do_w8a8) {
-            // Fuse Q, K, V -> single [n_embd, q_dim + 2*kv_dim] INT8 NZ
-            std::vector<int8_t> iq, ik, iv, iqkv;
-            std::vector<float>  sq, sk, sv, sqkv;
-            qwen_quant::quantize_f32_nk_to_i8_kn(w_q.data(), q_dim_,  n_embd_, iq, sq);
-            qwen_quant::quantize_f32_nk_to_i8_kn(w_k.data(), kv_dim_, n_embd_, ik, sk);
-            qwen_quant::quantize_f32_nk_to_i8_kn(w_v.data(), kv_dim_, n_embd_, iv, sv);
-            qwen_quant::concat_i8_kn_along_n(
-                n_embd_,
-                {{iq.data(), sq.data(), q_dim_},
-                 {ik.data(), sk.data(), kv_dim_},
-                 {iv.data(), sv.data(), kv_dim_}},
-                iqkv, sqkv);
-            if (!lw.qkv_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
-                                               iqkv.data(), sqkv.data(),
-                                               n_embd_, q_dim_ + 2 * kv_dim_, true, /*also_rm=*/true)) {
-                return false;
-            }
-            if (!lw.o_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                              w_o.data(), n_embd_, q_dim_, true, /*also_rm=*/true)) {
-                return false;
-            }
-
-            // Fuse Gate, Up -> single [n_embd, 2*inter] INT8 NZ
-            std::vector<int8_t> ig, iu, igu;
-            std::vector<float>  sg, su, sgu;
-            qwen_quant::quantize_f32_nk_to_i8_kn(w_g.data(), inter_, n_embd_, ig, sg);
-            qwen_quant::quantize_f32_nk_to_i8_kn(w_u.data(), inter_, n_embd_, iu, su);
-            qwen_quant::concat_i8_kn_along_n(
-                n_embd_,
-                {{ig.data(), sg.data(), inter_},
-                 {iu.data(), su.data(), inter_}},
-                igu, sgu);
-            if (!lw.gate_up_w8a8.upload_from_i8_kn(stream_, workspace_dev_, workspace_size_,
-                                                   igu.data(), sgu.data(),
-                                                   n_embd_, 2 * inter_, true, /*also_rm=*/true)) {
-                return false;
-            }
-            if (!lw.down_w8a8.upload_from_f32_nk(stream_, workspace_dev_, workspace_size_,
-                                                 w_d.data(), n_embd_, inter_, true, /*also_rm=*/true)) {
+            if (!load(lw.qkv_w8a8, n_embd_, {{TFMT("blk.%d.attn_q.weight"), q_dim_},
+                                            {TFMT("blk.%d.attn_k.weight"), kv_dim_},
+                                            {TFMT("blk.%d.attn_v.weight"), kv_dim_}}) ||
+                !load(lw.o_w8a8, q_dim_, {{TFMT("blk.%d.attn_output.weight"), n_embd_}}) ||
+                !load(lw.gate_up_w8a8, n_embd_, {{TFMT("blk.%d.ffn_gate.weight"), inter_},
+                                                 {TFMT("blk.%d.ffn_up.weight"), inter_}}) ||
+                !load(lw.down_w8a8, inter_, {{TFMT("blk.%d.ffn_down.weight"), n_embd_}})) {
                 return false;
             }
             total_mats += 4;
@@ -226,6 +199,25 @@ bool TalkerCannEngine::init_v2_weights_from_gguf_(void *ggml_ctx_opaque) {
                         (lw.gate_up_w8a8.is_nz ? 1 : 0) +
                         (lw.down_w8a8.is_nz ? 1 : 0);
         } else {
+            auto w_q = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_q.weight"),
+                                        static_cast<size_t>(q_dim_) * n_embd_);
+            auto w_k = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_k.weight"),
+                                        static_cast<size_t>(kv_dim_) * n_embd_);
+            auto w_v = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_v.weight"),
+                                        static_cast<size_t>(kv_dim_) * n_embd_);
+            auto w_o = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.attn_output.weight"),
+                                        static_cast<size_t>(n_embd_) * q_dim_);
+            auto w_g = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_gate.weight"),
+                                        static_cast<size_t>(inter_) * n_embd_);
+            auto w_u = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_up.weight"),
+                                        static_cast<size_t>(inter_) * n_embd_);
+            auto w_d = read_gguf_f32_v2(ggml_ctx, TFMT("blk.%d.ffn_down.weight"),
+                                        static_cast<size_t>(n_embd_) * inter_);
+            if (w_q.empty() || w_k.empty() || w_v.empty() || w_o.empty() ||
+                w_g.empty() || w_u.empty() || w_d.empty()) {
+                return false;
+            }
+
             // A16W4 group-128 fused weights.
             std::vector<float> fq, fk, fv, fqkv, fo, fg, fu, fgu, fd;
             transpose_nk_to_kn_f32(w_q.data(), q_dim_,  n_embd_, fq);
@@ -2072,9 +2064,8 @@ bool TalkerCannEngine::init_tts_codec_head_and_emb(const float *codec_head_nk_f3
     if (!qwen_aiv::QwenAivRuntime::instance().is_ready()) return false;
     if (!g_cann.has_quant_matmul_nz() && !g_cann.has_quant_matmul_v5()) return false;
 
-    if (!tts_codec_head_w8a8_.upload_from_f32_nk(
-            stream_, workspace_dev_, workspace_size_,
-            codec_head_nk_f32, codec_vocab, n_embd_, true, /*also_rm=*/true)) {
+    qwen_cann::SpeechWeightLoader uploader(stream_, workspace_dev_, workspace_size_);
+    if (!uploader.from_f32(tts_codec_head_w8a8_, n_embd_, {{codec_head_nk_f32, codec_vocab}}, true)) {
         return false;
     }
 

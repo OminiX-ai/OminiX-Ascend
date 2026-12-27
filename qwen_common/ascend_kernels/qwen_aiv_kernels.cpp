@@ -4060,3 +4060,16 @@ extern "C" __global__ __aicore__ void qwen_fused_enc_pack_pos_f16(
         }
     }
 }
+
+#include "weight_quant.h"
+extern "C" __global__ __aicore__ void qwen_weight_quant_f16_i8(
+    GM_ADDR src, GM_ADDR dst, GM_ADDR scales, int64_t rows, int64_t cols, int64_t stride) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    qwen_weight::quantize<half, false>(src, dst, scales, rows, cols, stride);
+}
+
+extern "C" __global__ __aicore__ void qwen_weight_quant_f32_i8(
+    GM_ADDR src, GM_ADDR dst, GM_ADDR scales, int64_t rows, int64_t cols, int64_t stride) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    qwen_weight::quantize<float, false, true>(src, dst, scales, rows, cols, stride);
+}

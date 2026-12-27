@@ -119,8 +119,10 @@ private:
     int n_embd_      = 0;
     int vocab_size_  = 0;
 
-    // Host-side F32 embedding table [vocab, n_embd]
+    // Exactly one host embedding table is populated, in its native precision.
     std::vector<float> tok_embd_host_;
+    std::vector<uint16_t> tok_embd_f16_;
+    void copy_embedding_(int id, float *dst) const;
 
     // Precomputed prompt segments & pre/post-token F16 embeddings on NPU
     std::vector<int> pre_tokens_;

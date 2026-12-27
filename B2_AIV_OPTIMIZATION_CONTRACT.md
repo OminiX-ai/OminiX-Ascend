@@ -16,6 +16,8 @@ Each decoder suite now covers 1,635 cases on each chip type. The GLM engine ran 
 
 The clean 910B build passed all 78 workspace tests on aarch64. A separate two-host TCP exercise passed 320 active RAM negotiations on each B1. The live inference sessions did not participate.
 
+B1 is reserved for the deployed DeepSeek service. All additional experiments use B2. On both chip types, all 204 weight conversion cases and the ASR, TTS and Turbo weight checks passed. The B2 paired ASR readiness time fell from 31.63 to 5.72 s, TTS stream load from 22.55 to 7.00 s and 2048 × 2048 Turbo readiness from 38.07 to 7.45 s. These are process starts with cached files.
+
 ## 4. Architecture target
 
 ```text
@@ -61,7 +63,10 @@ The clean 910B build passed all 78 workspace tests on aarch64. A separate two-ho
    - [ ] Recheck DeepSeek short-batch regressions and tune selection by shape.
    - [x] Check the active RAM block plan on nodes with unequal free memory.
    - [ ] Benchmark weighted expert output restoration and padded dispatch on both chip types.
-   - [ ] Verify image weight conversion on both checkpoints and on nonzero device groups.
+   - [x] Verify image weight conversion on both checkpoints and on nonzero device groups.
+   - [x] Verify speech weight conversion with real checkpoint bytes on both chips.
+   - [ ] Evaluate B2 vector rank and expert grouping with full graph replays.
+   - [ ] Compare speech GEMV and code predictor changes on B2.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -126,6 +131,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Negotiate the minimum active RAM capacity before allocating virtual block IDs. Local recommendations differed by 6,912 C1 blocks between B1 hosts. Preserve HBM-only callers. An unknown worker contributes zero RAM capacity to an updated master. With an older master, the original local-capacity behavior remains, so uniform limits require updating the master and workers together.
 - 2026-12-27. Check both directions of unequal capacities, zero from either node and a capped HBM plan across 64 rounds on B1. The transport used real TCP sockets with fixture reports. This does not measure cross-node inference.
 
+- 2026-12-27. Reserve both B1 machines for the existing DeepSeek release per the user's instruction. Finish all remaining experiments on B2 and keep the B1 data from earlier rounds distinct.
+- 2026-12-27. Use read-only GGUF views, including a pinned file descriptor for the metadata pass. Quantize supported rows on the assigned NPU with the original nearest-integer rule. Retain CPU conversion for unsupported layouts. Match the bytes entering NZ conversion for 149 TTS and 212 ASR matrices on each chip, including scales and orientation. Match 14 transcripts and nine WAVs per run. The B1 warm stream median rose from 500.1 to 511.3 ms. Report streaming and batch results separately.
+- 2026-12-27. Bind image loader streams and conversion workspaces to the current device. Use a cancellable rank barrier to allow an early load failure to release peers. Compare the standard image model on both four-rank device sets and Turbo on SP4 and SP8. Require identical PNG and latent bytes for matching layouts. Exclude an interrupted B1 standard run from the timing pairs.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -147,6 +156,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 - Shared expansion and grouped activations live in `ascend_kernels/{moe_dispatch,routed_swiglu}.h`. See `moe_dispatch.csv`, `routed_swiglu.csv`, `glm_swiglu_boundary.csv`, `910b1/glm_fixture.csv` and `910b2/deepseek_activation_graph.csv`.
 - DeepSeek negotiates HBM and active RAM in `deepseek-v41-ascend/src/{cluster,model}.rs`. Run `cargo test -p deepseek-v41-ascend --lib cluster::tests` for two- and four-node loopback and wire compatibility checks.
+- Weight loading uses `qwen_common/qwen_{gguf_reader,speech_weights,cann_weight_loader}.h`, `qwen_common/ascend_kernels/weight_quant.h` and `qwen_image21/weight_load_barrier.h`. See `tests/check_weight_loaders.sh`, `tests/compare_weight_quant_aiv.py` and `{weight_quant,weight_upload,speech_load,image_load}.csv`.
 
 ## 11. Session boot checklist
 

@@ -6,6 +6,8 @@
 // 6-bucket decode aclGraph + batched multi-clip decode).
 // ============================================================================
 
+#include "../../qwen_common/qwen_gguf_reader.h"
+#include "../../qwen_common/qwen_speech_weights.h"
 #include "asr_text_decoder_engine.h"
 
 #include "audio_io.h"
@@ -101,11 +103,9 @@ AsrTextDecoderCannEngine::~AsrTextDecoderCannEngine() {
 }
 
 bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gguf_path) {
-    ggml_context *ctx = nullptr;
-    gguf_init_params params{};
-    params.no_alloc = false;
-    params.ctx      = &ctx;
-    gguf_context *gg = gguf_init_from_file(gguf_path.c_str(), params);
+    qwen_cann::GgufReader weights(gguf_path);
+    auto *ctx = weights.tensors();
+    auto *gg = weights.metadata();
     if (!gg || !ctx) {
         fprintf(stderr, "[asr_native] failed to open GGUF %s\n", gguf_path.c_str());
         return false;
@@ -114,7 +114,6 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
     ggml_tensor *t = ggml_get_tensor(ctx, "token_embd.weight");
     if (!t) {
         fprintf(stderr, "[asr_native] missing token_embd.weight\n");
-        gguf_free(gg); ggml_free(ctx);
         return false;
     }
 
@@ -123,24 +122,26 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
     if (nelems != expected) {
         fprintf(stderr, "[asr_native] token_embd.weight has %zu elems, expected %zu\n",
                 nelems, expected);
-        gguf_free(gg); ggml_free(ctx);
         return false;
     }
 
-    tok_embd_host_.resize(expected);
-    if (t->type == GGML_TYPE_F32) {
-        std::memcpy(tok_embd_host_.data(), t->data, expected * sizeof(float));
-    } else if (t->type == GGML_TYPE_F16) {
-        const auto *src = reinterpret_cast<const ggml_fp16_t *>(t->data);
-        for (size_t i = 0; i < expected; ++i)
-            tok_embd_host_[i] = ggml_fp16_to_fp32(src[i]);
+    // Keep native FP16 rows for CPU prompt lookups. Only requested
+    // rows need FP32 values, even for a 151936-token vocabulary.
+    const bool native_f16 = t->type == GGML_TYPE_F16;
+    if (native_f16) {
+        const auto *src = static_cast<const uint16_t *>(t->data);
+        tok_embd_f16_.assign(src, src + expected);
+        std::vector<float>().swap(tok_embd_host_);
     } else {
-        const auto *tr = ggml_get_type_traits(t->type);
-        if (!tr || !tr->to_float) {
-            gguf_free(gg); ggml_free(ctx);
-            return false;
+        std::vector<uint16_t>().swap(tok_embd_f16_);
+        tok_embd_host_.resize(expected);
+        if (t->type == GGML_TYPE_F32) {
+            std::memcpy(tok_embd_host_.data(), t->data, expected * sizeof(float));
+        } else {
+            const auto *tr = ggml_get_type_traits(t->type);
+            if (!tr || !tr->to_float) return false;
+            tr->to_float(t->data, tok_embd_host_.data(), static_cast<int64_t>(expected));
         }
-        tr->to_float(t->data, tok_embd_host_.data(), static_cast<int64_t>(expected));
     }
 
     lm_stream_ = talker_.get_primary_stream();
@@ -150,16 +151,19 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
 
     // Upload F16 token embedding table [vocab, n_embd] (used directly by
     // qwen_fused_argmax_embed_f16 for zero-H2D next-token lookup, and by legacy lm_head).
-    std::vector<uint16_t> f16buf(expected);
-    for (size_t i = 0; i < expected; ++i)
-        f16buf[i] = fp32_to_fp16_local(tok_embd_host_[i]);
+    std::vector<uint16_t> f16buf;
+    if (!native_f16) {
+        f16buf.resize(expected);
+        for (size_t i = 0; i < expected; ++i)
+            f16buf[i] = fp32_to_fp16_local(tok_embd_host_[i]);
+    }
 
     ASR_ACL_CHECK(g_cann.aclrtMalloc(&lm_head_w_dev_,
                                       expected * sizeof(uint16_t),
                                       ACL_MEM_MALLOC_HUGE_FIRST));
     ASR_ACL_CHECK(g_cann.aclrtMemcpy(
         lm_head_w_dev_, expected * sizeof(uint16_t),
-        f16buf.data(), expected * sizeof(uint16_t),
+        native_f16 ? tok_embd_f16_.data() : f16buf.data(), expected * sizeof(uint16_t),
         ACL_MEMCPY_HOST_TO_DEVICE));
 
     const int max_b = std::max(1, cfg_.max_batch_size);
@@ -180,9 +184,19 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
     // [2048, 151936] (~311 MB, halves lm_head bandwidth on every decode token!).
     if (cann93_fast_active_ && qwen_aiv::QwenAivRuntime::instance().is_ready() &&
         (g_cann.has_quant_matmul_nz() || g_cann.has_quant_matmul_v5())) {
-        if (lm_head_w8a8_.upload_from_f32_nk(
-                lm_stream_, lm_workspace_dev_, lm_workspace_size_,
-                tok_embd_host_.data(), vocab_size_, n_embd_, true, /*also_rm=*/true)) {
+        qwen_cann::SpeechWeightLoader uploader(lm_stream_, lm_workspace_dev_, lm_workspace_size_);
+        bool uploaded = native_f16 && uploader.device(lm_head_w8a8_, n_embd_,
+            {{tok_embd_f16_.data(), vocab_size_}}, false, true);
+        if (!uploaded) {
+            std::vector<float> converted;
+            if (native_f16) {
+                converted.resize(expected);
+                ggml_fp16_to_fp32_row(tok_embd_f16_.data(), converted.data(), expected);
+            }
+            const auto *src = native_f16 ? converted.data() : tok_embd_host_.data();
+            uploaded = uploader.from_f32(lm_head_w8a8_, n_embd_, {{src, vocab_size_}}, true);
+        }
+        if (uploaded) {
             ASR_ACL_CHECK(g_cann.aclrtMalloc(&lm_partial_u32_dev_, 512 * sizeof(uint32_t),
                                               ACL_MEM_MALLOC_HUGE_FIRST));
             ASR_ACL_CHECK(g_cann.aclrtMalloc(&lm_act_i8_dev_,
@@ -209,8 +223,6 @@ bool AsrTextDecoderCannEngine::load_embedding_and_lm_head_(const std::string &gg
     }
 
     lm_head_ready_ = true;
-    gguf_free(gg);
-    ggml_free(ctx);
     return true;
 }
 
@@ -449,6 +461,15 @@ void AsrTextDecoderCannEngine::build_prompt_segments_(std::vector<int> &pre,
     post.insert(post.end(), asst.begin(), asst.end());
 }
 
+void AsrTextDecoderCannEngine::copy_embedding_(int id, float *dst) const {
+    const size_t offset = static_cast<size_t>(id) * n_embd_;
+    if (!tok_embd_f16_.empty()) {
+        ggml_fp16_to_fp32_row(tok_embd_f16_.data() + offset, dst, n_embd_);
+    } else {
+        std::memcpy(dst, tok_embd_host_.data() + offset, n_embd_ * sizeof(float));
+    }
+}
+
 std::vector<float> AsrTextDecoderCannEngine::embed_tokens_(const std::vector<int> &tokens) {
     std::vector<float> out(tokens.size() * static_cast<size_t>(n_embd_));
     for (size_t i = 0; i < tokens.size(); ++i) {
@@ -457,9 +478,7 @@ std::vector<float> AsrTextDecoderCannEngine::embed_tokens_(const std::vector<int
             std::memset(&out[i * n_embd_], 0, static_cast<size_t>(n_embd_) * sizeof(float));
             continue;
         }
-        std::memcpy(&out[i * n_embd_],
-                     &tok_embd_host_[static_cast<size_t>(id) * n_embd_],
-                     static_cast<size_t>(n_embd_) * sizeof(float));
+        copy_embedding_(id, &out[i * n_embd_]);
     }
     return out;
 }
@@ -873,9 +892,7 @@ bool AsrTextDecoderCannEngine::transcribe_from_features(
         if (best == cfg_.im_end_id || best == cfg_.endoftext_id) break;
         gen_tokens.push_back(best);
 
-        std::memcpy(next_embed.data(),
-                     &tok_embd_host_[static_cast<size_t>(best) * n_embd_],
-                     static_cast<size_t>(n_embd_) * sizeof(float));
+        copy_embedding_(best, next_embed.data());
         std::vector<float> hidden(static_cast<size_t>(n_embd_), 0.0f);
         talker_.forward_decode(next_embed.data(), pos, hidden.data());
         pos++;

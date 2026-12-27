@@ -39,7 +39,9 @@ Qimg21AivRuntime &Qimg21AivRuntime::for_device(int dev_id) {
 }
 
 Qimg21AivRuntime &Qimg21AivRuntime::instance() {
-    return for_device(0);
+    int32_t dev = 0;
+    aclrtGetDevice(&dev);
+    return for_device(dev);
 }
 
 bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
@@ -73,7 +75,8 @@ bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
         return true;
     };
 
-    if (!load("qimg21_fused_adaln_quant_i8_f16", fn_adaln_) ||
+    if (!load("qimg21_weight_quant_bf16_i8", fn_weights_) ||
+        !load("qimg21_fused_adaln_quant_i8_f16", fn_adaln_) ||
         !load("qimg21_fused_qk_norm_rope3d_f16", fn_qk_rope_) ||
         !load("qimg21_fused_swiglu_quant_i8_f16", fn_swiglu_) ||
         !load("qimg21_fused_vae_rmsnorm_silu_f16", fn_vae_norm_) ||
@@ -91,12 +94,25 @@ bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
     ready_ = true;
 #ifdef OMINIX_HAS_SHARED_AIV
     shared_aiv_ = ominix_aiv_get_device_handle(dev_id, nullptr);
-    fprintf(stderr, "[qimg21_aiv] Loaded 12 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
+    fprintf(stderr, "[qimg21_aiv] Loaded 13 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
             QIMG21_AIV_ELF_LEN, shared_aiv_ ? "ACTIVE: 6 ops routed" : "fallback");
 #else
-    fprintf(stderr, "[qimg21_aiv] Loaded 12 dav-c220-vec AIV kernels (%zu bytes ELF)\n", QIMG21_AIV_ELF_LEN);
+    fprintf(stderr, "[qimg21_aiv] Loaded 13 dav-c220-vec AIV kernels (%zu bytes ELF)\n", QIMG21_AIV_ELF_LEN);
 #endif
     return true;
+}
+
+bool Qimg21AivRuntime::launch_weight_quant_bf16_i8(
+    aclrtStream stream, void *src, void *dst, void *scales,
+    int64_t rows, int64_t cols, int64_t stride) const {
+    if (!ready_ || !fn_weights_ || rows < 1 || rows > INT32_MAX ||
+        cols < 32 || cols > 12288 || cols % 32 || stride < cols || stride % 16) return false;
+    struct Args {
+        void *src, *dst, *scales;
+        int64_t rows, cols, stride;
+    } args = {src, dst, scales, rows, cols, stride};
+    return g_cann.aclrtLaunchKernelWithHostArgs(
+        fn_weights_, choose_blocks(rows), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool Qimg21AivRuntime::launch_adaln_quant_i8_f16(
