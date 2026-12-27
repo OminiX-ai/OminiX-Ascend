@@ -3697,6 +3697,7 @@ fn run_moe_ep_zerosync<F>(
     x_sc_sp: &Tensor,   // [t_local] F32     (from dsv41_fused_mhc_post_collapse_norm)
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
+    active_rows: Option<i64>,
     n_routed_experts: usize,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
@@ -3868,38 +3869,64 @@ where
                 ctx.stream,
             )?;
 
-            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+            // With one sequence-parallel row per rank, skip trailing TP
+            // padding when the EP all-gather is the same contiguous group.
+            // HCCL still sends and receives the original number of rows.
+            let gathered = t_ep;
+            let t_ep = match active_rows {
+                Some(n) if t_local == 1 && n > 0 && n < gathered => n,
+                _ => gathered,
+            };
+            let num_pairs = t_ep * k;
+            if t_ep < gathered {
+                ops::zero_tensor(ctx, &mut routed_ep.slice_dim0(t_ep, gathered - t_ep))?;
+            }
+            let mut routed_rows = routed_ep.slice_dim0(0, t_ep);
             let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-            ops::dsv41_fused_unpack_mask_bf16_384(
-                ctx,
-                &pack_ep,
-                &mut x_bf16_ep,
-                &mut topk_ids_ep,
-                &mut masked_w_bf16,
-                first_exp as i32,
-                last_exp as i32,
-            )?;
-
             let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
             let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
             let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
-            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-            ops::moe_init_routing_v3(
-                ctx,
-                &x_bf16_ep,
-                &topk_ids_ep,
-                None,
-                num_pairs,
-                n_experts,
-                1,
-                -1,
-                [first_exp, last_exp],
-                &mut expanded_x_bf16,
-                &mut expanded_row_idx,
-                &mut expert_tokens,
-                Some(&mut expanded_scale_dummy),
-            )?;
+            if (1..=8).contains(&t_ep) && n_local_experts <= 64 && h == 5120 && k == 6 {
+                ops::dsv41_unpack_route_small_bf16(
+                    ctx,
+                    &pack_ep.slice_dim0(0, t_ep),
+                    &mut expanded_x_bf16,
+                    &mut expanded_row_idx,
+                    &mut expert_tokens,
+                    &mut masked_w_bf16,
+                    first_exp,
+                    last_exp,
+                )?;
+            } else {
+                let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+                let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+                ops::dsv41_fused_unpack_mask_bf16_384(
+                    ctx,
+                    &pack_ep.slice_dim0(0, t_ep),
+                    &mut x_bf16_ep,
+                    &mut topk_ids_ep,
+                    &mut masked_w_bf16,
+                    first_exp as i32,
+                    last_exp as i32,
+                )?;
+
+                let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+                ops::moe_init_routing_v3(
+                    ctx,
+                    &x_bf16_ep,
+                    &topk_ids_ep,
+                    None,
+                    num_pairs,
+                    n_experts,
+                    1,
+                    -1,
+                    [first_exp, last_exp],
+                    &mut expanded_x_bf16,
+                    &mut expanded_row_idx,
+                    &mut expert_tokens,
+                    Some(&mut expanded_scale_dummy),
+                )?;
+            }
 
             let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
             ops::grouped_matmul_w4a16_v5(
@@ -3931,7 +3958,7 @@ where
                 &gmm2_out,
                 &expanded_row_idx,
                 Some(&masked_w_bf16),
-                &mut routed_ep,
+                &mut routed_rows,
             )?;
         }
     }
@@ -4800,6 +4827,7 @@ fn run_decode_graph_body(
             &x_sc_sp,
             layer,
             ep_comm,
+            (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(bc),
             tc.n_routed_experts,
             tc.num_experts_per_tok,
             tc.routed_scaling_factor as f32,
@@ -7779,6 +7807,7 @@ fn run_rank_step_eager(
                 &x_sc_sp,
                 layer,
                 ep_comm,
+                (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(t),
                 tc.n_routed_experts,
                 tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,

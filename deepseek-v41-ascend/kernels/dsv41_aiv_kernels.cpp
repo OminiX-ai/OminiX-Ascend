@@ -1680,3 +1680,92 @@ extern "C" __global__ __aicore__ void dsv41_fused_unpack_mask_bf16_384(
     ominix_router::unpack<10240, 10304, 6, false, ominix_router::DeepSeek>(
         pack_ep, x_bf16_ep, nullptr, topk_ids_ep, masked_w_bf16, T_ep64, first_exp64, last_exp64);
 }
+
+// Short BF16 EP decode. Read the packet metadata directly into UB.
+// Each token core writes up to six rows in ascending expert order with
+// the original slot as a stable tie-breaker. One extra core produces the
+// local group counts. Other experts have row index -1 and zero weight,
+// exactly as in MoeInitRoutingV3 followed by MoeTokenUnpermute.
+extern "C" __global__ __aicore__ void dsv41_unpack_route_small_bf16(
+    GM_ADDR packets, GM_ADDR expanded, GM_ADDR row_idx, GM_ADDR group_counts,
+    GM_ADDR masked, int64_t tokens64, int64_t first64, int64_t last64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t H = 10240, Packet = 10304, K = 6, MaxRows = 8;
+    constexpr int32_t Metadata = (Packet - H) / 4;
+    const int32_t rows = static_cast<int32_t>(tokens64);
+    const int32_t first = static_cast<int32_t>(first64);
+    const int32_t local = static_cast<int32_t>(last64) - first;
+    const int32_t block = GetBlockIdx();
+    if (rows < 1 || rows > MaxRows || block > rows || local < 1 || local > 64) return;
+
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> meta_buf, x_buf, counts_buf, idx_buf, mw_buf;
+    pipe.InitBuffer(meta_buf, MaxRows * 64);
+    pipe.InitBuffer(x_buf, H);
+    pipe.InitBuffer(counts_buf, 64 * 8);
+    pipe.InitBuffer(idx_buf, 32);
+    pipe.InitBuffer(mw_buf, 32);
+    auto meta = meta_buf.Get<int32_t>();
+    auto x = x_buf.Get<int8_t>();
+    auto cnt = counts_buf.Get<int32_t>();
+    auto idx = idx_buf.Get<int32_t>();
+    auto mw = mw_buf.Get<uint16_t>();
+    GlobalTensor<int8_t> src, dst;
+    GlobalTensor<int32_t> groups, indices, info;
+    GlobalTensor<uint16_t> weights;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(packets));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(expanded));
+    info.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(packets));
+    groups.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(group_counts));
+    indices.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(row_idx));
+    weights.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(masked));
+
+    DataCopyParams fields{static_cast<uint16_t>(rows), 2, H/32, 0};
+    DataCopy(meta, info[H/4], fields);
+    if (block == rows) {
+        // GroupedMatmulV5 consumes INT64 counts. Counts fit in the low
+        // word since at most 48 input slots are expanded by this kernel.
+        Duplicate(cnt, int32_t(0), 128);
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t r = 0; r < rows; ++r) {
+            for (int32_t j = 0; j < K; ++j) {
+                int32_t e = meta.GetValue(r * Metadata + j) - first;
+                if (e >= 0 && e < local) cnt.SetValue(2 * e, cnt.GetValue(2 * e) + 1);
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopyExtParams bytes{1, static_cast<uint32_t>(local * 8), 0, 0, 0};
+        DataCopyPad(groups, cnt, bytes);
+        return;
+    }
+
+    DataCopy(x, src[block * Packet], H);
+    PipeBarrier<PIPE_ALL>();
+    for (int32_t j = 0; j < K; ++j) {
+        const int32_t slot = block * Metadata + j;
+        const int32_t expert = meta.GetValue(slot);
+        int32_t pos = -1;
+        uint16_t w = 0;
+        if (expert >= first && expert < first + local) {
+            const float score = meta_buf.Get<float>().GetValue(slot + K);
+            w = ominix_router::f32_to_bf16_rne(score);
+            pos = 0;
+            for (int32_t r = 0; r < rows; ++r) {
+                for (int32_t t = 0; t < K; ++t) {
+                    const int32_t other = r * Metadata + t;
+                    const int32_t id = meta.GetValue(other);
+                    pos += (id >= first && (id < expert || (id == expert && other < slot)));
+                }
+            }
+            DataCopy(dst[pos * H], x, H);
+        }
+        idx.SetValue(j, pos);
+        mw.SetValue(j, w);
+    }
+    PipeBarrier<PIPE_ALL>();
+    DataCopyExtParams idx_bytes{1, K * 4, 0, 0, 0};
+    DataCopyExtParams mask_bytes{1, K * 2, 0, 0, 0};
+    DataCopyPad(indices[block * K], idx, idx_bytes);
+    DataCopyPad(weights[block * K], mw, mask_bytes);
+}

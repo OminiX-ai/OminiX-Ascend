@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 444 router and exchange cases, 268 private Mistral cases, 45 greedy readout cases, 81 visual cases, 75 H3 attention cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all eleven native operator suites passed on each chip type. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. The baseline and optimized text-only Mistral runs on B1 agreed on 89,300,992 bytes of block values and logits with host-staged experts. Further integration checks are ongoing.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 444 router and exchange cases, 268 private Mistral cases, 45 greedy readout cases, 81 visual cases, 75 H3 attention cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all eleven native operator suites passed on each chip type. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. The baseline and optimized text-only Mistral runs on B1 agreed on 89,300,992 bytes of block values and logits with host-staged experts. The first short expert path passed 160 additional dispatch cases on both chips, followed by a 22-shape full-graph test on B2. Ten same-process Qwen Image requests matched fresh runs at equal parallelism.
 
 ## 4. Architecture target
 
@@ -50,8 +50,12 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Compare H3 attention and decoder changes on real video and multiple-input cases.
    - [x] Verify the DeepSeek and GLM router, EP8 pack and unpack paths with ties and partial tiles.
    - [x] Check text-only Mistral with the real checkpoint, including resident expert timings.
-   - [ ] Measure small DeepSeek expert batches and verify placement against the original operator.
-   - [ ] Check changing Qwen Image inputs in a single process.
+   - [x] Measure small DeepSeek expert batches and verify placement against the original operator.
+   - [x] Check changing Qwen Image inputs in a single process.
+   - [ ] Check compact grouped activations against the DeepSeek and GLM production operators.
+   - [ ] Check direct and packet-based GLM expansion and the full GLM engine using a local prefix fixture.
+   - [ ] Recheck DeepSeek short-batch regressions and tune selection by shape.
+   - [ ] Check the active RAM block plan on nodes with unequal free memory.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -106,6 +110,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Keep full logits when the caller requests them. For greedy Mistral, copy only the winning value and local index per tile. One 32768-column slice including host transfer took 34.7 µs vs 130.8 µs on B1 and 40.9 µs vs 147.2 µs on B2. All 52 blocks of the staged text-only test matched the original, including speculative checks.
 - 2026-12-27. A scratch Mistral graph with only the eager experts mapped faulted on an unmapped page. Graph attention can select different experts. Repeat with all pages mapped, graph-specific warmup and per-layer expert trace verification on every rank. Keep this workload-specific experiment separate from resident 14-block timings. No changes to deployed services.
 
+- 2026-12-27. Keep full HCCL counts and skip the extra sequence rows only in the W4A16 branch with one row per rank and matching TP/EP groups. Check compact expansion with an independent stable sort and ACLNN inverse positions. Median single-token graph latency at context 64 fell from 30.20 to 26.05 ms. Six and eight sequences were slower and need a follow-up comparison. The 528 timing groups include 8 replays each. Compare greedy choices and top-three log-probability bits separately before timing.
+- 2026-12-27. Use the same SP size for the Qwen Image cache check. A four-rank comparison gave different bytes from an eight-rank run. Ten requests at SP8, including a width and height swap and same-length prompt changes, matched five fresh SP8 inputs exactly in both latents and PNGs.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -123,6 +130,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - H3 sharded uploads use `minimax_h3/minimax_h3_e2e.cpp` and `qwen_common/qwen_cann_nz_ops.h`. The cold and cached runs are in `910b2/h3_replicated.csv`.
 - H3 attention uses `tests/compare_h3_sol_aiv.py`. See `h3_sol.csv`, `h3_cpu_projection.csv` and `910b2/h3_final.csv` for final attention, CPU and whole-model results.
 - Router and greedy tests use `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py`, `tests/compare_mistral_{aiv,logits}.py`. Results are in `router.csv`, `mistral*.csv`.
+- Small expert tests run in `tests/compare_moe_dispatch_aiv.py`. See `deepseek_dispatch.csv`, `910b2/deepseek_dispatch_graph.csv` and `910b2/image_layout.csv` for this round.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist

@@ -202,6 +202,7 @@ pub struct CustomAivKernels {
     pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
     pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
     pub fn_unpack_mask_bf16_384: AclrtFuncHandle,
+    pub fn_unpack_route_small_bf16: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -257,6 +258,7 @@ impl CustomAivKernels {
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
             fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
+            fn_unpack_route_small_bf16: get_fn("dsv41_unpack_route_small_bf16")?,
             fn_unpack_mask_bf16_384: get_fn("dsv41_fused_unpack_mask_bf16_384")?,
         })
     }
@@ -4516,6 +4518,58 @@ pub mod ops {
                 )
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_unpack_mask_bf16_384)",
+        )
+    }
+
+    /// Directly expand up to eight BF16 EP rows for GroupedMatmulV5.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dsv41_unpack_route_small_bf16(
+        ctx: &DeviceCtx,
+        packets: &Tensor,
+        expanded: &mut Tensor,
+        indices: &mut Tensor,
+        counts: &mut Tensor,
+        masked: &mut Tensor,
+        first: i64,
+        last: i64,
+    ) -> Result<()> {
+        let rows = packets.shape[0];
+        debug_assert!((1..=8).contains(&rows) && (1..=64).contains(&(last - first)));
+        #[repr(C)]
+        struct Args {
+            packets: *mut c_void,
+            expanded: *mut c_void,
+            indices: *mut c_void,
+            counts: *mut c_void,
+            masked: *mut c_void,
+            rows: i64,
+            first: i64,
+            last: i64,
+        }
+        let mut args = Args {
+            packets: packets.buf.ptr,
+            expanded: expanded.buf.ptr,
+            indices: indices.buf.ptr,
+            counts: counts.buf.ptr,
+            masked: masked.buf.ptr,
+            rows,
+            first,
+            last,
+        };
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_unpack_route_small_bf16,
+                    rows as u32 + 1,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_unpack_route_small_bf16)",
         )
     }
 
