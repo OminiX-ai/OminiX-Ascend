@@ -20,6 +20,8 @@ B1 is reserved for the deployed DeepSeek service. All additional experiments use
 
 All 82 tests in the clean aarch64 workspace passed with the DeepSeek KV address guard. This includes tests at 64 simultaneous sequences and across a C2 block boundary.
 
+The B2 GLM prefix run matched all 91,163,560 bytes in TP8 and 182,327,120 bytes in DP2/TP4 across all four processes per mode. The two DeepSeek vector experiments covered 30 shapes, 2,176 paired timing groups and 19,584 measured forward calls. The vector option beat the original operators on 26 shapes. Each chip type also passed 151 weighted restoration checks.
+
 ## 4. Architecture target
 
 ```text
@@ -64,12 +66,14 @@ All 82 tests in the clean aarch64 workspace passed with the DeepSeek KV address 
    - [x] Check direct and packet-based GLM expansion and the full GLM engine using a local prefix fixture.
    - [ ] Recheck DeepSeek short-batch regressions and tune selection by shape.
    - [x] Check the active RAM block plan on nodes with unequal free memory.
-   - [ ] Benchmark weighted expert output restoration and padded dispatch on both chip types.
+   - [x] Benchmark weighted expert output restoration and padded dispatch on both chip types.
    - [x] Verify image weight conversion on both checkpoints and on nonzero device groups.
    - [x] Verify speech weight conversion with real checkpoint bytes on both chips.
    - [x] Check the DeepSeek replay allocator, KV bounds and compressed carry boundaries in Rust.
-   - [ ] Evaluate B2 vector rank and expert grouping with full graph replays.
+   - [x] Evaluate B2 vector rank and expert grouping with full graph replays.
    - [ ] Compare speech GEMV and code predictor changes on B2.
+   - [ ] Check buffer lifetimes for the GLM and DeepSeek expert paths and the DSpark top-3 packet.
+   - [ ] Test a full-depth GLM text and MTP fixture if device memory permits.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -142,6 +146,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. An isolated B2 replay with the old synthetic block stride addressed C2 outside its 128-block pool at 40 sequences and faulted at 48. Discard that run. Give each replay row distinct nonzero blocks in each pool and require enough space before dispatch. Use 224 SWA blocks for the B2 runs. The 16 × 1200 case needs at least 161 including the reserved block.
 - 2026-12-27. Reject short tables, negative and oversized IDs, invalid carry slots and inconsistent KV positions before broadcasting to workers. Treat zero as a valid retired or padding block. Preserve the C1 fallback for older callers and account for the negotiated RAM pool.
 
+- 2026-12-27. Use 1,024-token prefill chunks in both GLM runners. An older direct harness changed chunk boundaries and exceeded the DP2 temporary arena. Exclude it from the comparison.
+- 2026-12-27. Retain ACLNN expert restoration. Against the short expert path the two custom variants lost on 8 of 13 and 5 of 7 relevant shapes. Retain only 64-token contexts from these older trials.
+- 2026-12-27. Run the 30-shape B2 sweep after replacing the unsafe synthetic block layout. Check greedy choices and top-three log probabilities before timing each configuration. Record vector, sparse and padding variants separately.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -165,6 +173,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - DeepSeek negotiates HBM and active RAM in `deepseek-v41-ascend/src/{cluster,model}.rs`. Run `cargo test -p deepseek-v41-ascend --lib cluster::tests` for two- and four-node loopback and wire compatibility checks.
 - Weight loading uses `qwen_common/qwen_{gguf_reader,speech_weights,cann_weight_loader}.h`, `qwen_common/ascend_kernels/weight_quant.h` and `qwen_image21/weight_load_barrier.h`. See `tests/check_weight_loaders.sh`, `tests/compare_weight_quant_aiv.py` and `{weight_quant,weight_upload,speech_load,image_load}.csv`.
 - For address validation see `deepseek-v41-ascend/src/model.rs` and `src/bin/parity_check.rs`. Run `cargo test -p deepseek-v41-ascend --lib kv_address_tests` and `cargo test -p deepseek-v41-ascend --bin dsv41-parity-check replay_blocks`.
+- Run `python3 docs/benchmarks/910b/check_replays.py` to validate `910b2/deepseek_{combine,vector}_graph.csv` and the two `glm_fixture.csv` files. The restoration microbenchmarks are in `moe_combine_experiment.csv`.
 
 ## 11. Session boot checklist
 
