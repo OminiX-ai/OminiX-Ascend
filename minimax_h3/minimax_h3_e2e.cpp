@@ -484,7 +484,7 @@ int main(int argc, char **argv) {
         for (int d = 48; d < 96; ++d) rope_sin_128[static_cast<size_t>(s) * 128 + d] = rope_sin_96[static_cast<size_t>(s) * 96 + d];
     }
 
-    // Build pi-Flow 2-step schedule & unique timestep table
+    // Build pi-Flow schedule & unique timestep table
     auto v_sched = h3::PiFlowScheduler::build(12.0f, steps);
     auto a_sched = h3::PiFlowScheduler::build(3.0f, steps);
     std::vector<float> ts;
@@ -644,7 +644,7 @@ int main(int argc, char **argv) {
     }
 
     // =========================================================================
-    // Phase 2B: Upload to 8x 910B, Capture 50L AclGraph, Run 2-Step Denoise!
+    // Phase 2B: Upload to 8x 910B, Capture 50L AclGraph, Run Denoise!
     // =========================================================================
     struct RankCtx {
         aclrtStream stream = nullptr;
@@ -673,17 +673,35 @@ int main(int argc, char **argv) {
                 qwen_cann::ensure_workspace(c.ws, c.ws_cap, 512ULL * 1024 * 1024);
                 auto &aiv = h3::H3AivRuntime::for_device(r); aiv.ensure_loaded(r);
 
-                // Upload each large matrix through reusable rank-local pinned
-                // memory. Otherwise eight concurrent synchronous copies can
-                // contend while pinning the same pageable host allocation.
-                void *staging = nullptr;
+                // Each sequence-parallel rank needs the same DiT weights.
+                // Transfer each byte from the host once, then concatenate the
+                // eight contiguous INT8 shards on every rank before NZ packing.
                 const size_t capacity = std::max({blocks_cpu[0].qkv_i8.size(), blocks_cpu[0].out_i8.size(),
-                                                  blocks_cpu[0].fc1_i8.size(), blocks_cpu[0].fc2_i8.size()});
+                                                  blocks_cpu[0].fc1_i8.size(), blocks_cpu[0].fc2_i8.size()}) / W;
+                void *staging = nullptr, *shard = nullptr;
+                alloc_dev(shard, capacity);
                 if (aclrtMallocHost(&staging, capacity) != ACL_SUCCESS) staging = nullptr;
-                auto stage = [&](const h3::Int8Matrix &weights) -> const int8_t * {
-                    if (!staging || weights.size() > capacity) return weights.data();
-                    std::memcpy(staging, weights.data(), weights.size());
-                    return static_cast<const int8_t *>(staging);
+                auto replicate = [&](qwen_cann::W8A8Weight &out, const h3::Int8Matrix &w,
+                                     const std::vector<float> &sc, int k, int n, int layer) {
+                    auto gather = [&](void *dst, size_t bytes) {
+                        if (bytes != w.size()) return false;
+                        const size_t part = bytes / W;
+                        if (bytes % W || part > capacity)
+                            return g_cann.aclrtMemcpy(dst, bytes, w.data(), bytes,
+                                                       ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
+                        const void *src = w.data() + part * r;
+                        if (staging) {
+                            std::memcpy(staging, src, part);
+                            src = staging;
+                        }
+                        return g_cann.aclrtMemcpy(shard, part, src, part, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS &&
+                               HcclAllGather(shard, dst, part, HCCL_DATA_TYPE_INT8, comms[r], c.stream) == HCCL_SUCCESS &&
+                               g_cann.aclrtSynchronizeStream(c.stream) == ACL_SUCCESS;
+                    };
+                    if (!out.init_i8_kn(c.stream, c.ws, c.ws_cap, sc.data(), k, n, true, gather)) {
+                        fprintf(stderr, "DiT weight upload failed on rank %d layer %d (%d x %d)\n", r, layer, k, n);
+                        std::exit(1);
+                    }
                 };
                 c.blks.resize(NL);
                 for (int i = 0; i < NL; ++i) {
@@ -693,11 +711,12 @@ int main(int argc, char **argv) {
                     upload_dev(bd.qn, bc.qn.data(), HD * 2);      upload_dev(bd.kn, bc.kn.data(), HD * 2);
                     upload_dev(bd.sh1, bc.sh1.data(), M_mod * D * 2); upload_dev(bd.sc1, bc.sc1.data(), M_mod * D * 2); upload_dev(bd.g1, bc.g1.data(), M_mod * D * 2);
                     upload_dev(bd.sh2, bc.sh2.data(), M_mod * D * 2); upload_dev(bd.sc2, bc.sc2.data(), M_mod * D * 2); upload_dev(bd.g2, bc.g2.data(), M_mod * D * 2);
-                    bd.qkv.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.qkv_i8), bc.qkv_sc.data(), D, 3 * H * HD, true, false);
-                    bd.out.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.out_i8), bc.out_sc.data(), H * HD, D, true, false);
-                    bd.fc1.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.fc1_i8), bc.fc1_sc.data(), D, 2 * FFN, true, false);
-                    bd.fc2.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.fc2_i8), bc.fc2_sc.data(), FFN, D, true, false);
+                    replicate(bd.qkv, bc.qkv_i8, bc.qkv_sc, D, 3 * H * HD, i);
+                    replicate(bd.out, bc.out_i8, bc.out_sc, H * HD, D, i);
+                    replicate(bd.fc1, bc.fc1_i8, bc.fc1_sc, D, 2 * FFN, i);
+                    replicate(bd.fc2, bc.fc2_i8, bc.fc2_sc, FFN, D, i);
                 }
+                qwen_cann::free_dev_ptr(shard);
                 if (staging) aclrtFreeHost(staging);
                 alloc_dev(c.x_loc, static_cast<size_t>(SL) * D * 2);
                 aclrtMemset(c.x_loc, static_cast<size_t>(SL) * D * 2, 0, static_cast<size_t>(SL) * D * 2);
@@ -785,7 +804,7 @@ int main(int argc, char **argv) {
     printf("[Phase 2] Uploaded 50L W8A8_NZ to 8x 910B + captured AclGraph(%s) in %.2f s\n",
            rctx[0].graph ? "OK" : "OFF", ms_since(t_up0) / 1000.0);
 
-    // Run 2-step rectified-flow Euler denoising!
+    // Run rectified-flow Euler denoising!
     auto t_den0 = Clock::now();
     // Reuse the projection storage for modulation and the last hidden state.
     std::vector<float> video_hidden, audio_hidden;
@@ -1031,8 +1050,8 @@ int main(int argc, char **argv) {
 
     printf("[Phase 3] SolH3DWDHead=%.1f ms | AudioVAE=%.1f ms (rms=%.4f nans=%d) | PNG+Storyboard=%s\n",
            dwd_ms, audio_ms, rms, nans, png_ok ? "OK" : "FAIL");
-    printf("=== DONE! DiT(2-step)=%.2fs | Decode=%.2fs | Out: %s + %s + %s ===\n",
-           dit_s, ms_since(t_dec0) / 1000.0, png_path.c_str(), f0_path.c_str(), wav_path.c_str());
+    printf("=== DONE! DiT(%d-step)=%.2fs | Decode=%.2fs | Out: %s + %s + %s ===\n",
+           steps, dit_s, ms_since(t_dec0) / 1000.0, png_path.c_str(), f0_path.c_str(), wav_path.c_str());
 
     for (int r = 0; r < W; ++r) HcclCommDestroy(comms[r]);
     aclFinalize();

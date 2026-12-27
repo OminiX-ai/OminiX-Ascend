@@ -118,6 +118,19 @@ struct W8A8Weight {
                            const int8_t *w_kn, const float *scale_n,
                            int64_t k_dim, int64_t n_dim, bool want_nz = true,
                            bool also_rm = false) {
+        auto upload = [&](void *dst, size_t bytes) {
+            return g_cann.aclrtMemcpy(dst, bytes, w_kn, bytes, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
+        };
+        return init_i8_kn(stream, ws, ws_cap, scale_n, k_dim, n_dim, want_nz, upload,
+                          also_rm ? w_kn : nullptr);
+    }
+
+    // Populate the ND device matrix before the optional NZ conversion.
+    // The producer must finish before returning, including on the ND fallback.
+    template<class Fill>
+    bool init_i8_kn(aclrtStream stream, void *&ws, size_t &ws_cap,
+                    const float *scale_n, int64_t k_dim, int64_t n_dim,
+                    bool want_nz, Fill fill, const int8_t *w_kn = nullptr) {
         release();
         K = k_dim;
         N = n_dim;
@@ -137,7 +150,7 @@ struct W8A8Weight {
             release();
             return false;
         }
-        if (also_rm && (K & 1023) == 0 && (N & 15) == 0) {
+        if (w_kn && (K & 1023) == 0 && (N & 15) == 0) {
             // Cache-blocked multi-threaded transpose [K, N] -> [N, K] (<5ms/matrix!)
             std::vector<int8_t> w_rm(w_bytes);
             const int n_thr = (w_bytes >= (4ULL << 20)) ? 16 : 1;
@@ -184,8 +197,7 @@ struct W8A8Weight {
             release();
             return false;
         }
-        if (g_cann.aclrtMemcpy(nd_dev, w_bytes, w_kn, w_bytes,
-                               ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+        if (!fill(nd_dev, w_bytes)) {
             free_dev_ptr(nd_dev);
             release();
             return false;

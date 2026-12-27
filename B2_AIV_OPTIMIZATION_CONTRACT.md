@@ -46,7 +46,8 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Check the private image and H3 kernels, non-aligned VAE sizes and media outputs.
    - [x] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
    - [x] Check Mistral private kernels, native operator tests and distributed inference with synthetic weights.
-   - [ ] Compare H3 sharded upload and attention changes on real video and multiple-input cases.
+   - [x] Verify H3 sharded weight uploads with both newly computed and mapped weights.
+   - [ ] Compare H3 attention and decoder changes on real video and multiple-input cases.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
 
@@ -91,6 +92,7 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Reuse the Qwen Image rotary tables and attention mask only for a matching layout. Changing any dimension invalidates the cached values. For unaligned VAE rows compare against an independent reference or a padded original, then require image repeats to match.
 - 2026-12-27. Retain ordered double accumulation for H3 CPU projections. Quantized cache bytes matched the original for all 50 layers, including a fresh weight fold. Map cached weights read-only, replace the file atomically and release mappings after all ranks join.
 - 2026-12-27. Verify all three H3 sizes including a three-step run. Original and candidate MP4, WAV, storyboard, first frame and middle frame matched for each. Keep the cache and upload timings separate because mapping defers page reads.
+- 2026-12-27. Divide the 50-layer weights into eight contiguous host shards and rebuild the complete device tensor with HCCL before NZ conversion. Each INT8 matrix crosses the host bus once. Keep a direct-copy path for a non-divisible matrix. Three cached inputs, a repeat and a complete cold run matched the original. The cold check compared the text embeddings and the entire weight cache as well as the media.
 
 ## 9. Parallelism playbook
 
@@ -106,6 +108,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Speech measurements use `tests/compare_speech_aiv.py` and `tests/compare_tts_projection_aiv.py`. Per-host ASR, generation and streaming results are in `speech_model.csv`.
 - For the additional decoder cases see `tests/compare_rope_aiv.py`, `tests/compare_pool_aiv.py` and `tests/compare_indices_aiv.py`. Timing files are `rope.csv`, `pool.csv` and `indices.csv`.
 - Visual and speech headers and tests use `tests/compare_media_aiv.sh BASELINE DEVICE TRIALS`. The H3 CPU checks are `tests/compare_h3_{linear,weights,cache}.cpp`. Raw image and video timings and hashes are in `910b2/image_model.csv` and `910b2/h3_model.csv`.
+- H3 sharded uploads use `minimax_h3/minimax_h3_e2e.cpp` and `qwen_common/qwen_cann_nz_ops.h`. The cold and cached runs are in `910b2/h3_replicated.csv`.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist
