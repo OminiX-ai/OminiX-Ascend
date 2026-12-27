@@ -19,8 +19,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -113,8 +115,17 @@ public:
         const int S_local = (((N_tot + W - 1) / W + 63) / 64) * 64;
         const int N_pad = S_local * W;
 
+        // Large host tensors are filled completely by their producers.
+        // Avoid a serial zero pass over several GiB before the parallel work.
+        auto copy = [](void *dst, const void *src, size_t bytes, aclrtMemcpyKind kind) {
+            if (g_cann.aclrtMemcpy(dst, bytes, src, bytes, kind) != ACL_SUCCESS) {
+                std::fprintf(stderr, "H3 decoder transfer failed (%zu bytes)\n", bytes);
+                std::exit(1);
+            }
+        };
         // 1. MiniMaxH3DWDAdaLayerNormOut: LayerNorm(no affine, eps=1e-5) * (1 + scale) + shift
-        std::vector<uint16_t> feat_h(static_cast<size_t>(N_patch) * 5376);
+        const size_t feat_size = static_cast<size_t>(N_patch) * 5376;
+        std::unique_ptr<uint16_t[]> feat_h(new uint16_t[feat_size]);
         #pragma omp parallel for schedule(static)
         for (int r = 0; r < N_patch; ++r) {
             const float *src = &x_vid[static_cast<size_t>(r) * 5376];
@@ -132,7 +143,9 @@ public:
         }
 
         // 2. feature_expand on NPU 0 (FP16 Cube GEMM: [N_patch, 5376] x [5376, 8192] + bias -> ~5 ms!)
-        std::vector<uint16_t> xg_h(static_cast<size_t>(N_tot) * D, 0);
+        std::unique_ptr<uint16_t[]> xg_h(new uint16_t[static_cast<size_t>(N_pad) * D]);
+        // The register, class and padding rows do not all have explicit writers.
+        std::fill_n(xg_h.get() + static_cast<size_t>(N) * D, static_cast<size_t>(N_pad - N) * D, 0);
         {
             g_cann.aclrtSetDevice(0);
             aclrtStream s0 = nullptr; g_cann.aclrtCreateStream(&s0);
@@ -140,31 +153,28 @@ public:
             qwen_cann::ensure_workspace(ws0, ws0_cap, 256ULL * 1024 * 1024);
 
             void *in_d, *w_d, *b_d, *out_d;
-            upload_dev(in_d, feat_h.data(), feat_h.size() * 2);
+            upload_dev(in_d, feat_h.get(), feat_size * 2);
+            feat_h.reset();
             build_f16_kn(fe_w_.data(), 8192, 5376, w_d);
             upload_f16_vec(b_d, fe_b_);
             alloc_dev(out_d, static_cast<size_t>(N_patch) * 8192 * 2);
             run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, out_d, N_patch, 5376, 8192);
             g_cann.aclrtSynchronizeStream(s0);
 
-            std::vector<uint16_t> exp_h(static_cast<size_t>(N_patch) * 8192);
-            g_cann.aclrtMemcpy(exp_h.data(), exp_h.size() * 2, out_d, exp_h.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST);
+            const size_t expanded = static_cast<size_t>(N_patch) * 8192;
+            std::unique_ptr<uint16_t[]> exp_h(new uint16_t[expanded]);
+            copy(exp_h.get(), out_d, expanded * 2, ACL_MEMCPY_DEVICE_TO_HOST);
             for (void *p : {in_d, w_d, b_d, out_d, ws0}) qwen_cann::free_dev_ptr(p);
             g_cann.aclrtDestroyStream(s0);
 
             // Spatial 2x2 unpack: [t, ph, pw, 2, 2, 2048] -> [t, ph*2, pw*2, 2048]
             #pragma omp parallel for schedule(static)
-            for (int ti = 0; ti < t_lat; ++ti) {
-                for (int py = 0; py < patch_h; ++py) {
-                    for (int px = 0; px < patch_w; ++px) {
-                        size_t src_p = static_cast<size_t>((ti * patch_h + py) * patch_w + px) * 4 * D;
-                        for (int dy = 0; dy < 2; ++dy) {
-                            for (int dx = 0; dx < 2; ++dx) {
-                                size_t dst_tok = static_cast<size_t>((ti * h_lat + (py * 2 + dy)) * w_lat + (px * 2 + dx));
-                                std::memcpy(&xg_h[dst_tok * D], &exp_h[src_p + (dy * 2 + dx) * D], D * 2);
-                            }
-                        }
-                    }
+            for (int y = 0; y < t_lat * patch_h; ++y) {
+                for (int x = 0; x < patch_w; ++x) {
+                    const size_t patch = (static_cast<size_t>(y) * patch_w + x) * 4;
+                    const size_t top = (static_cast<size_t>(y) * w_lat + x) * 2;
+                    std::memcpy(&xg_h[top * D], &exp_h[patch * D], 2 * D * sizeof(uint16_t));
+                    std::memcpy(&xg_h[(top + w_lat) * D], &exp_h[(patch + 2) * D], 2 * D * sizeof(uint16_t));
                 }
             }
             // Append nb * 5 global tokens (4 register_tokens + 1 zero cls)
@@ -183,7 +193,6 @@ public:
         SolGeometryCPU go_cpu = SolGeometryCPU::build(t_lat, h_lat, w_lat, true);
 
         // 4. Run 8-layer SolDWDBlock TP=8 + SP=8 W8A8_NZ across all 8 NPUs!
-        std::vector<uint16_t> x_out_h(static_cast<size_t>(N) * D);
         std::vector<std::thread> ths;
         for (int r = 0; r < W; ++r) {
             ths.emplace_back([&, r]() {
@@ -278,7 +287,7 @@ public:
 
                 void *xg_loc, *ql_i8, *ql_sc, *qf_i8, *qf_sc, *qkv_d, *q_d, *k_d, *v_d;
                 void *qg_d, *kg_d, *vg_d, *og_d, *qw_d, *kw_d, *vw_d, *ow_d;
-                void *o_i8, *o_sc, *o_part, *attn_loc, *fc1_d, *swi_f16, *mlp_part, *mlp_loc, *xg_full;
+                void *o_i8, *o_sc, *o_part, *attn_loc, *fc1_d, *swi_f16, *mlp_part, *mlp_loc;
                 alloc_dev(xg_loc, static_cast<size_t>(S_local) * D * 2);
                 alloc_dev(ql_i8, static_cast<size_t>(S_local) * D);
                 alloc_dev(ql_sc, static_cast<size_t>(S_local + 64) * 4);
@@ -304,14 +313,9 @@ public:
                 alloc_dev(swi_f16, static_cast<size_t>(N_pad) * FL * 2);
                 alloc_dev(mlp_part, static_cast<size_t>(N_pad) * D * 2);
                 alloc_dev(mlp_loc, static_cast<size_t>(S_local) * D * 2);
-                alloc_dev(xg_full, static_cast<size_t>(N_pad) * D * 2);
-
-                std::vector<uint16_t> init_h(static_cast<size_t>(S_local) * D, 0);
-                for (int i = 0; i < S_local; ++i) {
-                    int gr = r * S_local + i;
-                    if (gr < N_tot) std::memcpy(&init_h[static_cast<size_t>(i) * D], &xg_h[static_cast<size_t>(gr) * D], D * 2);
-                }
-                g_cann.aclrtMemcpy(xg_loc, init_h.size() * 2, init_h.data(), init_h.size() * 2, ACL_MEMCPY_HOST_TO_DEVICE);
+                // Each rank exclusively owns its padded row range on the host.
+                uint16_t *local = xg_h.get() + static_cast<size_t>(r) * S_local * D;
+                copy(xg_loc, local, static_cast<size_t>(S_local) * D * 2, ACL_MEMCPY_HOST_TO_DEVICE);
 
                 aclTensor *tqf_i8 = mk2(qf_i8, N_pad, D, ACL_INT8), *tqf_sc = mk1(qf_sc, N_pad, ACL_FLOAT);
                 aclTensor *tqkv = mk2(qkv_d, N_pad, HL * 3 * 64, ACL_FLOAT16);
@@ -368,11 +372,14 @@ public:
                         dec.launch_dwd_scale_res(stream, xg_loc, mlp_loc, b.s2, S_local, D);
                     }
                 }
-                HcclAllGather(xg_loc, xg_full, static_cast<uint64_t>(S_local) * D, HCCL_DATA_TYPE_FP16, comms[r], stream);
-                g_cann.aclrtSynchronizeStream(stream);
-                if (r == 0) {
-                    g_cann.aclrtMemcpy(x_out_h.data(), x_out_h.size() * 2, xg_full, x_out_h.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST);
+                // The CPU consumes all rows next. Read directly into disjoint
+                // host slices after the final residual, without an all-gather.
+                if (g_cann.aclrtSynchronizeStream(stream) != ACL_SUCCESS) {
+                    std::fprintf(stderr, "H3 decoder failed on rank %d\n", r);
+                    std::exit(1);
                 }
+                const int rows = std::min(S_local, N - r * S_local);
+                if (rows > 0) copy(local, xg_loc, static_cast<size_t>(rows) * D * 2, ACL_MEMCPY_DEVICE_TO_HOST);
 
                 for (auto *t : {tqf_i8, tqf_sc, tqkv, to_i8, to_sc, to_p, tfc1}) g_cann.aclDestroyTensor(t);
                 for (auto &b : blks) {
@@ -385,7 +392,7 @@ public:
                                 go.cos, go.sin, go.gq, go.gk, go.gm, go.wq, go.wk, go.wm, go.wo,
                                 xg_loc, ql_i8, ql_sc, qf_i8, qf_sc, qkv_d, q_d, k_d, v_d,
                                 qg_d, kg_d, vg_d, og_d, qw_d, kw_d, vw_d, ow_d,
-                                o_i8, o_sc, o_part, attn_loc, fc1_d, swi_f16, mlp_part, mlp_loc, xg_full, ws})
+                                o_i8, o_sc, o_part, attn_loc, fc1_d, swi_f16, mlp_part, mlp_loc, ws})
                     qwen_cann::free_dev_ptr(p);
                 g_cann.aclrtDestroyStream(stream);
             });
@@ -397,26 +404,33 @@ public:
         std::vector<int> first_t, rest_t;
         for (int ti = 0; ti < t_lat; ++ti) { if (ti % SOL_BLOCK == 0) first_t.push_back(ti); else rest_t.push_back(ti); }
 
-        std::vector<uint16_t> xf_h(static_cast<size_t>(first_t.size()) * hw * D);
-        std::vector<uint16_t> xr_h(static_cast<size_t>(rest_t.size()) * hw * D);
-        auto ln_rows = [&](const std::vector<int> &tlist, std::vector<uint16_t> &dst_h) {
+        std::unique_ptr<uint16_t[]> norm(new uint16_t[static_cast<size_t>(N) * D]);
+        uint16_t *xf_h = norm.get(), *xr_h = xf_h + first_t.size() * hw * D;
+        auto ln_rows = [&](const std::vector<int> &tlist, uint16_t *dst_h) {
             #pragma omp parallel for schedule(static)
             for (size_t idx = 0; idx < tlist.size() * static_cast<size_t>(hw); ++idx) {
                 int gi = static_cast<int>(idx / hw), p = static_cast<int>(idx % hw);
-                const uint16_t *src = &x_out_h[(static_cast<size_t>(tlist[gi]) * hw + p) * D];
-                double sum = 0.0; for (int d = 0; d < D; ++d) sum += f16_to_f32(src[d]);
+                const uint16_t *src = &xg_h[(static_cast<size_t>(tlist[gi]) * hw + p) * D];
+                float row[SOL_DIM];
+                double sum = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    row[d] = f16_to_f32(src[d]);
+                    sum += row[d];
+                }
                 double mean = sum / D, var = 0.0;
-                for (int d = 0; d < D; ++d) { double v = f16_to_f32(src[d]) - mean; var += v * v; }
+                for (int d = 0; d < D; ++d) { double v = row[d] - mean; var += v * v; }
                 float inv = static_cast<float>(1.0 / std::sqrt(var / D + SOL_NORM_EPS));
                 uint16_t *dst = &dst_h[idx * D];
-                for (int d = 0; d < D; ++d) dst[d] = f32_to_f16((static_cast<float>(f16_to_f32(src[d]) - mean) * inv) * norm_out_w_[d] + norm_out_b_[d]);
+                for (int d = 0; d < D; ++d) dst[d] = f32_to_f16((static_cast<float>(row[d] - mean) * inv) * norm_out_w_[d] + norm_out_b_[d]);
             }
         };
         ln_rows(first_t, xf_h);
         ln_rows(rest_t, xr_h);
 
-        std::vector<uint16_t> ff_out_h(static_cast<size_t>(first_t.size()) * hw * 768);
-        std::vector<uint16_t> rr_out_h(static_cast<size_t>(rest_t.size()) * hw * 3072);
+        xg_h.reset();
+        const size_t ff_size = first_t.size() * hw * 768;
+        const size_t rr_size = rest_t.size() * hw * 3072;
+        std::unique_ptr<uint16_t[]> ff_out_h(new uint16_t[ff_size]), rr_out_h(new uint16_t[rr_size]);
         {
             g_cann.aclrtSetDevice(0);
             aclrtStream s0 = nullptr; g_cann.aclrtCreateStream(&s0);
@@ -426,35 +440,46 @@ public:
             if (!first_t.empty()) {
                 int64_t M = static_cast<int64_t>(first_t.size()) * hw;
                 void *in_d, *w_d, *b_d, *o_d;
-                upload_dev(in_d, xf_h.data(), xf_h.size() * 2);
+                upload_dev(in_d, xf_h, static_cast<size_t>(M) * D * 2);
                 build_f16_kn(ff_proj_w_.data(), 768, D, w_d);
                 upload_f16_vec(b_d, ff_proj_b_);
                 alloc_dev(o_d, static_cast<size_t>(M) * 768 * 2);
                 run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, o_d, M, D, 768);
                 g_cann.aclrtSynchronizeStream(s0);
-                g_cann.aclrtMemcpy(ff_out_h.data(), ff_out_h.size() * 2, o_d, ff_out_h.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST);
+                copy(ff_out_h.get(), o_d, ff_size * 2, ACL_MEMCPY_DEVICE_TO_HOST);
                 for (void *p : {in_d, w_d, b_d, o_d}) qwen_cann::free_dev_ptr(p);
             }
             if (!rest_t.empty()) {
                 int64_t M = static_cast<int64_t>(rest_t.size()) * hw;
                 void *in_d, *w_d, *b_d, *o_d;
-                upload_dev(in_d, xr_h.data(), xr_h.size() * 2);
+                upload_dev(in_d, xr_h, static_cast<size_t>(M) * D * 2);
                 build_f16_kn(proj_w_.data(), 3072, D, w_d);
                 upload_f16_vec(b_d, proj_b_);
                 alloc_dev(o_d, static_cast<size_t>(M) * 3072 * 2);
                 run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, o_d, M, D, 3072);
                 g_cann.aclrtSynchronizeStream(s0);
-                g_cann.aclrtMemcpy(rr_out_h.data(), rr_out_h.size() * 2, o_d, rr_out_h.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST);
+                copy(rr_out_h.get(), o_d, rr_size * 2, ACL_MEMCPY_DEVICE_TO_HOST);
                 for (void *p : {in_d, w_d, b_d, o_d}) qwen_cann::free_dev_ptr(p);
             }
             qwen_cann::free_dev_ptr(ws0);
             g_cann.aclrtDestroyStream(s0);
         }
 
+        norm.reset();
         // Unpatchify + RGB affine decode: clip(raw * half_std + half_bias, 0, 1) * 255
         const int H_px = h_lat * 16, W_px = w_lat * 16;
+        // Each FP16 code maps to one byte per channel. Keep the original
+        // FP32 multiply-add and rounding when constructing the lookup table.
         const float half_std[3]  = {0.229f, 0.224f, 0.225f};
         const float half_bias[3] = {0.485f, 0.456f, 0.406f};
+        std::vector<uint8_t> lut(3 * 65536);
+        for (int i = 0; i < 65536; ++i) {
+            const float v = f16_to_f32(static_cast<uint16_t>(i));
+            for (int c = 0; c < 3; ++c) {
+                float y = std::max(0.0f, std::min(1.0f, v * half_std[c] + half_bias[c]));
+                lut[c * 65536 + i] = static_cast<uint8_t>(std::lrintf(y * 255.0f));
+            }
+        }
         std::vector<uint8_t> rgb(static_cast<size_t>(num_frames) * H_px * W_px * 3, 0);
 
         int f_out = 0, fi = 0, ri = 0;
@@ -475,9 +500,8 @@ public:
                             uint8_t *row_p = frame_dst + (static_cast<size_t>(hy * 16 + py) * W_px + wx * 16) * 3;
                             for (int px = 0; px < 16; ++px) {
                                 for (int c = 0; c < 3; ++c) {
-                                    float v = f16_to_f32(tok[((c * nf_blk + dt) * 16 + py) * 16 + px]);
-                                    float rgb_f = std::max(0.0f, std::min(1.0f, v * half_std[c] + half_bias[c]));
-                                    row_p[px * 3 + c] = static_cast<uint8_t>(std::lrintf(rgb_f * 255.0f));
+                                    const uint16_t v = tok[((c * nf_blk + dt) * 16 + py) * 16 + px];
+                                    row_p[px * 3 + c] = lut[c * 65536 + v];
                                 }
                             }
                         }

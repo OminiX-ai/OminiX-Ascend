@@ -1950,28 +1950,36 @@ extern "C" __global__ __aicore__ void h3_sol_route_topk_f16(
     union { uint32_t u; float f; } sc_u;
     sc_u.u = static_cast<uint32_t>(scale_bits);
     const float scale = sc_u.f;
-    const int32_t n_blk = nb_k_pad / 64; // <= 16
+    if (k_top < 1 || k_top > nb_k || nb_k > nb_k_pad || n_omit != nb_k - k_top) return;
     const int32_t total_jobs = HL * nb_q;
 
     const int32_t bid  = static_cast<int32_t>(GetBlockIdx());
     const int32_t bnum = static_cast<int32_t>(GetBlockNum());
 
+    // A compare mask occupies whole 32-byte blocks (256 lanes).
+    const int32_t cap = (nb_k_pad + 255) & ~255;
     TPipe pipe;
-    TBuf<TPosition::VECCALC> b_r16, b_sc, b_bo, b_red, b_mark, b_top, b_omit;
+    TBuf<TPosition::VECCALC> b_r16, b_sc, b_bo, b_sorted, b_tmp, b_idx, b_mark, b_top, b_omit, b_mask;
     pipe.InitBuffer(b_r16,  nb_k_pad * sizeof(half));
-    pipe.InitBuffer(b_sc,   nb_k_pad * sizeof(float));
+    pipe.InitBuffer(b_sc,   cap * sizeof(float));
     pipe.InitBuffer(b_bo,   nb_k_pad * sizeof(float));
-    pipe.InitBuffer(b_red,  64 * sizeof(float));
-    pipe.InitBuffer(b_mark, nb_k_pad * sizeof(int32_t));
-    pipe.InitBuffer(b_top,  top_str * sizeof(int32_t));
-    pipe.InitBuffer(b_omit, omit_str * sizeof(int32_t));
+    pipe.InitBuffer(b_sorted, 2 * nb_k_pad * sizeof(float));
+    pipe.InitBuffer(b_tmp, 2 * nb_k_pad * sizeof(float));
+    pipe.InitBuffer(b_idx, nb_k_pad * sizeof(int32_t));
+    pipe.InitBuffer(b_mark, cap * sizeof(float));
+    pipe.InitBuffer(b_mask, cap / 8);
+    auto mask = b_mask.Get<uint8_t>();
+    pipe.InitBuffer(b_top,  nb_k_pad * sizeof(int32_t));
+    pipe.InitBuffer(b_omit, nb_k_pad * sizeof(int32_t));
 
     LocalTensor<half>     u_r16   = b_r16.Get<half>();
     LocalTensor<float>    u_sc    = b_sc.Get<float>();
     LocalTensor<float>    u_bo    = b_bo.Get<float>();
-    LocalTensor<float>    u_red   = b_red.Get<float>();
-    LocalTensor<uint32_t> u_red_u = b_red.Get<uint32_t>();
-    LocalTensor<int32_t>  u_mark  = b_mark.Get<int32_t>();
+    auto ordered = b_sorted.Get<float>();
+    auto tmp = b_tmp.Get<float>();
+    auto idx = b_idx.Get<int32_t>();
+    CreateVecIndex(idx, int32_t(0), nb_k_pad);
+    auto u_mark = b_mark.Get<float>();
     LocalTensor<int32_t>  u_top   = b_top.Get<int32_t>();
     LocalTensor<int32_t>  u_omit  = b_omit.Get<int32_t>();
 
@@ -1987,7 +1995,10 @@ extern "C" __global__ __aicore__ void h3_sol_route_topk_f16(
         const int32_t qi = job % nb_q;
         DataCopy(u_r16, g_r[static_cast<int64_t>(job) * nb_k_pad], nb_k_pad);
         DataCopy(u_bo,  g_bo[static_cast<int64_t>(qi) * nb_k_pad], nb_k_pad);
-        Duplicate(u_mark, static_cast<int32_t>(0), nb_k_pad);
+        Duplicate(u_mark, 0.0f, cap);
+        if (cap > nb_k_pad) Duplicate(u_sc[nb_k_pad], -2.0e30f, cap - nb_k_pad);
+        Duplicate(u_top, int32_t(0), top_str);
+        Duplicate(u_omit, int32_t(0), omit_str);
         PipeBarrier<PIPE_ALL>();
 
         Cast(u_sc, u_r16, RoundMode::CAST_NONE, nb_k_pad);
@@ -1997,35 +2008,33 @@ extern "C" __global__ __aicore__ void h3_sol_route_topk_f16(
         Add(u_sc, u_sc, u_bo, nb_k_pad);
         PipeBarrier<PIPE_V>();
 
-        // Exact Top-K via hardware WholeReduceMax (n_blk <= 8 blocks of 64!)
-        for (int32_t k = 0; k < k_top; ++k) {
-            WholeReduceMax<float>(u_red, u_sc, 64, n_blk, 1, 1, 8);
-            PipeBarrier<PIPE_ALL>();
-            float best_v = -3.0e30f;
-            int32_t best_i = 0;
-            for (int32_t b = 0; b < n_blk; ++b) {
-                float v = u_red.GetValue(2 * b);
-                if (v > best_v) {
-                    best_v = v;
-                    best_i = b * 64 + static_cast<int32_t>(u_red_u.GetValue(2 * b + 1) & 63U);
-                }
-            }
-            u_mark.SetValue(best_i, 1);
-            u_sc.SetValue(best_i, -2.0e30f);
+        Sort<float, true>(ordered, u_sc, idx.ReinterpretCast<uint32_t>(), tmp, nb_k_pad / 32);
+        PipeBarrier<PIPE_ALL>();
+        // Most cutoffs are unique. Compact directly from the scores when
+        // possible. On ties, use the stable sort's first k source indices.
+        float cutoff = ordered.GetValue(2 * (k_top - 1));
+        const bool tied = k_top < nb_k && cutoff == ordered.GetValue(2 * k_top);
+        if (tied) {
+            auto rank = ordered.ReinterpretCast<uint32_t>();
+            for (int32_t k = 0; k < k_top; ++k)
+                u_mark.SetValue(rank.GetValue(2 * k + 1), 1.0f);
+            cutoff = 0.5f;
             PipeBarrier<PIPE_ALL>();
         }
-
-        // Emit sorted top_idx & omit_idx in ascending block order!
-        int32_t ti = 0, oi = 0;
-        for (int32_t b = 0; b < nb_k; ++b) {
-            if (u_mark.GetValue(b) != 0) {
-                if (ti < k_top) u_top.SetValue(ti++, b);
-            } else {
-                if (oi < n_omit) u_omit.SetValue(oi++, b);
-            }
+        // Select from the ascending iota to emit both lists in block order.
+        // Limit the gather to real keys and leave aligned padding at zero.
+        auto scores = tied ? u_mark : u_sc;
+        uint64_t count = 0;
+        const GatherMaskParams gp{1, 1, 8, 0};
+        CompareScalar(mask, scores, cutoff, CMPMODE::GE, cap);
+        PipeBarrier<PIPE_V>();
+        GatherMask(u_top, idx, mask.ReinterpretCast<uint32_t>(), true, uint32_t(nb_k), gp, count);
+        if (n_omit > 0) {
+            PipeBarrier<PIPE_V>();
+            CompareScalar(mask, scores, cutoff, CMPMODE::LT, cap);
+            PipeBarrier<PIPE_V>();
+            GatherMask(u_omit, idx, mask.ReinterpretCast<uint32_t>(), true, uint32_t(nb_k), gp, count);
         }
-        while (ti < top_str) u_top.SetValue(ti++, 0);
-        while (oi < omit_str) u_omit.SetValue(oi++, 0);
         PipeBarrier<PIPE_ALL>();
         DataCopy(g_top[static_cast<int64_t>(job) * top_str], u_top, top_str);
         if (n_omit > 0) {
@@ -2250,7 +2259,7 @@ extern "C" __global__ __aicore__ void h3_sol_merge_two_lse_f16(
     const bool has_om      = (has_omit_full64 != 0);
     const bool has_tail    = (tail_blk >= 0);
     constexpr int32_t HD   = 128;
-    constexpr int32_t TR   = 16; // 16 rows = 4 KB burst!
+    constexpr int32_t TR   = 64;
     constexpr float LN64   = 4.1588830833596715f;
 
     union { uint32_t u; float f; } su, ltu;
@@ -2267,18 +2276,23 @@ extern "C" __global__ __aicore__ void h3_sol_merge_two_lse_f16(
 
     TPipe pipe;
     TBuf<TPosition::VECCALC> b_e16, b_m16, b_q16, b_ef, b_mf, b_qf, b_kt, b_vt, b_le, b_lm, b_exp, b_red;
-    pipe.InitBuffer(b_e16, TR * HD * sizeof(half));   // 4 KB
-    pipe.InitBuffer(b_m16, TR * HD * sizeof(half));   // 4 KB
-    pipe.InitBuffer(b_q16, TR * HD * sizeof(half));   // 4 KB
-    pipe.InitBuffer(b_ef,  TR * HD * sizeof(float));  // 8 KB
-    pipe.InitBuffer(b_mf,  TR * HD * sizeof(float));  // 8 KB
-    pipe.InitBuffer(b_qf,  TR * HD * sizeof(float));  // 8 KB
-    pipe.InitBuffer(b_kt,  HD * sizeof(float));       // 512 B
-    pipe.InitBuffer(b_vt,  HD * sizeof(float));       // 512 B
-    pipe.InitBuffer(b_le,  TR * sizeof(float));       // 64 B
-    pipe.InitBuffer(b_lm,  TR * sizeof(float));       // 64 B
-    pipe.InitBuffer(b_exp, 3 * TR * sizeof(float));   // 192 B (48 floats)
-    pipe.InitBuffer(b_red, 2 * TR * sizeof(float));   // 128 B
+    pipe.InitBuffer(b_e16, TR * HD * sizeof(half));
+    pipe.InitBuffer(b_m16, TR * HD * sizeof(half));
+    pipe.InitBuffer(b_q16, TR * HD * sizeof(half));
+    pipe.InitBuffer(b_ef,  TR * HD * sizeof(float));
+    pipe.InitBuffer(b_mf,  TR * HD * sizeof(float));
+    pipe.InitBuffer(b_qf,  TR * HD * sizeof(float));
+    pipe.InitBuffer(b_kt,  HD * sizeof(float));
+    pipe.InitBuffer(b_vt,  HD * sizeof(float));
+    pipe.InitBuffer(b_le,  TR * sizeof(float));
+    pipe.InitBuffer(b_lm,  TR * sizeof(float));
+    pipe.InitBuffer(b_exp, 3 * TR * sizeof(float));
+    pipe.InitBuffer(b_red, 2 * TR * sizeof(float));
+
+    TBuf<TPosition::VECCALC> b_scale, b_buf;
+    pipe.InitBuffer(b_scale, TR * 8 * sizeof(float));
+    pipe.InitBuffer(b_buf, TR * sizeof(float));
+    auto scale_vec = b_scale.Get<float>(), buf = b_buf.Get<float>();
 
     LocalTensor<half>  u_e16 = b_e16.Get<half>(), u_m16 = b_m16.Get<half>(), u_q16 = b_q16.Get<half>();
     LocalTensor<float> u_ef  = b_ef.Get<float>(), u_mf  = b_mf.Get<float>(), u_qf  = b_qf.Get<float>();
@@ -2327,13 +2341,14 @@ extern "C" __global__ __aicore__ void h3_sol_merge_two_lse_f16(
 
         const int64_t row_off = (static_cast<int64_t>(hc) * bq + r0) * HD;
         const int64_t lse_off = static_cast<int64_t>(hc) * bq + r0;
-        const int32_t lse_cnt = (nr + 7) & ~7;
+        const DataCopyExtParams scores{1, uint32_t(valid_r * sizeof(float)), 0, 0, 0};
+        const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
 
         DataCopy(u_e16, g_ex[row_off], tot);
-        DataCopy(u_le,  g_le[lse_off], lse_cnt);
+        DataCopyPad(u_le, g_le[lse_off], scores, pad);
         if (has_om) {
             DataCopy(u_m16, g_om[row_off], tot);
-            DataCopy(u_lm,  g_lm[lse_off], lse_cnt);
+            DataCopyPad(u_lm, g_lm[lse_off], scores, pad);
         }
         if (has_tail) {
             DataCopy(u_q16, g_q[row_off], tot);
@@ -2341,48 +2356,71 @@ extern "C" __global__ __aicore__ void h3_sol_merge_two_lse_f16(
         PipeBarrier<PIPE_ALL>();
 
         Cast(u_ef, u_e16, RoundMode::CAST_NONE, tot);
-        if (has_om) Cast(u_mf, u_m16, RoundMode::CAST_NONE, tot);
+        auto ex = u_exp, om = u_exp[TR], tail = u_exp[2 * TR];
+        auto peak = buf;
+        if (has_om) {
+            Cast(u_mf, u_m16, RoundMode::CAST_NONE, tot);
+            Adds(u_lm, u_lm, LN64, valid_r);
+        }
         if (has_tail) {
             Cast(u_qf, u_q16, RoundMode::CAST_NONE, tot);
             PipeBarrier<PIPE_V>();
-            for (int32_t i = 0; i < valid_r; ++i) Mul(u_qf[i * HD], u_qf[i * HD], u_kt, HD);
+            // Broadcast the cached key across token rows. Keep both 64-wide
+            // sums in the same order as the original FP32 dot product.
+            const BinaryRepeatParams per_dim{1, 1, 1, 16, 16, 0};
+            Mul(u_qf, u_qf, u_kt, 64, valid_r, per_dim);
+            Mul(u_qf[64], u_qf[64], u_kt[64], 64, valid_r, per_dim);
             PipeBarrier<PIPE_V>();
             WholeReduceSum<float>(u_red, u_qf, 64, valid_r * 2, 1, 1, 8);
             PipeBarrier<PIPE_ALL>();
-        } else {
+            // Preserve the scalar fused multiply-add. Splitting it into
+            // vector multiply and add changes some FP16 output elements.
+            for (int32_t i = 0; i < valid_r; ++i)
+                tail.SetValue(i, (u_red.GetValue(2 * i) + u_red.GetValue(2 * i + 1)) * scale + log_tail);
             PipeBarrier<PIPE_ALL>();
         }
-
-        for (int32_t i = 0; i < valid_r; ++i) {
-            float l1 = u_le.GetValue(i);
-            float l2 = has_om ? (u_lm.GetValue(i) + LN64) : -1.0e30f;
-            float l3 = has_tail ? ((u_red.GetValue(2 * i) + u_red.GetValue(2 * i + 1)) * scale + log_tail) : -1.0e30f;
-            float mt = l1;
-            if (l2 > mt) mt = l2;
-            if (l3 > mt) mt = l3;
-            u_exp.SetValue(i,          l1 - mt);
-            u_exp.SetValue(TR + i,     l2 - mt);
-            u_exp.SetValue(2 * TR + i, l3 - mt);
-        }
-        for (int32_t i = valid_r; i < TR; ++i) {
-            u_exp.SetValue(i, 0.0f);
-            u_exp.SetValue(TR + i, -30.0f);
-            u_exp.SetValue(2 * TR + i, -30.0f);
-        }
-        PipeBarrier<PIPE_ALL>();
-        Exp(u_exp, u_exp, 3 * TR);
-        PipeBarrier<PIPE_ALL>();
-
-        for (int32_t i = 0; i < valid_r; ++i) {
-            float e1 = u_exp.GetValue(i);
-            float e2 = has_om ? u_exp.GetValue(TR + i) : 0.0f;
-            float e3 = has_tail ? u_exp.GetValue(2 * TR + i) : 0.0f;
-            float inv = 1.0f / (e1 + e2 + e3);
-            Muls(u_ef[i * HD], u_ef[i * HD], e1 * inv, HD);
-            if (has_om) Muls(u_mf[i * HD], u_mf[i * HD], e2 * inv, HD);
-            if (has_tail) Muls(u_qf[i * HD], u_vt, e3 * inv, HD);
-        }
         PipeBarrier<PIPE_V>();
+        if (has_om) Max(peak, u_le, u_lm, valid_r);
+        else Adds(peak, u_le, 0.0f, valid_r);
+        PipeBarrier<PIPE_V>();
+        if (has_tail) Max(peak, peak, tail, valid_r);
+        PipeBarrier<PIPE_V>();
+        Sub(ex, u_le, peak, valid_r);
+        if (has_om) Sub(om, u_lm, peak, valid_r);
+        if (has_tail) Sub(tail, tail, peak, valid_r);
+        PipeBarrier<PIPE_V>();
+        Exp(ex, ex, valid_r);
+        if (has_om) Exp(om, om, valid_r);
+        if (has_tail) Exp(tail, tail, valid_r);
+        PipeBarrier<PIPE_V>();
+
+        // Keep the scalar reciprocal to match rounding at FP16 ties.
+        auto denom = buf;
+        if (has_om) Add(denom, ex, om, valid_r);
+        else Adds(denom, ex, 0.0f, valid_r);
+        PipeBarrier<PIPE_V>();
+        if (has_tail) Add(denom, denom, tail, valid_r);
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t i = 0; i < valid_r; ++i)
+            u_le.SetValue(i, 1.0f / denom.GetValue(i));
+        PipeBarrier<PIPE_ALL>();
+        Mul(ex, ex, u_le, valid_r);
+        if (has_om) Mul(om, om, u_le, valid_r);
+        if (has_tail) Mul(tail, tail, u_le, valid_r);
+        PipeBarrier<PIPE_V>();
+
+        auto weight = [&](LocalTensor<float> dst, LocalTensor<float> src,
+                          LocalTensor<float> alpha, uint8_t stride) __aicore__ {
+            Brcb(scale_vec, alpha, uint8_t((valid_r + 7) / 8), BrcbRepeatParams(1, 8));
+            PipeBarrier<PIPE_V>();
+            const BinaryRepeatParams rp{1, 1, 0, 16, stride, 1};
+            Mul(dst, src, scale_vec, 64, valid_r, rp);
+            Mul(dst[64], src[64], scale_vec, 64, valid_r, rp);
+            PipeBarrier<PIPE_V>();
+        };
+        weight(u_ef, u_ef, ex, 16);
+        if (has_om) weight(u_mf, u_mf, om, 16);
+        if (has_tail) weight(u_qf, u_vt, tail, 0);
         if (has_om) {
             Add(u_ef, u_ef, u_mf, tot);
             PipeBarrier<PIPE_V>();

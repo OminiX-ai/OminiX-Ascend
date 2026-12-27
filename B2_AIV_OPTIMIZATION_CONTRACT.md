@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. Further attention and integration checks are ongoing.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 75 H3 attention cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. The baseline and optimized text-only Mistral runs on B1 agreed on 89,300,992 bytes of block values and logits with host-staged experts. Further integration checks are ongoing.
 
 ## 4. Architecture target
 
@@ -47,7 +47,10 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
    - [x] Check Mistral private kernels, native operator tests and distributed inference with synthetic weights.
    - [x] Verify H3 sharded weight uploads with both newly computed and mapped weights.
-   - [ ] Compare H3 attention and decoder changes on real video and multiple-input cases.
+   - [x] Compare H3 attention and decoder changes on real video and multiple-input cases.
+   - [ ] Verify the DeepSeek and GLM router, EP8 pack and unpack paths with ties and partial tiles.
+   - [ ] Check text-only Mistral with the real checkpoint, including resident expert timings.
+   - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
 
@@ -94,6 +97,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Verify all three H3 sizes including a three-step run. Original and candidate MP4, WAV, storyboard, first frame and middle frame matched for each. Keep the cache and upload timings separate because mapping defers page reads.
 - 2026-12-27. Divide the 50-layer weights into eight contiguous host shards and rebuild the complete device tensor with HCCL before NZ conversion. Each INT8 matrix crosses the host bus once. Keep a direct-copy path for a non-divisible matrix. Three cached inputs, a repeat and a complete cold run matched the original. The cold check compared the text embeddings and the entire weight cache as well as the media.
 
+- 2026-12-27. Keep stable score ties in H3 routing and preserve the scalar weighted sum for the second attention branch. The first vector-only merge differed by eleven bytes. Recheck 75 attention cases per chip and 615 total media cases on B1. With the final rank-local readback and CPU row tiles, all media matched in the cold run and four cached runs. At 1344 × 768 with two steps, diffusion took 4.37 s against 14.02 s and decode took 9.02 s against 14.38 s.
+- 2026-12-27. An existing DeepSeek service limits free B1 device memory. For whole-model Mistral correctness, use only a scratch runner that stages original MXFP4 bytes in the same expert slots. Verify the scratch runner against four blocks of the regular release and exclude this transfer path from throughput conclusions.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -109,6 +115,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - For the additional decoder cases see `tests/compare_rope_aiv.py`, `tests/compare_pool_aiv.py` and `tests/compare_indices_aiv.py`. Timing files are `rope.csv`, `pool.csv` and `indices.csv`.
 - Visual and speech headers and tests use `tests/compare_media_aiv.sh BASELINE DEVICE TRIALS`. The H3 CPU checks are `tests/compare_h3_{linear,weights,cache}.cpp`. Raw image and video timings and hashes are in `910b2/image_model.csv` and `910b2/h3_model.csv`.
 - H3 sharded uploads use `minimax_h3/minimax_h3_e2e.cpp` and `qwen_common/qwen_cann_nz_ops.h`. The cold and cached runs are in `910b2/h3_replicated.csv`.
+- H3 attention uses `tests/compare_h3_sol_aiv.py`. See `h3_sol.csv`, `h3_cpu_projection.csv` and `910b2/h3_final.csv` for final attention, CPU and whole-model results.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist

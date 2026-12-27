@@ -52,4 +52,5 @@ if [[ $group != speech ]]; then
     compare model "$base"
     compare vae "$base"
     compare h3_decoder "$base"
+    compare h3_sol "$base"
 fi

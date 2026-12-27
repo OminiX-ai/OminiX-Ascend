@@ -30,7 +30,9 @@ int main() {
     const Shape shapes[] = {{3, 8, 10752, true}, {7, 17, 40, false}, {13, 65, 31, true},
                             {5, 513, 32, true}, {515, 17, 40, false}, {576, 128, 128, true}, {11, 256, 256, false}, {186, 32, 5376, true},
                             {186, 5376, 32, true}, {54, 5120, 5376, true}, {54, 5376, 7168, false},
-                            {5712, 96, 5376, true}, {5712, 5376, 96, true}};
+                            {5712, 96, 5376, true}, {5712, 5376, 96, true},
+                            {4095, 96, 5376, true}, {4097, 32, 5376, false},
+                            {37296, 96, 5376, true}, {37296, 5376, 96, true}};
     std::mt19937 rng(9073);
     std::uniform_real_distribution<float> dist(-3.f, 3.f);
     std::puts("rows,input,output,bias,bytes,mismatches,trials,base_ms,new_ms,speedup");

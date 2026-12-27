@@ -57,8 +57,10 @@ inline void cpu_linear_f32(const std::vector<float> &x, const std::vector<float>
                 }
             }
         };
-        if (N <= 128 && M >= 512) {
-            // For narrow outputs the row dimension offers more parallelism.
+        if ((M >= 512 && N <= 128) || (M >= 4096 && K <= 128 && N <= 8192)) {
+            // Use row tiles when the projection has a small packed weight matrix.
+            // This avoids revisiting the first cache line of every large output row
+            // hundreds of times and avoids sharing cache lines between workers.
             std::vector<double> packed(static_cast<size_t>(K) * N);
             #pragma omp parallel
             {
