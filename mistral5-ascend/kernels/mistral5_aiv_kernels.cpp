@@ -7,6 +7,7 @@
 // =============================================================================
 
 #include "kernel_operator.h"
+#include "../../ascend_kernels/router_topk.h"
 
 using namespace AscendC;
 
@@ -18,16 +19,7 @@ __aicore__ inline float bits_to_f32(uint32_t u) {
     return c.f;
 }
 
-__aicore__ inline uint16_t f32_to_bf16_rne(float v) {
-    union { float f; uint32_t u; } c;
-    c.f = v;
-    uint32_t u = c.u;
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    }
-    uint32_t lsb = (u >> 16) & 1u;
-    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
-}
+using ominix_router::f32_to_bf16_rne;
 
 __aicore__ inline float bf16_u16_to_f32(uint16_t b) {
     return bits_to_f32(static_cast<uint32_t>(b) << 16);
@@ -1118,95 +1110,9 @@ extern "C" __global__ __aicore__ void m5_moe_router_topk512(
     uint64_t routed_scale_bits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t T = static_cast<int32_t>(T64);
-    if (T <= 0) return;
-    constexpr int32_t E = 512;
-    constexpr int32_t K = 10;
-    const float routed_scale = bits_to_f32(static_cast<uint32_t>(routed_scale_bits));
-
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> b_x, b_bias, b_scores, b_choice, b_tmp, b_red, b_work, b_ids, b_w;
-    pipe.InitBuffer(b_x,      E * sizeof(float));
-    pipe.InitBuffer(b_bias,   E * sizeof(float));
-    pipe.InitBuffer(b_scores, E * sizeof(float));
-    pipe.InitBuffer(b_choice, E * sizeof(float));
-    pipe.InitBuffer(b_tmp,    E * sizeof(float));
-    pipe.InitBuffer(b_red,    32);
-    pipe.InitBuffer(b_work,   512);
-    pipe.InitBuffer(b_ids,    64);
-    pipe.InitBuffer(b_w,      64);
-
-    LocalTensor<float> x = b_x.Get<float>();
-    LocalTensor<float> bias = b_bias.Get<float>();
-    LocalTensor<float> scores = b_scores.Get<float>();
-    LocalTensor<float> choice = b_choice.Get<float>();
-    LocalTensor<float> tmp = b_tmp.Get<float>();
-    LocalTensor<float> red_dst = b_red.Get<float>();
-    LocalTensor<uint32_t> red_u32 = b_red.Get<uint32_t>();
-    LocalTensor<float> red_work = b_work.Get<float>();
-    LocalTensor<int32_t> out_ids = b_ids.Get<int32_t>();
-    LocalTensor<float> out_w = b_w.Get<float>();
-
-    GlobalTensor<float> g_logits, g_bias, g_w;
-    GlobalTensor<int32_t> g_ids;
-    g_logits.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logits_f32), static_cast<uint64_t>(T) * E);
-    g_bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(biases_f32), E);
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_i32), static_cast<uint64_t>(T) * K);
-    g_w.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(topk_w_f32), static_cast<uint64_t>(T) * K);
-
-    DataCopy(bias, g_bias, E);
-    PipeBarrier<PIPE_ALL>();
-
-    DataCopyExtParams cp_out{1, K * 4, 0, 0, 0};
-
-    for (int32_t t = blk_idx; t < T; t += blk_dim) {
-        DataCopy(x, g_logits[static_cast<uint64_t>(t) * E], E);
-        PipeBarrier<PIPE_ALL>();
-
-        // scores = 1 / (1 + exp(-x))
-        Muls(tmp, x, -1.0f, E);
-        PipeBarrier<PIPE_V>();
-        Exp(tmp, tmp, E);
-        PipeBarrier<PIPE_V>();
-        Adds(tmp, tmp, 1.0f, E);
-        PipeBarrier<PIPE_V>();
-        Duplicate(scores, 1.0f, E);
-        PipeBarrier<PIPE_V>();
-        Div(scores, scores, tmp, E);
-        PipeBarrier<PIPE_V>();
-
-        if (bias_on_logits) {
-            Add(choice, x, bias, E);
-        } else {
-            Add(choice, scores, bias, E);
-        }
-        PipeBarrier<PIPE_V>();
-
-        float denom = 0.0f;
-        for (int32_t j = 0; j < K; ++j) {
-            ReduceMax(red_dst, choice, red_work, E, true);
-            PipeBarrier<PIPE_ALL>();
-            int32_t best = static_cast<int32_t>(red_u32.GetValue(1));
-            if (best < 0 || best >= E) best = 0;
-            out_ids.SetValue(j, best);
-            float sv = scores.GetValue(best);
-            out_w.SetValue(j, sv);
-            denom += sv;
-            choice.SetValue(best, -3.4e38f);
-            PipeBarrier<PIPE_ALL>();
-        }
-        float inv = (denom > 0.0f) ? (routed_scale / denom) : 0.0f;
-        for (int32_t j = 0; j < K; ++j) {
-            out_w.SetValue(j, bf16_round_f32(out_w.GetValue(j) * inv));
-        }
-        PipeBarrier<PIPE_ALL>();
-        DataCopyPad(g_ids[static_cast<uint64_t>(t) * K], out_ids, cp_out);
-        DataCopyPad(g_w[static_cast<uint64_t>(t) * K], out_w, cp_out);
-        PipeBarrier<PIPE_ALL>();
-    }
+    ominix_router::route<ominix_router::Mistral>(
+        logits_f32, biases_f32, topk_ids_i32, topk_w_f32, nullptr, T64, 512, 10,
+        0, 0, routed_scale_bits, bias_on_logits != 0);
 }
 
 // =============================================================================
@@ -3728,6 +3634,72 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_vec_pos(
         Cast(obf, O, RoundMode::CAST_RINT, D);
         PipeBarrier<PIPE_ALL>();
         DataCopy(g_out[static_cast<uint64_t>(job) * D], obf, D);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// Greedy FP32 vocabulary readout. Emit one (value bits, local index)
+// pair per contiguous tile. The host visits tiles and ranks in vocabulary
+// order, retaining the first occurrence of a tied maximum.
+extern "C" __global__ __aicore__ void m5_argmax_tiles_f32(
+    GM_ADDR logits, GM_ADDR pairs, int64_t tiles64, int64_t width64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int32_t MaxWidth = 8192;
+    const int32_t tiles = static_cast<int32_t>(tiles64);
+    const int32_t width = static_cast<int32_t>(width64);
+    if (tiles <= 0 || width < 256 || width > MaxWidth || width % 256) return;
+    GlobalTensor<float> src;
+    GlobalTensor<uint32_t> dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logits));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(pairs));
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> raw, mask, clean, tmp, output;
+    pipe.InitBuffer(raw, MaxWidth * 4);
+    pipe.InitBuffer(mask, MaxWidth / 8);
+    pipe.InitBuffer(clean, MaxWidth * 4);
+    pipe.InitBuffer(tmp, MaxWidth * 4);
+    pipe.InitBuffer(output, 32);
+    auto values = raw.Get<float>();
+    auto valid = mask.Get<uint8_t>();
+    auto nums = clean.Get<float>();
+    auto result = output.Get<uint32_t>();
+    DataCopyExtParams store{1, 8, 0, 0, 0};
+    const int32_t step = GetBlockNum();
+    for (int32_t i = GetBlockIdx(); i < tiles; i += step) {
+        DataCopy(values, src[static_cast<int64_t>(i) * width], width);
+        PipeBarrier<PIPE_ALL>();
+        // Rust's strict greater-than scan ignores NaNs.
+        Compare(valid, values, values, CMPMODE::EQ, width);
+        PipeBarrier<PIPE_V>();
+        Select(nums, valid, values, bits_to_f32(0xff800000u),
+               SELMODE::VSEL_TENSOR_SCALAR_MODE, width);
+        PipeBarrier<PIPE_V>();
+        ReduceMax(output.Get<float>(), nums, tmp.Get<float>(), width, true);
+        PipeBarrier<PIPE_ALL>();
+
+        // Some vector instructions flush tiny FP32 values. Resolve the
+        // uncommon near-zero maximum by the original bit patterns.
+        if ((result.GetValue(0) & 0x7fffffffu) <= 0x00800000u) {
+            auto bits = raw.Get<uint32_t>();
+            uint32_t best = 0xff800000u, best_key = 0x007fffffu, index = 0;
+            for (int32_t j = 0; j < width; ++j) {
+                const uint32_t u = bits.GetValue(j);
+                const uint32_t mag = u & 0x7fffffffu;
+                if (mag > 0x7f800000u) continue;
+                uint32_t key = u & 0x80000000u ? ~u : (u | 0x80000000u);
+                if (mag == 0) key = 0x80000000u;
+                if (key > best_key) {
+                    best_key = key;
+                    best = u;
+                    index = j;
+                }
+            }
+            result.SetValue(0, best);
+            result.SetValue(1, index);
+            PipeBarrier<PIPE_ALL>();
+        }
+        DataCopyPad(dst[2 * i], result, store);
         PipeBarrier<PIPE_ALL>();
     }
 }

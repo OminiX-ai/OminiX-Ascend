@@ -1465,6 +1465,13 @@ impl RankEngine {
         let mut logits = self.ctx.arena_alloc(&[m as i64, v_loc as i64], DType::F32)?;
         ops::matmul(&mut self.ctx, &h_f32, &self.weights.lm_head_f32, &mut logits)?;
 
+        if !return_full && v_loc % 4096 == 0 {
+            let bests = ops::m5_greedy_top1(&mut self.ctx, &logits, v_start)?;
+            if let Some(t0) = t_lm0 { self.prof.lm_head_ms += t0.elapsed().as_secs_f64() * 1e3; }
+            self.ctx.arena_reset_to(mark);
+            return Ok((bests, None));
+        }
+
         let mut host_logits = vec![0.0f32; m * v_loc];
         logits.buf.copy_to_host_async(&mut host_logits, self.ctx.stream)?;
         self.ctx.sync()?;

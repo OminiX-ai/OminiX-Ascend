@@ -12,25 +12,11 @@
 
 #include "kernel_operator.h"
 #include "../../ascend_kernels/qli_q_prep.h"
+#include "../../ascend_kernels/router_topk.h"
 
 using namespace AscendC;
 
 namespace {
-
-__aicore__ inline uint16_t f32_to_bf16_rne(float v) {
-    union {
-        float f;
-        uint32_t u;
-    } cvt;
-    cvt.f = v;
-    uint32_t u = cvt.u;
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
-        return static_cast<uint16_t>((u >> 16) | 0x0040u);
-    }
-    uint32_t lsb = (u >> 16) & 1u;
-    uint32_t rounding_bias = 0x7FFFu + lsb;
-    return static_cast<uint16_t>((u + rounding_bias) >> 16);
-}
 
 __aicore__ inline float bf16_to_f32_bits(uint16_t b) {
     union {
@@ -49,65 +35,6 @@ __aicore__ inline float vec_sqrt_scalar(LocalTensor<float>& tmp, float x) {
     return tmp.GetValue(0);
 }
 
-// Vectorized GLM-5.3 Sigmoid + e_score_correction_bias + Top-K router in UB:
-//   scores = sigmoid(logits_f32) = 1 / (1 + exp(-logits_f32))
-//   choice = scores + bias_f32
-//   topK = argtopk(choice, K)
-//   w = scores[topK] / (sum + 1e-20) * scale
-__aicore__ inline void compute_glm_router_row_ub(
-    LocalTensor<float>& logits_f32,
-    LocalTensor<float>& bias_f32,
-    LocalTensor<float>& tmp,
-    LocalTensor<float>& scores,
-    LocalTensor<float>& choice,
-    LocalTensor<float>& red_dst,
-    LocalTensor<float>& red_work,
-    LocalTensor<int32_t>& out_ids,
-    LocalTensor<float>& out_w,
-    int32_t E,
-    int32_t K,
-    float scale)
-{
-    // Clamp logits to [-80, 80] before exp(-x) to avoid inf/NaN
-    Maxs(tmp, logits_f32, -80.0f, E);
-    PipeBarrier<PIPE_V>();
-    Mins(tmp, tmp, 80.0f, E);
-    PipeBarrier<PIPE_V>();
-    Muls(tmp, tmp, -1.0f, E);
-    PipeBarrier<PIPE_V>();
-    Exp(tmp, tmp, E);
-    PipeBarrier<PIPE_V>();
-    Adds(tmp, tmp, 1.0f, E);
-    PipeBarrier<PIPE_V>();
-    Duplicate(scores, 1.0f, E);
-    PipeBarrier<PIPE_V>();
-    Div(scores, scores, tmp, E);
-    PipeBarrier<PIPE_V>();
-    Add(choice, scores, bias_f32, E);
-    PipeBarrier<PIPE_V>();
-
-    LocalTensor<uint32_t> red_u32 = red_dst.ReinterpretCast<uint32_t>();
-    float sum = 0.0f;
-    for (int32_t j = 0; j < K; ++j) {
-        ReduceMax(red_dst, choice, red_work, E, true);
-        PipeBarrier<PIPE_ALL>();
-        int32_t best_idx = static_cast<int32_t>(red_u32.GetValue(1));
-        if (best_idx < 0 || best_idx >= E) {
-            best_idx = 0;
-        }
-        out_ids.SetValue(j, best_idx);
-        float sv = scores.GetValue(best_idx);
-        out_w.SetValue(j, sv);
-        sum += sv;
-        choice.SetValue(best_idx, -3.4e38f);
-        PipeBarrier<PIPE_ALL>();
-    }
-
-    float inv = scale / (sum + 1e-20f);
-    for (int32_t j = 0; j < K; ++j) {
-        out_w.SetValue(j, out_w.GetValue(j) * inv);
-    }
-}
 
 // Only for the power-of-two key dimensions 512 and 128. Preserve
 // the scalar reciprocal so the FP32 normalization rounds identically.
@@ -1053,129 +980,9 @@ extern "C" __global__ __aicore__ void glm53_fused_router_sigmoid(
     uint64_t scale_bits)     // low 32b = scale f32 bits; bit 32 = logits_is_f16; bit 33 = mw_is_f16
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t T = static_cast<int32_t>(T64);
-    const int32_t E = static_cast<int32_t>(E64);
-    const int32_t K = static_cast<int32_t>(K64);
-    const int32_t first_exp = static_cast<int32_t>(first_exp64);
-    const int32_t last_exp = static_cast<int32_t>(last_exp64);
-    const bool do_mask = (masked_w_bf16 != nullptr);
-    const bool logits_is_f16 = ((scale_bits >> 32) & 1ULL) != 0ULL;
-    const bool mw_is_f16 = ((scale_bits >> 33) & 1ULL) != 0ULL;
-    union { uint32_t u; float f; } sc_cvt;
-    sc_cvt.u = static_cast<uint32_t>(scale_bits & 0xFFFFFFFFULL);
-    const float scale = sc_cvt.f;
-
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    if (T <= 0 || E <= 0 || E > 512 || K <= 0 || K > 8) {
-        return;
-    }
-
-    constexpr int32_t MAX_E = 512;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf_x, buf_xf16, buf_bias, buf_tmp, buf_scores, buf_choice, buf_red, buf_work, buf_ids, buf_w, buf_mw, buf_mwf;
-    pipe.InitBuffer(buf_x, MAX_E * sizeof(float));
-    pipe.InitBuffer(buf_xf16, MAX_E * sizeof(half));
-    pipe.InitBuffer(buf_bias, MAX_E * sizeof(float));
-    pipe.InitBuffer(buf_tmp, MAX_E * sizeof(float));
-    pipe.InitBuffer(buf_scores, MAX_E * sizeof(float));
-    pipe.InitBuffer(buf_choice, MAX_E * sizeof(float));
-    pipe.InitBuffer(buf_red, 32);
-    pipe.InitBuffer(buf_work, 512);
-    pipe.InitBuffer(buf_ids, 32);
-    pipe.InitBuffer(buf_w, 32);
-    pipe.InitBuffer(buf_mw, 32);
-    pipe.InitBuffer(buf_mwf, 64);
-
-    LocalTensor<float> x_f32 = buf_x.Get<float>();
-    LocalTensor<half> x_f16 = buf_xf16.Get<half>();
-    LocalTensor<float> bias_f32 = buf_bias.Get<float>();
-    LocalTensor<float> tmp = buf_tmp.Get<float>();
-    LocalTensor<float> scores = buf_scores.Get<float>();
-    LocalTensor<float> choice = buf_choice.Get<float>();
-    LocalTensor<float> red_dst = buf_red.Get<float>();
-    LocalTensor<float> red_work = buf_work.Get<float>();
-    LocalTensor<int32_t> out_ids = buf_ids.Get<int32_t>();
-    LocalTensor<float> out_w = buf_w.Get<float>();
-    LocalTensor<uint16_t> out_mw = buf_mw.Get<uint16_t>();
-    LocalTensor<half> out_mw_f16 = buf_mw.Get<half>();
-    LocalTensor<float> out_mw_f32 = buf_mwf.Get<float>();
-
-    GlobalTensor<float> g_logits, g_bias, g_w;
-    GlobalTensor<half> g_logits_f16, g_mw_f16;
-    GlobalTensor<int32_t> g_ids;
-    GlobalTensor<uint16_t> g_mw;
-    if (logits_is_f16) {
-        g_logits_f16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(logits_f32), (int64_t)T * E);
-    } else {
-        g_logits.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logits_f32), (int64_t)T * E);
-    }
-    g_bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gate_bias_f32), E);
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_i32), (int64_t)T * K);
-    g_w.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(norm_w_f32), (int64_t)T * K);
-    if (do_mask) {
-        if (mw_is_f16) {
-            g_mw_f16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(masked_w_bf16), (int64_t)T * K);
-        } else {
-            g_mw.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(masked_w_bf16), (int64_t)T * K);
-        }
-    }
-
-    DataCopy(bias_f32, g_bias, E);
-    PipeBarrier<PIPE_ALL>();
-
-    DataCopyExtParams copy_out{1, static_cast<uint32_t>(K * sizeof(int32_t)), 0, 0, 0};
-    DataCopyExtParams copy_mw{1, static_cast<uint32_t>(K * sizeof(uint16_t)), 0, 0, 0};
-
-    for (int32_t r = blk_idx; r < T; r += blk_dim) {
-        if (logits_is_f16) {
-            DataCopy(x_f16, g_logits_f16[(int64_t)r * E], E);
-            PipeBarrier<PIPE_ALL>();
-            Cast(x_f32, x_f16, RoundMode::CAST_NONE, E);
-            PipeBarrier<PIPE_V>();
-        } else {
-            DataCopy(x_f32, g_logits[(int64_t)r * E], E);
-            PipeBarrier<PIPE_ALL>();
-        }
-        compute_glm_router_row_ub(
-            x_f32, bias_f32, tmp, scores, choice, red_dst, red_work, out_ids, out_w, E, K, scale);
-        if (do_mask) {
-            if (mw_is_f16) {
-                Duplicate(out_mw_f32, 0.0f, 16);
-                PipeBarrier<PIPE_ALL>();
-                for (int32_t j = 0; j < K; ++j) {
-                    int32_t eid = out_ids.GetValue(j);
-                    if (eid >= first_exp && eid < last_exp) {
-                        out_mw_f32.SetValue(j, out_w.GetValue(j));
-                    }
-                }
-                PipeBarrier<PIPE_ALL>();
-                Cast(out_mw_f16, out_mw_f32, RoundMode::CAST_RINT, 16);
-            } else {
-                for (int32_t j = 0; j < K; ++j) {
-                    int32_t eid = out_ids.GetValue(j);
-                    if (eid >= first_exp && eid < last_exp) {
-                        out_mw.SetValue(j, f32_to_bf16_rne(out_w.GetValue(j)));
-                    } else {
-                        out_mw.SetValue(j, static_cast<uint16_t>(0));
-                    }
-                }
-            }
-        }
-        PipeBarrier<PIPE_ALL>();
-        DataCopyPad(g_ids[(int64_t)r * K], out_ids, copy_out);
-        if (norm_w_f32 != nullptr) {
-            DataCopyPad(g_w[(int64_t)r * K], out_w, copy_out);
-        }
-        if (do_mask) {
-            if (mw_is_f16) {
-                DataCopyPad(g_mw_f16[(int64_t)r * K], out_mw_f16, copy_mw);
-            } else {
-                DataCopyPad(g_mw[(int64_t)r * K], out_mw, copy_mw);
-            }
-        }
-        PipeBarrier<PIPE_ALL>();
-    }
+    ominix_router::route<ominix_router::GLM>(
+        logits_f32, gate_bias_f32, topk_ids_i32, norm_w_f32, masked_w_bf16,
+        T64, E64, K64, first_exp64, last_exp64, scale_bits);
 }
 
 // =============================================================================
@@ -1193,93 +1000,8 @@ extern "C" __global__ __aicore__ void glm53_fused_router_pack_ep8_bf16(
     uint64_t scale_bits)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t T = static_cast<int32_t>(T64);
-    const bool logits_is_f16 = ((scale_bits >> 32) & 1ULL) != 0ULL;
-    union { uint32_t u; float f; } sc_cvt;
-    sc_cvt.u = static_cast<uint32_t>(scale_bits & 0xFFFFFFFFULL);
-    const float scale = sc_cvt.f;
-
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    if (T <= 0) {
-        return;
-    }
-
-    constexpr int32_t E = 256;
-    constexpr int32_t K = 8;
-    constexpr int32_t H = 6144;
-    constexpr int32_t PACK_BYTES = 12352; // 12288 + 32 + 32 = 193 * 64
-
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf_x, buf_xf16, buf_bias, buf_tmp, buf_scores, buf_choice, buf_red, buf_work, buf_ids, buf_w;
-    TBuf<TPosition::VECCALC> buf_row;
-    pipe.InitBuffer(buf_x, E * sizeof(float));
-    pipe.InitBuffer(buf_xf16, E * sizeof(half));
-    pipe.InitBuffer(buf_bias, E * sizeof(float));
-    pipe.InitBuffer(buf_tmp, E * sizeof(float));
-    pipe.InitBuffer(buf_scores, E * sizeof(float));
-    pipe.InitBuffer(buf_choice, E * sizeof(float));
-    pipe.InitBuffer(buf_red, 32);
-    pipe.InitBuffer(buf_work, 512);
-    pipe.InitBuffer(buf_ids, 32);
-    pipe.InitBuffer(buf_w, 32);
-    pipe.InitBuffer(buf_row, PACK_BYTES);
-
-    LocalTensor<float> x_f32 = buf_x.Get<float>();
-    LocalTensor<half> x_f16 = buf_xf16.Get<half>();
-    LocalTensor<float> bias_f32 = buf_bias.Get<float>();
-    LocalTensor<float> tmp = buf_tmp.Get<float>();
-    LocalTensor<float> scores = buf_scores.Get<float>();
-    LocalTensor<float> choice = buf_choice.Get<float>();
-    LocalTensor<float> red_dst = buf_red.Get<float>();
-    LocalTensor<float> red_work = buf_work.Get<float>();
-    LocalTensor<int32_t> out_ids = buf_ids.Get<int32_t>();
-    LocalTensor<float> out_w = buf_w.Get<float>();
-    LocalTensor<uint32_t> out_ids_u32 = buf_ids.Get<uint32_t>();
-    LocalTensor<uint32_t> out_w_u32 = buf_w.Get<uint32_t>();
-    LocalTensor<int8_t> row_ub = buf_row.Get<int8_t>();
-    LocalTensor<uint32_t> row_u32 = buf_row.Get<uint32_t>();
-
-    GlobalTensor<float> g_logits, g_bias;
-    GlobalTensor<half> g_logits_f16;
-    GlobalTensor<int8_t> g_x, g_out;
-    if (logits_is_f16) {
-        g_logits_f16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(logits_f32), (int64_t)T * E);
-    } else {
-        g_logits.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(logits_f32), (int64_t)T * E);
-    }
-    g_bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gate_bias_f32), E);
-    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(x_bf16), (int64_t)T * (H * 2));
-    g_out.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(pack_out), (int64_t)T * PACK_BYTES);
-
-    DataCopy(bias_f32, g_bias, E);
-    PipeBarrier<PIPE_ALL>();
-
-    for (int32_t r = blk_idx; r < T; r += blk_dim) {
-        if (logits_is_f16) {
-            DataCopy(x_f16, g_logits_f16[(int64_t)r * E], E);
-            DataCopy(row_ub, g_x[(int64_t)r * (H * 2)], H * 2);
-            PipeBarrier<PIPE_ALL>();
-            Cast(x_f32, x_f16, RoundMode::CAST_NONE, E);
-            PipeBarrier<PIPE_V>();
-        } else {
-            DataCopy(x_f32, g_logits[(int64_t)r * E], E);
-            DataCopy(row_ub, g_x[(int64_t)r * (H * 2)], H * 2);
-            PipeBarrier<PIPE_ALL>();
-        }
-
-        compute_glm_router_row_ub(
-            x_f32, bias_f32, tmp, scores, choice, red_dst, red_work, out_ids, out_w, E, K, scale);
-
-        // 12288 / 4 = 3072 u32 words
-        for (int32_t j = 0; j < K; ++j) {
-            row_u32.SetValue(3072 + j, out_ids_u32.GetValue(j));
-            row_u32.SetValue(3080 + j, out_w_u32.GetValue(j));
-        }
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(g_out[(int64_t)r * PACK_BYTES], row_ub, PACK_BYTES);
-        PipeBarrier<PIPE_ALL>();
-    }
+    ominix_router::pack<12288, 12352, 256, 8, false, ominix_router::GLM>(
+        logits_f32, gate_bias_f32, x_bf16, nullptr, pack_out, T64, scale_bits);
 }
 
 // =============================================================================
@@ -1298,89 +1020,8 @@ extern "C" __global__ __aicore__ void glm53_fused_unpack_mask_ep8_bf16(
     int64_t last_exp64)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t T_ep = static_cast<int32_t>(T_ep64);
-    const bool mw_is_f16 = ((static_cast<uint64_t>(first_exp64) >> 32) & 1ULL) != 0ULL;
-    const int32_t first_exp = static_cast<int32_t>(first_exp64 & 0xFFFFFFFFLL);
-    const int32_t last_exp = static_cast<int32_t>(last_exp64);
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    if (T_ep <= 0) {
-        return;
-    }
-
-    constexpr int32_t H_BYTES = 12288;
-    constexpr int32_t PACK_BYTES = 12352;
-    constexpr int32_t K = 8;
-
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> buf_row, buf_ids, buf_mw, buf_mwf;
-    pipe.InitBuffer(buf_row, PACK_BYTES);
-    pipe.InitBuffer(buf_ids, 32);
-    pipe.InitBuffer(buf_mw, 32);
-    pipe.InitBuffer(buf_mwf, 64);
-
-    LocalTensor<int8_t> row_ub = buf_row.Get<int8_t>();
-    LocalTensor<uint32_t> row_u32 = buf_row.Get<uint32_t>();
-    LocalTensor<float> row_f32 = buf_row.Get<float>();
-    LocalTensor<int32_t> ids_ub = buf_ids.Get<int32_t>();
-    LocalTensor<uint16_t> mw_ub = buf_mw.Get<uint16_t>();
-    LocalTensor<half> mw_f16 = buf_mw.Get<half>();
-    LocalTensor<float> mw_f32 = buf_mwf.Get<float>();
-
-    GlobalTensor<int8_t> g_pack, g_x;
-    GlobalTensor<int32_t> g_ids;
-    GlobalTensor<uint16_t> g_mw;
-    GlobalTensor<half> g_mw_f16;
-    g_pack.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(pack_ep), (int64_t)T_ep * PACK_BYTES);
-    g_x.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(x_bf16_ep), (int64_t)T_ep * H_BYTES);
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_ep), (int64_t)T_ep * K);
-    if (mw_is_f16) {
-        g_mw_f16.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(masked_w_bf16), (int64_t)T_ep * K);
-    } else {
-        g_mw.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(masked_w_bf16), (int64_t)T_ep * K);
-    }
-
-    DataCopyExtParams ids_out{1, 32, 0, 0, 0};
-    DataCopyExtParams mw_out{1, 16, 0, 0, 0};
-
-    for (int32_t r = blk_idx; r < T_ep; r += blk_dim) {
-        DataCopy(row_ub, g_pack[(int64_t)r * PACK_BYTES], PACK_BYTES);
-        PipeBarrier<PIPE_ALL>();
-
-        DataCopy(g_x[(int64_t)r * H_BYTES], row_ub, H_BYTES);
-
-        if (mw_is_f16) {
-            Duplicate(mw_f32, 0.0f, 16);
-            PipeBarrier<PIPE_ALL>();
-            for (int32_t j = 0; j < K; ++j) {
-                int32_t eid = static_cast<int32_t>(row_u32.GetValue(3072 + j));
-                ids_ub.SetValue(j, eid);
-                if (eid >= first_exp && eid < last_exp) {
-                    mw_f32.SetValue(j, row_f32.GetValue(3080 + j));
-                }
-            }
-            PipeBarrier<PIPE_ALL>();
-            Cast(mw_f16, mw_f32, RoundMode::CAST_RINT, 16);
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(g_ids[(int64_t)r * K], ids_ub, ids_out);
-            DataCopyPad(g_mw_f16[(int64_t)r * K], mw_f16, mw_out);
-        } else {
-            for (int32_t j = 0; j < K; ++j) {
-                int32_t eid = static_cast<int32_t>(row_u32.GetValue(3072 + j));
-                ids_ub.SetValue(j, eid);
-                if (eid >= first_exp && eid < last_exp) {
-                    float w = row_f32.GetValue(3080 + j);
-                    mw_ub.SetValue(j, f32_to_bf16_rne(w));
-                } else {
-                    mw_ub.SetValue(j, static_cast<uint16_t>(0));
-                }
-            }
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(g_ids[(int64_t)r * K], ids_ub, ids_out);
-            DataCopyPad(g_mw[(int64_t)r * K], mw_ub, mw_out);
-        }
-        PipeBarrier<PIPE_ALL>();
-    }
+    ominix_router::unpack<12288, 12352, 8, false, ominix_router::GLM>(
+        pack_ep, x_bf16_ep, nullptr, topk_ids_ep, masked_w_bf16, T_ep64, first_exp64, last_exp64);
 }
 
 // =============================================================================

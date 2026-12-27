@@ -186,13 +186,60 @@ def attention(dev, bins, args):
                 measure(label, runs, reads, max(2, min(50, 60000 // (t * n))), args.trials)
 
 
+def router(dev, bins, args):
+    name = 'm5_moe_router_topk512'
+    funcs = [dev.function(b, name) for b in bins]
+    for rows in (1, 2, 4, 6, 16, 26, 48, 49, 128, 256, 383, 384, 385, 512, 1024, 2048):
+        rng = np.random.default_rng(721 + rows)
+        for mode in (('random', 'ties', 'extreme') if rows in (1, 4, 48, 385, 512) else ('random',)):
+            x = rng.standard_normal((rows, 512), dtype=np.float32)
+            bias = rng.uniform(-0.5, 0.5, 512).astype('f')
+            if mode == 'ties':
+                x[:] = np.round(x)
+                x[0].fill(0.)
+                bias.fill(0.)
+            if mode == 'extreme':
+                x *= 150.
+                x[0].fill(-110.)
+            for use_logits in (0, 1):
+                scale = 2.5
+                size = rows * 10 * 4
+
+                def validate(data):
+                    ids = data[:size].view('i').reshape(rows, 10)
+                    weights = data[size:].view('f').reshape(rows, 10)
+                    assert np.all((ids >= 0) & (ids < 512))
+                    assert not np.any(np.diff(np.sort(ids, axis=1), axis=1) == 0)
+                    assert np.all(np.isfinite(weights)) and np.all(weights >= 0)
+                    assert np.all((weights.view(np.uint32) & 65535) == 0)
+                    if mode != 'extreme':
+                        np.testing.assert_allclose(weights.sum(axis=1), scale, rtol=0.004)
+                    if mode == 'ties':
+                        np.testing.assert_array_equal(ids[0], np.arange(10))
+                    if use_logits:
+                        expected = np.argsort(-(x + bias), axis=1, kind='stable')[:, :10]
+                        np.testing.assert_array_equal(ids, expected)
+
+                with Buffers(dev) as mem:
+                    inputs = [mem.input(x), mem.input(bias)]
+                    runs, reads = [], []
+                    for side, fn in enumerate(funcs):
+                        ids, read_ids = mem.output(size, side)
+                        w, read_w = mem.output(size, side)
+                        values = inputs + [ids, w, rows, use_logits, bits(scale)]
+                        runs.append(dev.launch(fn, min(48, rows), values))
+                        reads.append(lambda i=read_ids, w=read_w: np.concatenate([i(), w()]))
+                    label = f'{name},{rows},512,b{use_logits}-{mode}'
+                    measure(label, runs, reads, min(80, 16384 // rows), args.trials, validate)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--group', choices=['all', 'gdp', 'wide', 'indexer', 'experts', 'attention'], default='all')
+    parser.add_argument('--group', choices=['all', 'gdp', 'wide', 'indexer', 'experts', 'attention', 'router'], default='all')
     args = parser.parse_args()
     print('kernel,rows,heads_width_or_keys,flags_or_k,bytes,differences,trials,launches,base_us,new_us,speedup')
     with Device(args.device) as dev:
@@ -207,6 +254,8 @@ def main():
             experts(dev, bins, args)
         if args.group in ('all', 'attention'):
             attention(dev, bins, args)
+        if args.group in ('all', 'router'):
+            router(dev, bins, args)
 
 
 if __name__ == '__main__':

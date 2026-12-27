@@ -824,6 +824,52 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("=== ALL 10 MISTRAL 5 ASCEND 910B KERNEL SUITES PASSED 100%! ===");
+    // Include the actual asynchronous copy and host merge in both timings.
+    // Use strict '>' on the original local logits to check first-winner ties.
+    ctx.init_arena(4 * 1024 * 1024)?;
+    for (rows, cols) in [(1usize, 32768usize), (4, 32768), (16, 32768), (128, 32768),
+                         (1, 262144), (4, 131072), (3, 65536)] {
+        let mut host = lcg(rows * cols, 187 + rows as u64, 12.);
+        host[4095] = 31.;
+        host[cols-1] = 31.;
+        if rows > 1 {
+            host[cols] = f32::NAN;
+            host[cols + 3] = 42.;
+            host[2*cols - 4] = 42.;
+        }
+        let start = 3 * 32768;
+        let logits = Tensor::from_slice(0, &[rows as i64, cols as i64], DType::F32, &host)?;
+        let read_host = |ctx: &DeviceCtx| -> Result<Vec<(f32, i32)>> {
+            let mut cpu = vec![0f32; rows * cols];
+            logits.buf.copy_to_host_async(&mut cpu, ctx.stream)?;
+            ctx.sync()?;
+            let mut out = Vec::with_capacity(rows);
+            for row in cpu.chunks_exact(cols) {
+                let mut best = (f32::NEG_INFINITY, start as i32);
+                for (i, &val) in row.iter().enumerate() {
+                    if val > best.0 { best = (val, (start + i) as i32); }
+                }
+                out.push(best);
+            }
+            Ok(out)
+        };
+        let expected = read_host(&ctx)?;
+        let mut us = [Vec::new(), Vec::new()];
+        for iter in 0..23 {
+            for side in [iter % 2, (iter + 1) % 2] {
+                let t0 = Instant::now();
+                let got = if side == 0 { read_host(&ctx)? } else {
+                    ops::m5_greedy_top1(&mut ctx, &logits, start)?
+                };
+                let elapsed = t0.elapsed().as_secs_f64() * 1e6;
+                anyhow::ensure!(got == expected, "greedy top-1 mismatch for {rows}x{cols}");
+                if iter >= 2 { us[side].push(elapsed); }
+            }
+        }
+        for times in &mut us { times.sort_unstable_by(f64::total_cmp); }
+        println!("M5_TOP1,{rows},{cols},0,21,{:.3},{:.3},{:.3}", us[0][10], us[1][10], us[0][10]/us[1][10]);
+    }
+
+    println!("=== ALL 11 MISTRAL 5 ASCEND 910B KERNEL SUITES PASSED 100%! ===");
     Ok(())
 }

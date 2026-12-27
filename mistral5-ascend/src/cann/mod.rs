@@ -191,6 +191,7 @@ pub struct CustomAivKernels {
     pub fn_gated_rms_norm: AclrtFuncHandle,
     pub fn_layer_norm_bf16: AclrtFuncHandle,
     pub fn_dsa_indexer_scores: AclrtFuncHandle,
+    pub fn_argmax_tiles_f32: AclrtFuncHandle,
     pub fn_moe_router_topk512: AclrtFuncHandle,
     pub fn_mxfp4_dequant_bf16: AclrtFuncHandle,
     pub fn_mxfp4_gemv_fused: AclrtFuncHandle,
@@ -251,6 +252,7 @@ impl CustomAivKernels {
             fn_gated_rms_norm: get_fn("m5_gated_rms_norm")?,
             fn_layer_norm_bf16: get_fn("m5_layer_norm_bf16")?,
             fn_dsa_indexer_scores: get_fn("m5_dsa_indexer_scores")?,
+            fn_argmax_tiles_f32: get_fn("m5_argmax_tiles_f32")?,
             fn_moe_router_topk512: get_fn("m5_moe_router_topk512")?,
             fn_mxfp4_dequant_bf16: get_fn("m5_mxfp4_dequant_bf16")?,
             fn_mxfp4_gemv_fused: get_fn("m5_mxfp4_gemv_fused")?,
@@ -4409,6 +4411,62 @@ pub mod ops {
                 ptr::null_mut(), &mut args as *mut Args as *mut c_void, std::mem::size_of::<Args>(), ptr::null_mut(), 0,
             )
         }, "m5_dsa_indexer_scores")
+    }
+
+    /// Reduce contiguous tiles on the vector cores and transfer only the
+    /// winning FP32 value and tile-relative index for each. Vocabulary
+    /// shards on TP1/2/4/8 are all multiples of 8192 columns.
+    pub fn m5_greedy_top1(
+        ctx: &mut DeviceCtx,
+        logits: &Tensor,
+        vocab_start: usize,
+    ) -> Result<Vec<(f32, i32)>> {
+        anyhow::ensure!(logits.dtype == DType::F32 && logits.shape.len() == 2);
+        let rows = logits.shape[0] as usize;
+        let cols = logits.shape[1] as usize;
+        let width = if rows >= 4 && cols % 8192 == 0 { 8192 } else { 4096 };
+        anyhow::ensure!(cols != 0 && cols % width == 0 && vocab_start + cols <= i32::MAX as usize);
+        if rows == 0 { return Ok(Vec::new()); }
+        let per_row = cols / width;
+        let tiles = rows * per_row;
+        let mark = ctx.arena_mark();
+        let out = ctx.arena_alloc(&[tiles as i64, 2], DType::I32)?;
+        #[repr(C)]
+        struct Args {
+            src: *mut c_void,
+            dst: *mut c_void,
+            tiles: i64,
+            width: i64,
+        }
+        let mut args = Args {
+            src: logits.buf.ptr,
+            dst: out.buf.ptr,
+            tiles: tiles as i64,
+            width: width as i64,
+        };
+        check_acl(unsafe {
+            aclrtLaunchKernelWithHostArgs(
+                ctx.custom_aiv.fn_argmax_tiles_f32, tiles.min(48) as u32, ctx.stream,
+                ptr::null_mut(), &mut args as *mut Args as *mut c_void,
+                std::mem::size_of::<Args>(), ptr::null_mut(), 0,
+            )
+        }, "m5_argmax_tiles_f32")?;
+        let mut pairs = vec![[0u32; 2]; tiles];
+        out.buf.copy_to_host_async(&mut pairs, ctx.stream)?;
+        ctx.sync()?;
+        ctx.arena_reset_to(mark);
+        let mut bests = Vec::with_capacity(rows);
+        for row in pairs.chunks_exact(per_row) {
+            let mut best = (f32::NEG_INFINITY, vocab_start as i32);
+            for (tile, &[bits, index]) in row.iter().enumerate() {
+                let value = f32::from_bits(bits);
+                if value > best.0 {
+                    best = (value, (vocab_start + tile * width + index as usize) as i32);
+                }
+            }
+            bests.push(best);
+        }
+        Ok(bests)
     }
 
     pub fn m5_moe_router_topk512(
