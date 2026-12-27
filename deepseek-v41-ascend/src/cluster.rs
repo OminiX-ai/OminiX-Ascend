@@ -743,6 +743,9 @@ struct WorkerMemReport {
     recommended_swa_blocks: usize,
     recommended_c1_blocks: usize,
     recommended_c2_blocks: usize,
+    // A v2 worker without this field has no known active RAM capacity.
+    #[serde(default)]
+    recommended_ram_c2_blocks: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -750,6 +753,28 @@ pub struct MasterKvPlan {
     pub num_swa_blocks: usize,
     pub num_c1_blocks: usize,
     pub num_c2_blocks: usize,
+}
+
+// Keep the public HBM-only API and the v2 wire layout. Older readers
+// ignore extra JSON keys. C1 always has twice as many RAM blocks as C2.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct WireKvPlan {
+    #[serde(flatten)]
+    hbm: MasterKvPlan,
+    num_ram_c2_blocks: Option<usize>,
+}
+
+impl WireKvPlan {
+    fn blocks(self, local_ram_c2: usize) -> Result<((usize, usize, usize), usize)> {
+        // A legacy master only negotiates HBM. Preserve the old worker's
+        // local reservation when connecting to one.
+        let ram = self.num_ram_c2_blocks.unwrap_or(local_ram_c2);
+        if ram > local_ram_c2 {
+            bail!("master requested {ram} active RAM C2 blocks, local limit is {local_ram_c2}");
+        }
+        let h = self.hbm;
+        Ok(((h.num_swa_blocks, h.num_c1_blocks, h.num_c2_blocks), ram))
+    }
 }
 
 // =============================================================================
@@ -1408,23 +1433,37 @@ impl ClusterMaster {
         local_blocks: (usize, usize, usize),
         override_c1_blocks: Option<usize>,
     ) -> Result<(usize, usize, usize)> {
+        Ok(self.negotiate_kv_plan_with_ram(local_blocks, 0, override_c1_blocks)?.0)
+    }
+
+    /// RAM-backed block IDs still need HBM-resident index pages. A node with
+    /// less free HBM may therefore support fewer RAM blocks than its peers.
+    pub(crate) fn negotiate_kv_plan_with_ram(
+        &mut self,
+        local_blocks: (usize, usize, usize),
+        local_ram_c2: usize,
+        override_c1_blocks: Option<usize>,
+    ) -> Result<((usize, usize, usize), usize)> {
         let reports: Vec<(usize, WorkerMemReport, Vec<u8>)> = self
             .transport
             .read_all("read KV memory report")?;
 
         let (mut min_swa, mut min_c1, mut min_c2) = local_blocks;
+        let mut min_ram_c2 = local_ram_c2;
         for (_rank, rep, _) in &reports {
             tracing::info!(
-                "Worker node {} HBM report: min_free={:.2} GiB, recommended_blocks=(swa={}, c1={}, c2={})",
+                "Worker node {} HBM report: min_free={:.2} GiB, recommended_blocks=(swa={}, c1={}, c2={}, ram_c2={})",
                 rep.node_rank,
                 rep.min_free_hbm as f64 / (1024.0 * 1024.0 * 1024.0),
                 rep.recommended_swa_blocks,
                 rep.recommended_c1_blocks,
                 rep.recommended_c2_blocks,
+                rep.recommended_ram_c2_blocks,
             );
             min_swa = min_swa.min(rep.recommended_swa_blocks);
             min_c1 = min_c1.min(rep.recommended_c1_blocks);
             min_c2 = min_c2.min(rep.recommended_c2_blocks);
+            min_ram_c2 = min_ram_c2.min(rep.recommended_ram_c2_blocks);
         }
         if let Some(ov_c1) = override_c1_blocks {
             let aligned_c2 = ((ov_c1 / 2) / 16).max(2) * 16;
@@ -1436,8 +1475,9 @@ impl ClusterMaster {
             num_c1_blocks: min_c1,
             num_c2_blocks: min_c2,
         };
-        self.transport.write_all(&plan, &[], "send KV plan")?;
-        Ok((plan.num_swa_blocks, plan.num_c1_blocks, plan.num_c2_blocks))
+        let wire = WireKvPlan { hbm: plan, num_ram_c2_blocks: Some(min_ram_c2) };
+        self.transport.write_all(&wire, &[], "send KV plan")?;
+        wire.blocks(local_ram_c2)
     }
 
     /// Broadcast a lockstep `ClusterStepCmd` to every worker node BEFORE executing locally so all
@@ -1668,16 +1708,26 @@ impl ClusterWorker {
         min_free_hbm: usize,
         recommended_blocks: (usize, usize, usize),
     ) -> Result<(usize, usize, usize)> {
+        Ok(self.report_and_receive_kv_plan_with_ram(min_free_hbm, recommended_blocks, 0)?.0)
+    }
+
+    pub(crate) fn report_and_receive_kv_plan_with_ram(
+        &mut self,
+        min_free_hbm: usize,
+        recommended_blocks: (usize, usize, usize),
+        recommended_ram_c2_blocks: usize,
+    ) -> Result<((usize, usize, usize), usize)> {
         let rep = WorkerMemReport {
             node_rank: self.node_rank,
             min_free_hbm,
             recommended_swa_blocks: recommended_blocks.0,
             recommended_c1_blocks: recommended_blocks.1,
             recommended_c2_blocks: recommended_blocks.2,
+            recommended_ram_c2_blocks,
         };
         self.transport.write_frame(&rep, &[])?;
-        let (plan, _): (MasterKvPlan, Vec<u8>) = self.transport.read_frame()?;
-        Ok((plan.num_swa_blocks, plan.num_c1_blocks, plan.num_c2_blocks))
+        let (plan, _): (WireKvPlan, Vec<u8>) = self.transport.read_frame()?;
+        plan.blocks(recommended_ram_c2_blocks)
     }
 
     pub fn recv_cmd(&mut self) -> Result<ClusterStepCmd> {
@@ -1737,6 +1787,8 @@ mod tests {
 
             let kv_blocks = master.negotiate_kv_plan((640, 8320, 4160), None)?;
             assert_eq!(kv_blocks, (512, 8192, 4096));
+            let agreed = master.negotiate_kv_plan_with_ram((640, 8320, 4160), 19_280, Some(7264))?;
+            assert_eq!(agreed, ((512, 7264, 3632), 15_824));
 
             let mut b1 = StepBatch::dummy();
             b1.is_dummy = false;
@@ -1808,6 +1860,11 @@ mod tests {
             .report_and_receive_kv_plan(34 * 1024 * 1024 * 1024, (512, 8192, 4096))
             .unwrap();
         assert_eq!(kv_blocks, (512, 8192, 4096));
+
+        let agreed = worker
+            .report_and_receive_kv_plan_with_ram(34 << 30, (512, 8192, 4096), 15_824)
+            .unwrap();
+        assert_eq!(agreed, ((512, 7264, 3632), 15_824));
 
         match worker.recv_cmd().unwrap() {
             ClusterStepCmd::ForwardStep {
@@ -1918,6 +1975,10 @@ mod tests {
                 ClusterMaster::accept_and_bootstrap(&cfg, plan, &dummy_model(true), &root_clone)?;
             let kv_blocks = master.negotiate_kv_plan((640, 9600, 4800), None)?;
             assert_eq!(kv_blocks, (512, 8320, 4160));
+            for expected_ram in [2048, 0] {
+                let agreed = master.negotiate_kv_plan_with_ram((640, 9600, 4800), 4096, None)?;
+                assert_eq!(agreed, ((512, 8320, 4160), expected_ram));
+            }
 
             let mut batches = Vec::with_capacity(4);
             for dp in 0..4usize {
@@ -1969,6 +2030,11 @@ mod tests {
                     .report_and_receive_kv_plan(40 * 1024 * 1024 * 1024, my_blocks)
                     .unwrap();
                 assert_eq!(agreed, (512, 8320, 4160));
+                for expected_ram in [2048, 0] {
+                    let ram = if node_rank == 3 { expected_ram } else { 3072 };
+                    let agreed = worker.report_and_receive_kv_plan_with_ram(40 << 30, my_blocks, ram).unwrap();
+                    assert_eq!(agreed, ((512, 8320, 4160), expected_ram));
+                }
                 match worker.recv_cmd().unwrap() {
                     ClusterStepCmd::ForwardStep {
                         local_dp_batches, ..
@@ -2025,6 +2091,24 @@ mod tests {
         assert_eq!(v["server_list"][0]["device"][0]["rank_id"], "0");
         assert_eq!(v["server_list"][1]["device"][0]["device_ip"], "192.168.155.5");
         assert_eq!(v["server_list"][1]["device"][0]["rank_id"], "1");
+    }
+
+    #[test]
+    fn active_ram_plan_compatibility_and_limits() {
+        let legacy = MasterKvPlan { num_swa_blocks: 640, num_c1_blocks: 7264, num_c2_blocks: 3632 };
+        let old_json = serde_json::to_vec(&legacy).unwrap();
+        let decoded: WireKvPlan = serde_json::from_slice(&old_json).unwrap();
+        assert_eq!(decoded.blocks(15_824).unwrap(), ((640, 7264, 3632), 15_824));
+        let wire = WireKvPlan { hbm: legacy, num_ram_c2_blocks: Some(15_824) };
+        let new_json = serde_json::to_vec(&wire).unwrap();
+        assert_eq!(serde_json::from_slice::<MasterKvPlan>(&new_json).unwrap(), legacy);
+        assert!(wire.blocks(8192).is_err());
+        let old_report = serde_json::json!({
+            "node_rank": 1, "min_free_hbm": 1024, "recommended_swa_blocks": 640,
+            "recommended_c1_blocks": 7264, "recommended_c2_blocks": 3632
+        });
+        let report = serde_json::from_value::<WorkerMemReport>(old_report).unwrap();
+        assert_eq!(report.recommended_ram_c2_blocks, 0);
     }
 
     #[test]

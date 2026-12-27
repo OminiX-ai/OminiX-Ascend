@@ -14,6 +14,8 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
 
 Each decoder suite now covers 1,635 cases on each chip type. The GLM engine ran both parallel modes with 11 text layers from a local compatible fixture. An initial DP2 repeat stalled after prefill. The retry and four further DP2 runs completed with exact outputs.
 
+The clean 910B build passed all 78 workspace tests on aarch64. A separate two-host TCP exercise passed 320 active RAM negotiations on each B1. The live inference sessions did not participate.
+
 ## 4. Architecture target
 
 ```text
@@ -57,7 +59,7 @@ Each decoder suite now covers 1,635 cases on each chip type. The GLM engine ran 
    - [x] Check compact grouped activations against the DeepSeek and GLM production operators.
    - [x] Check direct and packet-based GLM expansion and the full GLM engine using a local prefix fixture.
    - [ ] Recheck DeepSeek short-batch regressions and tune selection by shape.
-   - [ ] Check the active RAM block plan on nodes with unequal free memory.
+   - [x] Check the active RAM block plan on nodes with unequal free memory.
    - [ ] Benchmark weighted expert output restoration and padded dispatch on both chip types.
    - [ ] Verify image weight conversion on both checkpoints and on nonzero device groups.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
@@ -121,6 +123,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Compare the GLM direct and packed paths against ACLNN and an independent stable sort. The 480 dispatch cases including DeepSeek improved on both chips. The GLM fixture used an INT4 conversion of a local GLM-5.4-FP8 prefix with eight routed layers. No GLM-5.3 checkpoint or model-quality result is implied. A scratch DP2 graph stalled on all ranks after context 512, before the final two measurements. Retain this as an unresolved reliability observation and exclude the incomplete run from timing.
 - 2026-12-27. Compare the real DeepSeek 40-layer graph over 880 groups. The one-token median at context 64 was 30.16 ms originally and 26.51 ms with dispatch and compact activation. Paired results at six and eight independent sequences were 0.992× and 0.968×. Test output restoration before fixing the final shape limits.
 
+- 2026-12-27. Negotiate the minimum active RAM capacity before allocating virtual block IDs. Local recommendations differed by 6,912 C1 blocks between B1 hosts. Preserve HBM-only callers. An unknown worker contributes zero RAM capacity to an updated master. With an older master, the original local-capacity behavior remains, so uniform limits require updating the master and workers together.
+- 2026-12-27. Check both directions of unequal capacities, zero from either node and a capped HBM plan across 64 rounds on B1. The transport used real TCP sockets with fixture reports. This does not measure cross-node inference.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -141,6 +146,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Small expert tests run in `tests/compare_moe_dispatch_aiv.py`. See `deepseek_dispatch.csv`, `910b2/deepseek_dispatch_graph.csv` and `910b2/image_layout.csv` for this round.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 - Shared expansion and grouped activations live in `ascend_kernels/{moe_dispatch,routed_swiglu}.h`. See `moe_dispatch.csv`, `routed_swiglu.csv`, `glm_swiglu_boundary.csv`, `910b1/glm_fixture.csv` and `910b2/deepseek_activation_graph.csv`.
+- DeepSeek negotiates HBM and active RAM in `deepseek-v41-ascend/src/{cluster,model}.rs`. Run `cargo test -p deepseek-v41-ascend --lib cluster::tests` for two- and four-node loopback and wire compatibility checks.
 
 ## 11. Session boot checklist
 

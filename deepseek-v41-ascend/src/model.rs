@@ -1049,14 +1049,18 @@ impl DeepSeekV41Engine {
             }
         }
         let local_min_blocks = (local_min_swa, local_min_c1, local_min_c2);
-        let agreed_ram_c2 = if local_min_ram_c2 == usize::MAX { 0 } else { local_min_ram_c2 };
-        let agreed_ram_c1 = agreed_ram_c2 * 2;
+        let local_ram_c2 = if local_min_ram_c2 == usize::MAX {
+            0
+        } else {
+            local_min_ram_c2.min(local_min_ram_c1 / 2)
+        };
 
-        // Negotiate cluster-wide uniform 3-pool KV plan across all nodes before Phase 2 KV allocation
-        let kv_plan: Result<(usize, usize, usize)> = if let Some(ref mut master) = cluster_master {
-            master.negotiate_kv_plan(local_min_blocks, max_kv_blocks_override)
+        // All ranks index the same virtual block IDs. Negotiate host RAM as
+        // well as HBM before allocating index tensors and host page pools.
+        let kv_plan = if let Some(ref mut master) = cluster_master {
+            master.negotiate_kv_plan_with_ram(local_min_blocks, local_ram_c2, max_kv_blocks_override)
         } else if let Some(ref mut worker) = cluster_worker {
-            worker.report_and_receive_kv_plan(local_min_free, local_min_blocks)
+            worker.report_and_receive_kv_plan_with_ram(local_min_free, local_min_blocks, local_ram_c2)
         } else {
             let (swa, mut c1, mut c2) = local_min_blocks;
             if let Some(ov_c1) = max_kv_blocks_override {
@@ -1064,18 +1068,19 @@ impl DeepSeekV41Engine {
                 c2 = c2.min(aligned_c2);
                 c1 = c2 * 2;
             }
-            Ok((swa, c1, c2))
+            Ok(((swa, c1, c2), local_ram_c2))
         };
 
-        let agreed_blocks = match kv_plan {
-            Ok((s, c1, c2)) => {
+        let (agreed_blocks, agreed_ram_c1, agreed_ram_c2) = match kv_plan {
+            Ok(((s, c1, c2), agreed_ram_c2)) => {
+                let agreed_ram_c1 = agreed_ram_c2 * 2;
                 let dp_ram_pools: Vec<Arc<RamLongKvPool>> = (0..local_dp_count)
                     .map(|_| Arc::new(RamLongKvPool::new(c1, agreed_ram_c1, c2, agreed_ram_c2)))
                     .collect();
                 let mut kg = kv_plan_gate.0.lock().unwrap();
                 *kg = Some(Ok((s, c1, c2, agreed_ram_c1, agreed_ram_c2, dp_ram_pools)));
                 kv_plan_gate.1.notify_all();
-                (s, c1, c2)
+                ((s, c1, c2), agreed_ram_c1, agreed_ram_c2)
             }
             Err(e) => {
                 let mut kg = kv_plan_gate.0.lock().unwrap();
