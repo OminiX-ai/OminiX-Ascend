@@ -1065,6 +1065,31 @@ fn run_byte_exact_suite(model_dir: &str, mode: ParallelPlan, cluster: ClusterCon
     Ok(())
 }
 
+/// Allocate distinct nonzero IDs within a single physical KV pool. The
+/// three pools have different capacities and different tokens per block.
+fn replay_tables(rows: usize, columns: usize, pool: usize) -> Result<Vec<Vec<i32>>> {
+    anyhow::ensure!(
+        columns > 0 && rows <= pool.saturating_sub(1).min(i32::MAX as usize) / columns,
+        "replay needs {rows} x {columns} KV blocks plus block zero, pool has {pool}"
+    );
+    Ok((0..rows)
+        .map(|r| (1..=columns).map(|c| (r * columns + c) as i32).collect())
+        .collect())
+}
+
+#[test]
+fn replay_blocks_are_distinct_and_fit_the_pool() {
+    let single = replay_tables(64, 1, 128).unwrap();
+    assert_eq!(single[63], vec![64]);
+    let long = replay_tables(16, 10, 161).unwrap();
+    assert_eq!(
+        long.into_iter().flatten().collect::<Vec<_>>(),
+        (1..=160).collect::<Vec<_>>()
+    );
+    assert!(replay_tables(16, 10, 160).is_err());
+    assert!(replay_tables(1, 1, 0).is_err());
+}
+
 /// Measure exact `AclGraph` step latency + bit-exact `R1 == R2` determinism & logit fingerprint
 /// across batch sizes `(b_cap, q_len)` to verify TBO Ping-Pong speedup & bit-exact parity!
 fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
@@ -1096,8 +1121,11 @@ fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
     ];
 
     for &(b_cap, q_len, seq_len) in configs {
-        let n_swa_bt = ((seq_len as usize) + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-        let n_c2_bt = (((seq_len as usize) / 2) + KV_BLOCK_SIZE) / KV_BLOCK_SIZE;
+        let uncompressed = (seq_len as usize).div_ceil(KV_BLOCK_SIZE);
+        let compressed = (seq_len as usize).div_ceil(2 * KV_BLOCK_SIZE);
+        let swa_bts = replay_tables(b_cap, uncompressed, engine.num_swa_blocks)?;
+        let c1_bts = replay_tables(b_cap, uncompressed, engine.num_c1_blocks)?;
+        let c2_bts = replay_tables(b_cap, compressed, engine.num_c2_blocks)?;
         let t = b_cap * q_len;
         let make_batch = |ret_lp: usize| {
             let mut tids = Vec::with_capacity(t);
@@ -1115,14 +1143,6 @@ fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
                 }
                 cu_q.push(((r + 1) * q_len) as i32);
             }
-            // Use distinct non-zero blocks per request (1..=b_cap) so MB0 & MB1 have disjoint KV!
-            let mut swa_bts = Vec::with_capacity(b_cap);
-            let mut c2_bts = Vec::with_capacity(b_cap);
-            for r in 0..b_cap {
-                let b_base = (r * 4 + 1) as i32;
-                swa_bts.push((0..n_swa_bt).map(|k| b_base + (k as i32 % 4)).collect());
-                c2_bts.push((0..n_c2_bt).map(|k| b_base + (k as i32 % 4)).collect());
-            }
             StepBatch {
                 token_ids: tids,
                 positions: poss,
@@ -1131,8 +1151,8 @@ fn run_tbo_bench(model_dir: &str, mode: ParallelPlan) -> Result<()> {
                 cu_seqlens_q: cu_q,
                 seq_lens: vec![seq_len; b_cap],
                 swa_block_tables: swa_bts.clone(),
-                c1_block_tables: swa_bts,
-                c2_block_tables: c2_bts,
+                c1_block_tables: c1_bts.clone(),
+                c2_block_tables: c2_bts.clone(),
                 logit_token_indices: (0..t).collect(),
                 return_top_logprobs: ret_lp,
                 return_full_logits: false,

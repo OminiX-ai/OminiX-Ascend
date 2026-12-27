@@ -1487,10 +1487,20 @@ impl DeepSeekV41Engine {
             dp_batches.len()
         );
         let tp_size = self.mode.tp_size();
-        let any_ram_long_kv = self.num_ram_c1_blocks > 0
-            && dp_batches
-                .iter()
-                .any(|b| batch_uses_ram_long_kv(b, self.num_c1_blocks, self.num_c2_blocks));
+        // Validate every replica before any worker enters a collective. Even
+        // when an earlier replica needs RAM, later ones can have invalid IDs.
+        let mut any_ram_long_kv = false;
+        for batch in &dp_batches {
+            any_ram_long_kv |= validate_kv_blocks(
+                batch,
+                self.max_seqs,
+                self.num_swa_blocks,
+                self.num_c1_blocks,
+                self.num_c2_blocks,
+                self.num_ram_c1_blocks,
+                self.num_ram_c2_blocks,
+            )?;
+        }
         let bucket = if any_ram_long_kv {
             None
         } else {
@@ -2675,23 +2685,151 @@ fn select_decode_bucket_raw(dp_batches: &[StepBatch]) -> Option<(usize, usize)> 
     Some((b_cap, q_len))
 }
 
-/// Returns `true` if any sequence in `batch` references an Active Host RAM Long KV block
-/// (`c1_bid >= num_hbm_c1` or `c2_bid >= num_hbm_c2`).
-#[inline]
-fn batch_uses_ram_long_kv(batch: &StepBatch, num_hbm_c1: usize, num_hbm_c2: usize) -> bool {
-    if batch.is_dummy {
-        return false;
+/// Check the physical block IDs before graph capture, replay or eager
+/// execution. Block zero is reserved for padding. Long KV uses a contiguous
+/// ID space with HBM first, followed by the negotiated RAM blocks.
+fn validate_kv_blocks(
+    batch: &StepBatch,
+    max_seqs: usize,
+    num_swa: usize,
+    hbm_c1: usize,
+    hbm_c2: usize,
+    ram_c1: usize,
+    ram_c2: usize,
+) -> Result<bool> {
+    let rows = batch.seq_lens.len();
+    anyhow::ensure!(
+        batch.swa_block_tables.len() == rows
+            && batch.c2_block_tables.len() == rows
+            && (batch.c1_block_tables.is_empty() || batch.c1_block_tables.len() == rows),
+        "KV table count differs from the batch size {rows}"
+    );
+    let tokens = batch.token_ids.len();
+    anyhow::ensure!(
+        rows > 0 && batch.seq_slots.len() == rows
+            && batch.positions.len() == tokens
+            && batch.cu_seqlens_q.len() == rows + 1
+            && batch.cu_seqlens_q[0] == 0
+            && batch.cu_seqlens_q[rows] as usize == tokens,
+        "inconsistent KV query dimensions for {rows} sequences and {tokens} tokens"
+    );
+    for (i, &len) in batch.seq_lens.iter().enumerate() {
+        let start = batch.cu_seqlens_q[i] as usize;
+        let end = batch.cu_seqlens_q[i + 1] as usize;
+        anyhow::ensure!(
+            len > 0 && start < end && end <= tokens && end - start <= len as usize
+                && batch.seq_slots[i] < max_seqs,
+            "invalid KV length or carry slot for sequence {i}"
+        );
+        // Both graph and eager code index the C2 table by absolute position.
+        // A final unpaired even token lives in carry until the next step.
+        let c1_cols = (len as usize).div_ceil(KV_BLOCK_SIZE);
+        let c2_cols = (len as usize / 2).div_ceil(KV_BLOCK_SIZE);
+        anyhow::ensure!(
+            batch.swa_block_tables[i].len() >= c1_cols
+                && (batch.c1_block_tables.is_empty() || batch.c1_block_tables[i].len() >= c1_cols)
+                && batch.c2_block_tables[i].len() >= c2_cols,
+            "short KV table for sequence {i} of length {len}"
+        );
+        let first = len - (end - start) as i32;
+        anyhow::ensure!(
+            batch.positions[start..end].iter().copied().eq(first..len),
+            "non-contiguous KV positions in sequence {i}"
+        );
     }
-    let c1_lim = num_hbm_c1 as i32;
-    let c2_lim = num_hbm_c2 as i32;
-    batch
-        .c1_block_tables
-        .iter()
-        .any(|bt| bt.iter().any(|&b| b >= c1_lim))
-        || batch
-            .c2_block_tables
+    // Unsigned maximum rejects negative IDs too. This replaces the previous
+    // RAM detection scan and includes the legacy C1 fallback used in prepare.
+    let highest = |tables: &[Vec<i32>]| {
+        tables
             .iter()
-            .any(|bt| bt.iter().any(|&b| b >= c2_lim))
+            .filter_map(|row| row.iter().map(|&id| id as u32).max())
+            .max()
+            .unwrap_or(0) as usize
+    };
+    let swa = highest(&batch.swa_block_tables);
+    let c1 = if batch.c1_block_tables.is_empty() {
+        swa
+    } else {
+        highest(&batch.c1_block_tables)
+    };
+    let c2 = highest(&batch.c2_block_tables);
+    anyhow::ensure!(swa < num_swa, "SWA block {swa} outside pool of {num_swa}");
+    let total_c1 = hbm_c1 + ram_c1;
+    let total_c2 = hbm_c2 + ram_c2;
+    anyhow::ensure!(c1 < total_c1, "C1 block {c1} outside pool of {total_c1}");
+    anyhow::ensure!(c2 < total_c2, "C2 block {c2} outside pool of {total_c2}");
+    Ok(!batch.is_dummy && (c1 >= hbm_c1 || c2 >= hbm_c2))
+}
+
+#[cfg(test)]
+mod kv_address_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_include_ram_and_retired_slots() {
+        let mut b = StepBatch::dummy();
+        b.is_dummy = false;
+        let check = |b: &StepBatch| validate_kv_blocks(b, 8, 160, 256, 128, 64, 32);
+        assert!(!check(&b).unwrap());
+        b.swa_block_tables[0] = vec![0, 159];
+        b.c1_block_tables[0] = vec![255, 1];
+        b.c2_block_tables[0][0] = 127;
+        assert!(!check(&b).unwrap());
+        b.c1_block_tables[0][1] = 256;
+        assert!(check(&b).unwrap());
+        b.c1_block_tables[0][1] = 319;
+        b.c2_block_tables[0][0] = 159;
+        assert!(check(&b).unwrap());
+        b.c2_block_tables[0][0] = 160;
+        assert!(check(&b).is_err());
+        b.c2_block_tables[0][0] = 128;
+        b.c1_block_tables[0][1] = 320;
+        assert!(check(&b).is_err());
+        b.c1_block_tables[0][1] = 0;
+        assert!(check(&b).unwrap());
+        b.swa_block_tables[0][0] = 160;
+        assert!(check(&b).is_err());
+        b.swa_block_tables[0][0] = -1;
+        assert!(check(&b).is_err());
+    }
+
+    #[test]
+    fn carry_and_last_pair_stay_inside_their_pools() {
+        let mut b = StepBatch::dummy();
+        b.is_dummy = false;
+        let check = |b: &StepBatch| validate_kv_blocks(b, 8, 12, 12, 12, 0, 0);
+        b.swa_block_tables[0] = vec![0, 3, 1];
+        b.c1_block_tables[0] = vec![5, 1, 4];
+        b.c2_block_tables[0] = vec![7];
+        b.positions[0] = 256;
+        b.seq_lens[0] = 257;
+        assert!(!check(&b).unwrap());
+        b.positions[0] = 257;
+        b.seq_lens[0] = 258;
+        assert!(check(&b).is_err());
+        b.c2_block_tables[0].push(2);
+        assert!(!check(&b).unwrap());
+        b.seq_slots[0] = 8;
+        assert!(check(&b).is_err());
+        b.seq_slots[0] = 7;
+        b.positions[0] = -1;
+        assert!(check(&b).is_err());
+        b.positions[0] = 257;
+        b.cu_seqlens_q[0] = 1;
+        assert!(check(&b).is_err());
+    }
+
+    #[test]
+    fn legacy_c1_table_obeys_both_limits() {
+        let mut b = StepBatch::dummy();
+        b.is_dummy = false;
+        b.c1_block_tables.clear();
+        b.swa_block_tables[0][0] = 8;
+        assert!(validate_kv_blocks(&b, 8, 16, 8, 4, 0, 0).is_err());
+        assert!(validate_kv_blocks(&b, 8, 16, 8, 4, 8, 4).unwrap());
+        b.c2_block_tables.clear();
+        assert!(validate_kv_blocks(&b, 8, 16, 8, 4, 8, 4).is_err());
+    }
 }
 
 /// Reusable per-worker device + pinned staging buffers for Active Host RAM Sparse-Gather Long KV.
