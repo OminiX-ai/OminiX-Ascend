@@ -113,6 +113,7 @@ void QwenImage21DiT::release() {
     qwen_cann::free_dev_ptr(sp_tx1_dev_);    qwen_cann::free_dev_ptr(sp_rx1_dev_);
     qwen_cann::free_dev_ptr(sp_tx2_dev_);    qwen_cann::free_dev_ptr(sp_rx2_dev_);
     qwen_cann::free_dev_ptr(sp_pred0_loc_);  qwen_cann::free_dev_ptr(sp_pred0_full_);
+    layout_ready_ = false;
     seq_cap_ = 0;
     sp_sl_cap_ = 0;
     ready_ = false;
@@ -347,6 +348,9 @@ bool QwenImage21DiT::ensure_seq_bufs_(int S_tot) {
         return true;
     }
     destroy_step_graph_();
+    layout_ready_ = false;
+    seq_cap_ = 0;
+    sp_sl_cap_ = 0;
 
     qwen_cann::free_dev_ptr(txt_proj_dev_);  qwen_cann::free_dev_ptr(h_dev_);
     qwen_cann::free_dev_ptr(delta_dev_);     qwen_cann::free_dev_ptr(norm_f16_dev_);
@@ -420,6 +424,10 @@ bool QwenImage21DiT::ensure_seq_bufs_(int S_tot) {
 
 bool QwenImage21DiT::prepare_generation(void *txt_hidden_f16_dev, int L_txt, int lat_H, int lat_W) {
     if (!ready_ || L_txt <= 0 || lat_H <= 0 || lat_W <= 0) return false;
+    if (L_txt_ != L_txt || lat_H_ != lat_H || lat_W_ != lat_W) {
+        layout_ready_ = false;
+        destroy_step_graph_();
+    }
     L_txt_ = L_txt;
     lat_H_ = lat_H;
     lat_W_ = lat_W;
@@ -457,6 +465,8 @@ bool QwenImage21DiT::prepare_generation(void *txt_hidden_f16_dev, int L_txt, int
     }
     run_mm_f16(stream_, *ws_ptr_, *ws_cap_ptr_, delta_dev_, txt_in2_t_, txt_proj_dev_, L_txt_, D_, D_);
 
+    if (layout_ready_) return g_cann.aclrtSynchronizeStream(stream_) == ACL_SUCCESS;
+
     // 2. Precompute exact 3D Axial Complex-Pair RoPE [S_tot_, 128] for axes_dims=[16, 56, 56], theta=10000
     const int axes[3] = {16, 56, 56};
     std::vector<double> inv_f[3];
@@ -473,6 +483,7 @@ bool QwenImage21DiT::prepare_generation(void *txt_hidden_f16_dev, int L_txt, int
 
     for (int s = 0; s < S_tot_; ++s) {
         int idx3[3];
+        int first[3] = {s, s, s};
         if (s < L_txt_) {
             idx3[0] = s; idx3[1] = s; idx3[2] = s;
         } else {
@@ -482,9 +493,22 @@ bool QwenImage21DiT::prepare_generation(void *txt_hidden_f16_dev, int L_txt, int
             idx3[0] = L_txt_;
             idx3[1] = h_start + y;
             idx3[2] = w_start + x;
+            // Image tokens share one time coordinate, one height per row
+            // and one width per column. Evaluate sin/cos once per coordinate.
+            first[0] = L_txt_;
+            first[1] = s - x;
+            first[2] = L_txt_ + x;
         }
         int col = 0;
         for (int a = 0; a < 3; ++a) {
+            if (first[a] != s) {
+                const size_t dst = static_cast<size_t>(s) * HD_ + col;
+                const size_t src = static_cast<size_t>(first[a]) * HD_ + col;
+                std::memcpy(&cos_h[dst], &cos_h[src], axes[a] * sizeof(float));
+                std::memcpy(&sin_h[dst], &sin_h[src], axes[a] * sizeof(float));
+                col += axes[a];
+                continue;
+            }
             for (int k = 0; k < axes[a] / 2; ++k) {
                 double ang = static_cast<double>(idx3[a]) * inv_f[a][k];
                 float c = static_cast<float>(std::cos(ang));
@@ -497,23 +521,26 @@ bool QwenImage21DiT::prepare_generation(void *txt_hidden_f16_dev, int L_txt, int
             }
         }
     }
-    g_cann.aclrtMemcpyAsync(rope_cos_dev_, cos_h.size() * sizeof(float), cos_h.data(), cos_h.size() * sizeof(float),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-    g_cann.aclrtMemcpyAsync(rope_sin_dev_, sin_h.size() * sizeof(float), sin_h.data(), sin_h.size() * sizeof(float),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-
-    // 3. Build exact block-causal ACL_BOOL mask [S_tot_, S_tot_] (true = masked out!):
-    //    - Text query q < L_txt_: attends causally to k <= q
-    //    - Image query q >= L_txt_: attends bidirectionally to ALL k in [0 .. S_tot_-1]
-    std::vector<uint8_t> bmask(static_cast<size_t>(S_tot_) * S_tot_, 0);
+    // Only the text prefix has masked entries. Clear the image rows on
+    // device instead of building and uploading a quadratic host buffer.
+    const size_t side = static_cast<size_t>(S_tot_);
+    std::vector<uint8_t> text_mask(static_cast<size_t>(L_txt_) * side, 0);
     for (int q = 0; q < L_txt_; ++q) {
-        std::memset(bmask.data() + static_cast<size_t>(q) * S_tot_ + (q + 1), 1,
-                    static_cast<size_t>(S_tot_ - q - 1));
+        std::memset(text_mask.data() + q * side + q + 1, 1, side - q - 1);
     }
-    g_cann.aclrtMemcpyAsync(block_mask_dev_, bmask.size(), bmask.data(), bmask.size(),
-                            ACL_MEMCPY_HOST_TO_DEVICE, stream_);
-    g_cann.aclrtSynchronizeStream(stream_);
-    return true;
+    const size_t rope_bytes = cos_h.size() * sizeof(float);
+    const size_t mask_bytes = side * side;
+    const bool queued =
+        g_cann.aclrtMemcpyAsync(rope_cos_dev_, rope_bytes, cos_h.data(), rope_bytes,
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_) == ACL_SUCCESS &&
+        g_cann.aclrtMemcpyAsync(rope_sin_dev_, rope_bytes, sin_h.data(), rope_bytes,
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_) == ACL_SUCCESS &&
+        aclrtMemsetAsync(block_mask_dev_, mask_bytes, 0, mask_bytes, stream_) == ACL_SUCCESS &&
+        g_cann.aclrtMemcpyAsync(block_mask_dev_, mask_bytes, text_mask.data(), text_mask.size(),
+                                ACL_MEMCPY_HOST_TO_DEVICE, stream_) == ACL_SUCCESS;
+    // Drain queued transfers before releasing the host buffers on error too.
+    layout_ready_ = g_cann.aclrtSynchronizeStream(stream_) == ACL_SUCCESS && queued;
+    return layout_ready_;
 }
 
 bool QwenImage21DiT::compute_modulation_(float sigma) {

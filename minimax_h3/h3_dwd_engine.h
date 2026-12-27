@@ -14,6 +14,8 @@
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 
+#include "h3_cpu_weights.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -55,8 +57,16 @@ public:
             out.resize(n);
             const uint8_t *p = st.raw_ptr(k);
             if (ti->dtype == "F32") std::memcpy(out.data(), p, n * 4);
-            else if (ti->dtype == "F16")  { auto *u = reinterpret_cast<const uint16_t*>(p); for (size_t i = 0; i < n; ++i) out[i] = f16_to_f32(u[i]); }
-            else if (ti->dtype == "BF16") { auto *u = reinterpret_cast<const uint16_t*>(p); for (size_t i = 0; i < n; ++i) out[i] = qimg21::bf16_to_f32(u[i]); }
+            else if (ti->dtype == "F16" || ti->dtype == "BF16") {
+                const auto *u = reinterpret_cast<const uint16_t*>(p);
+                const bool bf16 = ti->dtype == "BF16";
+                #pragma omp parallel for schedule(static) if(n >= 65536)
+                for (size_t i = 0; i < n; ++i)
+                    out[i] = bf16 ? qimg21::bf16_to_f32(u[i]) : f16_to_f32(u[i]);
+            } else {
+                fprintf(stderr, "[SolDwdEngine] unsupported dtype for %s\n", k.c_str());
+                return false;
+            }
             return true;
         };
         if (!ld("dwd_pixel_refiner.feature_expand.weight", fe_w_) ||
@@ -244,26 +254,22 @@ public:
                     build_w8a8_nk(stream, ws, ws_cap, &qkv_w_[i][static_cast<size_t>(q_lo) * D], qkv_r, D, b.qkv);
 
                     int oc = HL * 64, o_lo = r * oc;
-                    std::vector<float> ow(static_cast<size_t>(D) * oc);
-                    for (int row = 0; row < D; ++row) std::memcpy(&ow[row * oc], &out_w_[i][row * D + o_lo], oc * 4);
                     b.ob = nullptr; b.obt = nullptr;
                     if (r == 0) { upload_f16_vec(b.ob, out_b_[i]); b.obt = mk1(b.ob, D, ACL_FLOAT16); }
-                    build_w8a8_nk(stream, ws, ws_cap, ow.data(), D, oc, b.out);
+                    build_w8a8_nk(stream, ws, ws_cap, out_w_[i].data() + o_lo, D, oc, b.out, D);
 
                     int g_lo = r * FL;
-                    std::vector<float> w1w(static_cast<size_t>(2 * FL) * D), w1b(2 * FL);
-                    std::memcpy(&w1w[0], &w1_w_[i][static_cast<size_t>(g_lo) * D], static_cast<size_t>(FL) * D * 4);
-                    std::memcpy(&w1w[static_cast<size_t>(FL) * D], &w1_w_[i][static_cast<size_t>(SOL_FFN + g_lo) * D], static_cast<size_t>(FL) * D * 4);
+                    std::vector<float> w1b(2 * FL);
                     std::memcpy(&w1b[0], &w1_b_[i][g_lo], FL * 4);
                     std::memcpy(&w1b[FL], &w1_b_[i][SOL_FFN + g_lo], FL * 4);
                     upload_f16_vec(b.w1b, w1b); b.w1bt = mk1(b.w1b, 2 * FL, ACL_FLOAT16);
-                    build_w8a8_nk(stream, ws, ws_cap, w1w.data(), 2 * FL, D, b.w1);
+                    // Gate and up rows live in separate halves of the same matrix.
+                    const float *gate = w1_w_[i].data() + int64_t(g_lo) * D;
+                    build_w8a8_nk(stream, ws, ws_cap, gate, 2 * FL, D, b.w1, D, gate + int64_t(SOL_FFN) * D);
 
-                    std::vector<float> w2w(static_cast<size_t>(D) * FL);
-                    for (int row = 0; row < D; ++row) std::memcpy(&w2w[row * FL], &w2_w_[i][row * SOL_FFN + g_lo], FL * 4);
                     b.w2b = nullptr; b.w2bt = nullptr;
                     if (r == 0) { upload_f16_vec(b.w2b, w2_b_[i]); b.w2bt = mk1(b.w2b, D, ACL_FLOAT16); }
-                    build_f16_kn(w2w.data(), D, FL, b.w2_f16);
+                    build_f16_kn(w2_w_[i].data() + g_lo, D, FL, b.w2_f16, SOL_FFN);
                 }
 
                 const int max_win = std::max(ge.n_win, go.n_win);
@@ -501,22 +507,23 @@ private:
         std::vector<uint16_t> h(v.size()); for (size_t i = 0; i < v.size(); ++i) h[i] = f32_to_f16(v[i]);
         upload_dev(p, h.data(), h.size() * 2);
     }
-    static void build_f16_kn(const float *w_nk, int64_t N, int64_t K, void *&out_d) {
+    static void build_f16_kn(const float *w, int64_t N, int64_t K, void *&out_d, int64_t stride = 0) {
         std::vector<uint16_t> kn(static_cast<size_t>(K) * N);
-        for (int64_t n = 0; n < N; ++n) for (int64_t k = 0; k < K; ++k) kn[k * N + n] = f32_to_f16(w_nk[n * K + k]);
+        // The feature expansion and the output projections use a single
+        // device. The sharded FFN already has one CPU worker per rank.
+        pack_nk_to_kn(N, K, kn.data(),
+                      [&](int64_t n) { return w + n * (stride ? stride : K); },
+                      [](float x, int64_t) { return f32_to_f16(x); }, stride == 0);
         upload_dev(out_d, kn.data(), kn.size() * 2);
     }
-    static bool build_w8a8_nk(aclrtStream st, void *&ws, size_t &wsc, const float *w_nk, int64_t N, int64_t K, qwen_cann::W8A8Weight &out) {
-        std::vector<int8_t> kn(static_cast<size_t>(K) * N); std::vector<float> sc(N);
-        for (int64_t n = 0; n < N; ++n) {
-            const float *row = w_nk + n * K; float mx = 0.0f;
-            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(row[k]));
-            float s = std::max(mx / 127.0f, 1.0e-8f); sc[n] = s; float inv = 1.0f / s;
-            for (int64_t k = 0; k < K; ++k) {
-                int v = static_cast<int>(std::lrintf(row[k] * inv));
-                kn[k * N + n] = static_cast<int8_t>(std::max(-127, std::min(127, v)));
-            }
-        }
+    static bool build_w8a8_nk(aclrtStream st, void *&ws, size_t &wsc, const float *w, int64_t N, int64_t K,
+                               qwen_cann::W8A8Weight &out, int64_t stride = 0, const float *up = nullptr) {
+        std::vector<int8_t> kn;
+        std::vector<float> sc;
+        pack_int8(N, K, [&](int64_t n) {
+            if (up && n >= N / 2) return up + (n - N / 2) * K;
+            return w + n * (stride ? stride : K);
+        }, kn, sc, false);
         return out.upload_from_i8_kn(st, ws, wsc, kn.data(), sc.data(), K, N, true, false);
     }
     static void run_mm_f16_bias(aclrtStream st, void *&ws, size_t &wsc, void *a, void *b, void *bias, void *o, int64_t M, int64_t K, int64_t N) {

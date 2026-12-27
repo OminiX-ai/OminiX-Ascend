@@ -113,7 +113,7 @@ bool Qimg21AivRuntime::launch_adaln_quant_i8_f16(
     } args = {h_f16, delta_f16, scale_p1_f32, gate_tanh_f32, out_f16, out_i8, out_sc_f32,
               T, D, L_txt, f32_bits(eps), flags};
     return g_cann.aclrtLaunchKernelWithHostArgs(
-        fn_adaln_, choose_blocks((T + 7) / 8, 48U), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
+        fn_adaln_, choose_blocks(T, 48U), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool Qimg21AivRuntime::launch_qk_norm_rope3d_f16(
@@ -167,8 +167,9 @@ bool Qimg21AivRuntime::launch_vae_rmsnorm_silu_f16(
         void *x_f16, *gamma_f32, *y_f16;
         int64_t C64, HW64, flags;
     } args = {x_f16, gamma_scaled_f32, y_f16, C, HW, do_silu ? 1LL : 0LL};
+    const int32_t tile = HW <= 3072 ? 64 : (HW <= 6144 ? 128 : 256);
     return g_cann.aclrtLaunchKernelWithHostArgs(
-        fn_vae_norm_, choose_blocks((HW + 255) / 256, 48U), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
+        fn_vae_norm_, choose_blocks((HW + tile - 1) / tile, 48U), stream, nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool Qimg21AivRuntime::launch_vae_nearest2x_f16(

@@ -97,7 +97,7 @@ bool H3DecRuntime::launch_dwd_window_gather(
     if (!ready_) return false;
     struct Args { void *s, *r, *d; int64_t T64, nw64, sl64, HL64; }
     a = {src_nhd, rows_i32, dst_bnsd, T_tot, n_win, seq_len, HL};
-    return g_cann.aclrtLaunchKernelWithHostArgs(fn_dwd_gather_, choose_blocks(n_win, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_dwd_gather_, choose_blocks(n_win * ((seq_len + 31) / 32), 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool H3DecRuntime::launch_dwd_window_scatter_q8(
@@ -124,7 +124,7 @@ bool H3DecRuntime::launch_audio_snakebeta(
     int32_t B, int32_t C, int32_t L) const {
     if (!ready_) return false;
     struct Args { void *x, *al, *ib, *y; int64_t B64, C64, L64; } a = {x_f16, alpha_f32, inv_beta_f32, y_f16, B, C, L};
-    return g_cann.aclrtLaunchKernelWithHostArgs(fn_audio_snake_, choose_blocks(B * C, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_audio_snake_, choose_blocks(B * C * ((L + 8191) / 8192), 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool H3DecRuntime::launch_audio_edge_pad(
@@ -143,7 +143,7 @@ bool H3DecRuntime::launch_audio_act1d(
     if (!ready_) return false;
     struct Args { void *x, *al, *ib, *uf, *df, *y; int64_t B64, C64, L64; }
     a = {x_f16, alpha_f32, inv_beta_f32, uf_f32, df_f32, y_f16, B, C, L};
-    int32_t jobs = B * C * ((L + 511) / 512);
+    int32_t jobs = B * C * ((L + 2047) / 2048);
     return g_cann.aclrtLaunchKernelWithHostArgs(fn_audio_act1d_, choose_blocks(jobs, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
 }
 

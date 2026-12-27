@@ -10,7 +10,7 @@ No model, weight, precision, or service configuration changes. No in-place repla
 
 ## 3. Current state
 
-The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 183 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. Visual and final integration checks are ongoing.
+The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The working directory also has pending cache and semantic-boundary changes that are outside this optimization. The shared library moved from `1b762bf` to `80bbfe0`. The stock 28-kernel suite passed on B1, and both B1 and B2 passed the 32-case RAM gather and long QLI probes. Each chip type passed 28 shared reference checks, 155 shared comparisons, 307 private DeepSeek and GLM cases, 216 private Mistral cases, 81 visual cases, 191 H3 decoder cases and 268 speech cases. The integrated Mistral release passed all five suites on eight B2s, and all ten native operator suites passed. All 113 workspace tests passed on aarch64 before the last Mistral changes. Four real-weight speech trials per server matched locally, including 14 ASR transcripts and nine WAV files. The visual release matched all four image latents and three complete H3 videos including audio. The three rectangular PNGs changed where the original VAE skipped writes. Further attention and integration checks are ongoing.
 
 ## 4. Architecture target
 
@@ -43,9 +43,10 @@ The starting OminiX-Ascend tree at 95c7817e0 matches upstream c7f1c935. The work
    - [x] Match the generated C header and Rust prebuilt ELF with independent B1 and B2 builds.
    - [x] Compare the private DeepSeek and GLM kernels, including grouped rotary embedding, Engram, residuals and argmax tails. Run the model operator binaries and DeepSeek golden checks.
    - [x] Verify DeepSeek C2 state writes, interleaved key rotation and GLM dense index generation.
-   - [ ] Check the private image and H3 kernels, non-aligned VAE sizes and media outputs.
+   - [x] Check the private image and H3 kernels, non-aligned VAE sizes and media outputs.
    - [x] Verify private speech kernels, including caches, batch projections, streaming and vocoder output.
    - [x] Check Mistral private kernels, native operator tests and distributed inference with synthetic weights.
+   - [ ] Compare H3 sharded upload and attention changes on real video and multiple-input cases.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
 
@@ -86,6 +87,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Process groups of keys, preserve the BF16 rounding point before rotary embedding, and keep the reduction order per row. Negative slots skip the store. The model dedicates slot zero to padding. Check every live cache row.
 - 2026-12-27. Batch GLM dense indices in the unified buffer. Filling every row independently slowed large batches. Compare aligned widths with the original and NumPy. Check six unaligned widths against NumPy with an output guard.
 - 2026-12-27. Preserve FP32 carry writes and both indexing modes in C2. All 523 decoder cases passed the full rebuild on B1. Repeat the integrated DeepSeek replay on the final combination.
+- 2026-12-27. Use the same RoPE and INT8 packing implementation for both diffusion models with the corresponding weight type and rotation convention. Keep the rounded half scale on the wire. Rebuild the headers in scratch and compare them to the committed bytes.
+- 2026-12-27. Reuse the Qwen Image rotary tables and attention mask only for a matching layout. Changing any dimension invalidates the cached values. For unaligned VAE rows compare against an independent reference or a padded original, then require image repeats to match.
+- 2026-12-27. Retain ordered double accumulation for H3 CPU projections. Quantized cache bytes matched the original for all 50 layers, including a fresh weight fold. Map cached weights read-only, replace the file atomically and release mappings after all ranks join.
+- 2026-12-27. Verify all three H3 sizes including a three-step run. Original and candidate MP4, WAV, storyboard, first frame and middle frame matched for each. Keep the cache and upload timings separate because mapping defers page reads.
 
 ## 9. Parallelism playbook
 
@@ -100,6 +105,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Mistral private cases use `tests/compare_mistral_aiv.py` from the same decoder script. `tests/prepare_aiv_reference.py` builds isolated, synchronization-only reference sources for two unstable kernels.
 - Speech measurements use `tests/compare_speech_aiv.py` and `tests/compare_tts_projection_aiv.py`. Per-host ASR, generation and streaming results are in `speech_model.csv`.
 - For the additional decoder cases see `tests/compare_rope_aiv.py`, `tests/compare_pool_aiv.py` and `tests/compare_indices_aiv.py`. Timing files are `rope.csv`, `pool.csv` and `indices.csv`.
+- Visual and speech headers and tests use `tests/compare_media_aiv.sh BASELINE DEVICE TRIALS`. The H3 CPU checks are `tests/compare_h3_{linear,weights,cache}.cpp`. Raw image and video timings and hashes are in `910b2/image_model.csv` and `910b2/h3_model.csv`.
 - Both DeepSeek probes live in `deepseek-v41-ascend/src/bin/cann_smoke.rs`.
 
 ## 11. Session boot checklist

@@ -106,6 +106,9 @@ private:
 
     // Active geometry
     int L_txt_ = 0;
+    // The projected text changes for every prompt. Position tables and
+    // the block mask depend only on (L_txt_, lat_H_, lat_W_).
+    bool layout_ready_ = false;
     int lat_H_ = 0;
     int lat_W_ = 0;
     int S_img_ = 0;

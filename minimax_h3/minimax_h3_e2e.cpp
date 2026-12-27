@@ -1,9 +1,9 @@
 // =============================================================================
 // MiniMax-H3 (33B Joint Video + 32 kHz Stereo Audio)
-// 100% REAL-WEIGHT Native CANN 9.3 8x Ascend 910B1 End-to-End Pipeline!
+// 100% REAL-WEIGHT Native CANN 9.3 8x Ascend 910B End-to-End Pipeline!
 //
 // Combines ALL verified components:
-//   Phase 1: Qwen3-VL-32B (50L TP=8 on 8x 910B1) OR --text-embeds safetensors
+//   Phase 1: Qwen3-VL-32B (50L TP=8 on 8x 910B) OR --text-embeds safetensors
 //   Phase 2: 33B MiniMax-H3 DiT (50L Ulysses SP=8 W8A8_NZ + pi-H3 Algebraic LoRA
 //            Folding + Pruned Rank-8 AdaLN + INT8 A2A + Dual-FIAv2 Sol-Attn +
 //            Single 50-Layer AclGraph!)
@@ -13,6 +13,9 @@
 // =============================================================================
 
 #include "h3_aiv_runtime.h"
+#include "h3_cpu_linear.h"
+#include "h3_cpu_weights.h"
+#include "h3_quant_cache.h"
 #include "h3_audio_vae_engine.h"
 #include "h3_dec_runtime.h"
 #include "h3_dwd_engine.h"
@@ -35,6 +38,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <sys/stat.h>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -118,21 +123,7 @@ void swap_swiglu_halves(std::vector<float> &w, int64_t N, int64_t K) {
 // Quantize row-major FP32 [N, K] -> INT8 [K, N] + per-channel scale [N] on multi-core CPU
 void quantize_nk_to_i8_kn(const std::vector<float> &w_nk, int64_t N, int64_t K,
                           std::vector<int8_t> &w_kn, std::vector<float> &sc) {
-    w_kn.resize(static_cast<size_t>(K) * N);
-    sc.resize(N);
-    #pragma omp parallel for schedule(static)
-    for (int64_t n = 0; n < N; ++n) {
-        const float *row = &w_nk[static_cast<size_t>(n) * K];
-        float mx = 0.0f;
-        for (int64_t k = 0; k < K; ++k) { float a = std::fabs(row[k]); if (a > mx) mx = a; }
-        float s = std::max(mx / 127.0f, 1.0e-8f);
-        sc[n] = s;
-        float inv = 1.0f / s;
-        for (int64_t k = 0; k < K; ++k) {
-            int q = static_cast<int>(std::lrintf(row[k] * inv));
-            w_kn[static_cast<size_t>(k) * N + n] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
-        }
-    }
+    h3::pack_int8(N, K, [&](int64_t row) { return w_nk.data() + row * K; }, w_kn, sc, true);
 }
 
 // Algebraic LoRA merge: W_nk [N, K] += B [N, R] @ A [R, K] in FP32!
@@ -182,22 +173,7 @@ inline aclnnStatus run_fiav2_bnsd(aclrtStream stream, void *&ws, size_t &ws_cap,
     return st;
 }
 
-// CPU FP32 linear: out [M, N] = x [M, K] @ W_nk [N, K]^T + b [N] (optional)
-void cpu_linear_f32(const std::vector<float> &x, const std::vector<float> &w_nk, const std::vector<float> *b,
-                    int M, int K, int N, std::vector<float> &out) {
-    out.resize(static_cast<size_t>(M) * N);
-    #pragma omp parallel for schedule(static)
-    for (int m = 0; m < M; ++m) {
-        const float *xp = &x[static_cast<size_t>(m) * K];
-        float *op = &out[static_cast<size_t>(m) * N];
-        for (int n = 0; n < N; ++n) {
-            const float *wp = &w_nk[static_cast<size_t>(n) * K];
-            double acc = b ? (*b)[n] : 0.0;
-            for (int k = 0; k < K; ++k) acc += static_cast<double>(xp[k]) * wp[k];
-            op[n] = static_cast<float>(acc);
-        }
-    }
-}
+using h3::cpu_linear_f32;
 
 void cpu_rmsnorm_f32(const std::vector<float> &x, const std::vector<float> &w, int M, int D, float eps, std::vector<float> &out) {
     out.resize(static_cast<size_t>(M) * D);
@@ -211,7 +187,7 @@ void cpu_rmsnorm_f32(const std::vector<float> &x, const std::vector<float> &w, i
     }
 }
 
-// 2-Layer TokenRefiner (runs ONCE per prompt on CPU/NPU; L~80 -> <15 ms exact FP32!)
+// Two-layer TokenRefiner runs once per prompt on the CPU.
 std::vector<float> run_token_refiner_f32(const qimg21::SafetensorsDir &st, const std::vector<float> &text_embeds, int L) {
     constexpr int D = 5376, H = 56, HD = 128, FFN = 14336;
     constexpr float EPS = 1.0e-5f;
@@ -377,13 +353,6 @@ struct SolCtx {
     }
 };
 
-struct BlockCPUQuant {
-    std::vector<uint16_t> norm1, norm2, qn, kn;
-    std::vector<uint16_t> sh1, sc1, g1, sh2, sc2, g2;
-    std::vector<int8_t>   qkv_i8, out_i8, fc1_i8, fc2_i8;
-    std::vector<float>    qkv_sc, out_sc, fc1_sc, fc2_sc;
-};
-
 struct BlockDev {
     void *norm1 = nullptr, *norm2 = nullptr, *qn = nullptr, *kn = nullptr;
     void *sh1 = nullptr, *sc1 = nullptr, *g1 = nullptr, *sh2 = nullptr, *sc2 = nullptr, *g2 = nullptr;
@@ -436,7 +405,7 @@ int main(int argc, char **argv) {
     const int lf = h3::video_latent_num_frames(num_frames);
     const int lh = height / 16, lw = width / 16;
     const int la = h3::audio_latent_num_frames(num_frames);
-    printf("=== MiniMax-H3 Real-Weight 8x910B1 E2E ===\n");
+    printf("=== MiniMax-H3 Real-Weight 8x910B E2E ===\n");
     printf("Resolution: %dx%d (SR -> %dx%d) | frames=%d (lf=%d lh=%d lw=%d la=%d) | steps=%d | sol_keep=%.2f\n",
            width, height, upscale_w ? upscale_w : width, upscale_h ? upscale_h : height,
            num_frames, lf, lh, lw, la, steps, sol_keep);
@@ -450,7 +419,7 @@ int main(int argc, char **argv) {
     std::vector<HcclComm> comms(W);
     auto th0 = Clock::now();
     if (HcclCommInitAll(W, devs, comms.data()) != HCCL_SUCCESS) { fprintf(stderr, "HcclCommInitAll failed\n"); return 1; }
-    printf("[Init] 8x Ascend 910B1 HCCL init OK in %.2f s\n", ms_since(th0) / 1000.0);
+    printf("[Init] 8x Ascend 910B HCCL init OK in %.2f s\n", ms_since(th0) / 1000.0);
 
     // =========================================================================
     // Phase 1: Text Embeddings (Qwen3-VL-32B 50L TP=8 OR pre-saved safetensors)
@@ -569,26 +538,10 @@ int main(int argc, char **argv) {
     }
 
     // Prepare all 50 blocks (optionally load/save quantized INT8 weights from --quant-cache to skip 200s CPU quant!)
-    std::vector<BlockCPUQuant> blocks_cpu(NL);
-    bool loaded_qcache = false;
-    if (!quant_cache_path.empty()) {
-        std::ifstream ifs(quant_cache_path, std::ios::binary);
-        if (ifs) {
-            uint64_t magic = 0; ifs.read(reinterpret_cast<char*>(&magic), 8);
-            if (magic == 0x4833514341434845ULL) {
-                for (int i = 0; i < NL; ++i) {
-                    auto &bc = blocks_cpu[i];
-                    auto rd = [&](auto &vec, size_t cnt) { vec.resize(cnt); ifs.read(reinterpret_cast<char*>(vec.data()), cnt * sizeof(vec[0])); };
-                    rd(bc.norm1, D); rd(bc.norm2, D); rd(bc.qn, HD); rd(bc.kn, HD);
-                    rd(bc.qkv_i8, (size_t)D * 3 * H * HD); rd(bc.qkv_sc, 3 * H * HD);
-                    rd(bc.out_i8, (size_t)H * HD * D);     rd(bc.out_sc, D);
-                    rd(bc.fc1_i8, (size_t)D * 2 * FFN);    rd(bc.fc1_sc, 2 * FFN);
-                    rd(bc.fc2_i8, (size_t)FFN * D);        rd(bc.fc2_sc, D);
-                }
-                loaded_qcache = ifs.good();
-            }
-        }
-    }
+    std::vector<h3::BlockCPUQuant> blocks_cpu(NL);
+    h3::QuantCache cache;
+    const bool loaded_qcache = !quant_cache_path.empty() &&
+        cache.load(quant_cache_path, blocks_cpu, D, H * HD, HD, FFN);
     for (int i = 0; i < NL; ++i) {
         auto &bc = blocks_cpu[i];
         std::string p = "transformer_blocks." + std::to_string(i) + ".";
@@ -633,7 +586,7 @@ int main(int argc, char **argv) {
         std::memcpy(&qkv[0], wq.data(), wq.size() * 4);
         std::memcpy(&qkv[wq.size()], wk.data(), wk.size() * 4);
         std::memcpy(&qkv[wq.size() + wk.size()], wv.data(), wv.size() * 4);
-        quantize_nk_to_i8_kn(qkv, 3 * H * HD, D, bc.qkv_i8, bc.qkv_sc);
+        quantize_nk_to_i8_kn(qkv, 3 * H * HD, D, bc.qkv_i8.owned, bc.qkv_sc);
 
         // out_proj, fc1, fc2 (blocks 46..49 full override from pi-H3; 0..45 base + algebraic LoRA!)
         std::vector<float> wo, w1, w2;
@@ -659,21 +612,15 @@ int main(int argc, char **argv) {
             try_fold("ff.net.2",      w2, D, FFN);
         }
         swap_swiglu_halves(w1, 2 * FFN, D);
-        quantize_nk_to_i8_kn(wo, D, H * HD, bc.out_i8, bc.out_sc);
-        quantize_nk_to_i8_kn(w1, 2 * FFN, D, bc.fc1_i8, bc.fc1_sc);
-        quantize_nk_to_i8_kn(w2, D, FFN, bc.fc2_i8, bc.fc2_sc);
+        quantize_nk_to_i8_kn(wo, D, H * HD, bc.out_i8.owned, bc.out_sc);
+        quantize_nk_to_i8_kn(w1, 2 * FFN, D, bc.fc1_i8.owned, bc.fc1_sc);
+        quantize_nk_to_i8_kn(w2, D, FFN, bc.fc2_i8.owned, bc.fc2_sc);
     }
     if (!loaded_qcache && !quant_cache_path.empty()) {
-        std::ofstream ofs(quant_cache_path, std::ios::binary);
-        uint64_t magic = 0x4833514341434845ULL; ofs.write(reinterpret_cast<const char*>(&magic), 8);
-        for (int i = 0; i < NL; ++i) {
-            const auto &bc = blocks_cpu[i];
-            auto wr = [&](const auto &vec) { ofs.write(reinterpret_cast<const char*>(vec.data()), vec.size() * sizeof(vec[0])); };
-            wr(bc.norm1); wr(bc.norm2); wr(bc.qn); wr(bc.kn);
-            wr(bc.qkv_i8); wr(bc.qkv_sc); wr(bc.out_i8); wr(bc.out_sc);
-            wr(bc.fc1_i8); wr(bc.fc1_sc); wr(bc.fc2_i8); wr(bc.fc2_sc);
-        }
-        printf("[Phase 2] Saved quantized 50L DiT cache to %s\n", quant_cache_path.c_str());
+        if (h3::QuantCache::save(quant_cache_path, blocks_cpu))
+            printf("[Phase 2] Saved quantized 50L DiT cache to %s\n", quant_cache_path.c_str());
+        else
+            fprintf(stderr, "Could not write quantization cache to %s\n", quant_cache_path.c_str());
     }
     printf("[Phase 2] Loaded & folded REAL 50L DiT + pi-H3 weights (%s) in %.2f s\n",
            loaded_qcache ? "from quant cache" : "fresh fold+quant", ms_since(t_load0) / 1000.0);
@@ -697,13 +644,13 @@ int main(int argc, char **argv) {
     }
 
     // =========================================================================
-    // Phase 2B: Upload to 8x 910B1, Capture 50L AclGraph, Run 2-Step Denoise!
+    // Phase 2B: Upload to 8x 910B, Capture 50L AclGraph, Run 2-Step Denoise!
     // =========================================================================
     struct RankCtx {
         aclrtStream stream = nullptr;
         void *ws = nullptr; size_t ws_cap = 0;
         std::vector<BlockDev> blks;
-        void *x_loc = nullptr, *x_full = nullptr, *adaln_loc = nullptr, *cos_loc = nullptr, *sin_loc = nullptr;
+        void *x_loc = nullptr, *adaln_loc = nullptr, *cos_loc = nullptr, *sin_loc = nullptr;
         void *act_i8 = nullptr, *act_sc = nullptr, *qkv_d = nullptr, *tx_i8 = nullptr, *rx_i8 = nullptr;
         void *q_bnsd = nullptr, *k_bnsd = nullptr, *v_bnsd = nullptr, *o_bnsd = nullptr;
         void *otx_i8 = nullptr, *orx_i8 = nullptr, *out_i8 = nullptr, *out_sc = nullptr, *attn_out = nullptr;
@@ -726,6 +673,18 @@ int main(int argc, char **argv) {
                 qwen_cann::ensure_workspace(c.ws, c.ws_cap, 512ULL * 1024 * 1024);
                 auto &aiv = h3::H3AivRuntime::for_device(r); aiv.ensure_loaded(r);
 
+                // Upload each large matrix through reusable rank-local pinned
+                // memory. Otherwise eight concurrent synchronous copies can
+                // contend while pinning the same pageable host allocation.
+                void *staging = nullptr;
+                const size_t capacity = std::max({blocks_cpu[0].qkv_i8.size(), blocks_cpu[0].out_i8.size(),
+                                                  blocks_cpu[0].fc1_i8.size(), blocks_cpu[0].fc2_i8.size()});
+                if (aclrtMallocHost(&staging, capacity) != ACL_SUCCESS) staging = nullptr;
+                auto stage = [&](const h3::Int8Matrix &weights) -> const int8_t * {
+                    if (!staging || weights.size() > capacity) return weights.data();
+                    std::memcpy(staging, weights.data(), weights.size());
+                    return static_cast<const int8_t *>(staging);
+                };
                 c.blks.resize(NL);
                 for (int i = 0; i < NL; ++i) {
                     const auto &bc = blocks_cpu[i];
@@ -734,14 +693,14 @@ int main(int argc, char **argv) {
                     upload_dev(bd.qn, bc.qn.data(), HD * 2);      upload_dev(bd.kn, bc.kn.data(), HD * 2);
                     upload_dev(bd.sh1, bc.sh1.data(), M_mod * D * 2); upload_dev(bd.sc1, bc.sc1.data(), M_mod * D * 2); upload_dev(bd.g1, bc.g1.data(), M_mod * D * 2);
                     upload_dev(bd.sh2, bc.sh2.data(), M_mod * D * 2); upload_dev(bd.sc2, bc.sc2.data(), M_mod * D * 2); upload_dev(bd.g2, bc.g2.data(), M_mod * D * 2);
-                    bd.qkv.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, bc.qkv_i8.data(), bc.qkv_sc.data(), D, 3 * H * HD, true, false);
-                    bd.out.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, bc.out_i8.data(), bc.out_sc.data(), H * HD, D, true, false);
-                    bd.fc1.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, bc.fc1_i8.data(), bc.fc1_sc.data(), D, 2 * FFN, true, false);
-                    bd.fc2.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, bc.fc2_i8.data(), bc.fc2_sc.data(), FFN, D, true, false);
+                    bd.qkv.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.qkv_i8), bc.qkv_sc.data(), D, 3 * H * HD, true, false);
+                    bd.out.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.out_i8), bc.out_sc.data(), H * HD, D, true, false);
+                    bd.fc1.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.fc1_i8), bc.fc1_sc.data(), D, 2 * FFN, true, false);
+                    bd.fc2.upload_from_i8_kn(c.stream, c.ws, c.ws_cap, stage(bc.fc2_i8), bc.fc2_sc.data(), FFN, D, true, false);
                 }
+                if (staging) aclrtFreeHost(staging);
                 alloc_dev(c.x_loc, static_cast<size_t>(SL) * D * 2);
                 aclrtMemset(c.x_loc, static_cast<size_t>(SL) * D * 2, 0, static_cast<size_t>(SL) * D * 2);
-                alloc_dev(c.x_full, static_cast<size_t>(S_pad) * D * 2);
                 alloc_dev(c.adaln_loc, static_cast<size_t>(SL) * 4);
                 aclrtMemset(c.adaln_loc, static_cast<size_t>(SL) * 4, 0, static_cast<size_t>(SL) * 4);
                 upload_dev(c.cos_loc, &rope_cos_128[static_cast<size_t>(r) * SL * 128], static_cast<size_t>(SL) * 128 * 4);
@@ -768,7 +727,7 @@ int main(int argc, char **argv) {
                 if (sol_keep > 0.0f) c.sol.init(layout.seq_len, layout.video_start, layout.rows_per_frame, HL, sol_keep);
                 g_cann.aclrtSynchronizeStream(c.stream);
 
-                // Capture 50-layer DiT forward (+ final AllGather) into ONE AclGraph!
+                // Capture 50-layer DiT forward into ONE AclGraph!
                 // Residual stream (x_loc), attn_out, fc1_d, mlp_out use native hardware ACL_BF16 (±3.4e38 range)!
                 aclTensor *ta_i8 = mk_t2d(c.act_i8, SL, D, ACL_INT8), *ta_sc = mk_t1d(c.act_sc, SL, ACL_FLOAT);
                 aclTensor *tqkv  = mk_t2d(c.qkv_d, SL, 3 * H * HD, ACL_FLOAT16);
@@ -805,7 +764,6 @@ int main(int argc, char **argv) {
                         qwen_cann::dispatch_w8a8_matmul(c.stream, c.ws, c.ws_cap, tsw_i, tsw_s, b.fc2, tmlp);
                         aiv.launch_gate_res_bf16(c.stream, c.x_loc, c.mlp_out, b.g2, c.adaln_loc, SL, D);
                     }
-                    HcclAllGather(c.x_loc, c.x_full, static_cast<uint64_t>(SL) * D, HCCL_DATA_TYPE_BFP16, comms[r], c.stream);
                 };
 
                 // Warmup + capture (skip graph if --trace)
@@ -823,12 +781,15 @@ int main(int argc, char **argv) {
         for (auto &th : ths) th.join();
     }
     blocks_cpu.clear(); blocks_cpu.shrink_to_fit();
-    printf("[Phase 2] Uploaded 50L W8A8_NZ to 8x 910B1 + captured AclGraph(%s) in %.2f s\n",
+    cache.release();
+    printf("[Phase 2] Uploaded 50L W8A8_NZ to 8x 910B + captured AclGraph(%s) in %.2f s\n",
            rctx[0].graph ? "OK" : "OFF", ms_since(t_up0) / 1000.0);
 
     // Run 2-step rectified-flow Euler denoising!
     auto t_den0 = Clock::now();
-    std::vector<float> final_vid_hidden;
+    // Reuse the projection storage for modulation and the last hidden state.
+    std::vector<float> video_hidden, audio_hidden;
+    std::vector<uint16_t> x_host(static_cast<size_t>(S_pad) * D, 0);
     int final_vt_idx = 0;
 
     for (int s = 0; s < steps; ++s) {
@@ -839,17 +800,15 @@ int main(int argc, char **argv) {
         layout.build_step_adaln_indices(vt_idx, at_idx, S_pad, t_idx, adaln_idx);
 
         // Project video & audio rows -> pack [refined_text | a_emb | v_emb] into BF16 [S_pad, D]
-        std::vector<float> v_emb, a_emb;
-        cpu_linear_f32(video_rows, v_in_w, &v_in_b, layout.num_target_video, 96, D, v_emb);
-        cpu_linear_f32(audio_rows, a_in_w, &a_in_b, layout.num_audio, 32, D, a_emb);
-        std::vector<uint16_t> x_in_h(static_cast<size_t>(S_pad) * D, 0);
+        cpu_linear_f32(video_rows, v_in_w, &v_in_b, layout.num_target_video, 96, D, video_hidden);
+        cpu_linear_f32(audio_rows, a_in_w, &a_in_b, layout.num_audio, 32, D, audio_hidden);
         auto pack_bf16 = [&](const std::vector<float> &src, int dst_row0) {
             #pragma omp parallel for schedule(static)
-            for (size_t i = 0; i < src.size(); ++i) x_in_h[static_cast<size_t>(dst_row0) * D + i] = f32_to_bf16(src[i]);
+            for (size_t i = 0; i < src.size(); ++i) x_host[static_cast<size_t>(dst_row0) * D + i] = f32_to_bf16(src[i]);
         };
         pack_bf16(refined_text, 0);
-        pack_bf16(a_emb, layout.audio_start);
-        pack_bf16(v_emb, layout.video_start);
+        pack_bf16(audio_hidden, layout.audio_start);
+        pack_bf16(video_hidden, layout.video_start);
 
         // Execute 50L DiT AclGraph across all 8 NPUs!
         auto tg0 = Clock::now();
@@ -858,13 +817,16 @@ int main(int argc, char **argv) {
             ths.emplace_back([&, r]() {
                 g_cann.aclrtSetDevice(r);
                 auto &c = rctx[r];
-                g_cann.aclrtMemcpyAsync(c.x_loc, static_cast<size_t>(SL) * D * 2,
-                                        &x_in_h[static_cast<size_t>(r) * SL * D], static_cast<size_t>(SL) * D * 2,
-                                        ACL_MEMCPY_HOST_TO_DEVICE, c.stream);
-                g_cann.aclrtMemcpyAsync(c.adaln_loc, static_cast<size_t>(SL) * 4,
+                if (g_cann.aclrtMemcpyAsync(c.x_loc, static_cast<size_t>(SL) * D * 2,
+                                        &x_host[static_cast<size_t>(r) * SL * D], static_cast<size_t>(SL) * D * 2,
+                                        ACL_MEMCPY_HOST_TO_DEVICE, c.stream) != ACL_SUCCESS ||
+                    g_cann.aclrtMemcpyAsync(c.adaln_loc, static_cast<size_t>(SL) * 4,
                                         &adaln_idx[static_cast<size_t>(r) * SL], static_cast<size_t>(SL) * 4,
-                                        ACL_MEMCPY_HOST_TO_DEVICE, c.stream);
-                if (trace_layers) {
+                                        ACL_MEMCPY_HOST_TO_DEVICE, c.stream) != ACL_SUCCESS) {
+                    fprintf(stderr, "DiT input transfer failed on rank %d\n", r);
+                    std::exit(1);
+                }
+                if (trace_layers || !c.graph) {
                     auto &aiv = h3::H3AivRuntime::for_device(r);
                     aclTensor *ta_i8 = mk_t2d(c.act_i8, SL, D, ACL_INT8), *ta_sc = mk_t1d(c.act_sc, SL, ACL_FLOAT);
                     aclTensor *tqkv  = mk_t2d(c.qkv_d, SL, 3 * H * HD, ACL_FLOAT16);
@@ -876,7 +838,7 @@ int main(int argc, char **argv) {
                     const uint64_t qkv_cnt = static_cast<uint64_t>(3) * SL * (static_cast<uint64_t>(HL) * 128 + static_cast<uint64_t>((HL + 7) & ~7) * 2);
                     const uint64_t out_cnt = static_cast<uint64_t>(SL) * (static_cast<uint64_t>(HL) * 128 + static_cast<uint64_t>((HL + 7) & ~7) * 2);
                     auto chk = [&](const char *tag, int bi, void *p, size_t n, bool is_bf16) {
-                        if (r != 0 || s != 0) return;
+                        if (!trace_layers || r != 0 || s != 0) return;
                         g_cann.aclrtSynchronizeStream(c.stream);
                         std::vector<uint16_t> h(n); g_cann.aclrtMemcpy(h.data(), n*2, p, n*2, ACL_MEMCPY_DEVICE_TO_HOST);
                         double ma = 0, sq = 0; int nn = 0, infc = 0;
@@ -919,63 +881,73 @@ int main(int argc, char **argv) {
                         aiv.launch_gate_res_bf16(c.stream, c.x_loc, c.mlp_out, b.g2, c.adaln_loc, SL, D);
                         chk("x_end", i, c.x_loc, (size_t)SL * D, true);
                     }
-                    HcclAllGather(c.x_loc, c.x_full, static_cast<uint64_t>(SL) * D, HCCL_DATA_TYPE_BFP16, comms[r], c.stream);
                     for (auto *t : {ta_i8, ta_sc, tqkv, to_i8, to_sc, tao, tfc1, tsw_i, tsw_s, tmlp}) g_cann.aclDestroyTensor(t);
                 } else {
-                    g_cann.aclmdlRIExecuteAsync(c.graph, c.stream);
+                    if (g_cann.aclmdlRIExecuteAsync(c.graph, c.stream) != ACL_SUCCESS) {
+                        fprintf(stderr, "DiT graph launch failed on rank %d\n", r);
+                        std::exit(1);
+                    }
                 }
-                g_cann.aclrtSynchronizeStream(c.stream);
+                // Sequence-parallel ranks own disjoint contiguous rows. Read each
+                // rank back directly once its H2D and graph work have completed.
+                // The host needs one copy, and no NPU needs a gathered buffer.
+                const int rows = std::min(SL, layout.seq_len - r * SL);
+                const size_t bytes = static_cast<size_t>(std::max(0, rows)) * D * sizeof(uint16_t);
+                if (g_cann.aclrtSynchronizeStream(c.stream) != ACL_SUCCESS ||
+                    (bytes && g_cann.aclrtMemcpy(x_host.data() + static_cast<size_t>(r) * SL * D, bytes,
+                                                 c.x_loc, bytes, ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS)) {
+                    fprintf(stderr, "DiT execution or readback failed on rank %d\n", r);
+                    std::exit(1);
+                }
             });
         }
         for (auto &th : ths) th.join();
         double npu_ms = ms_since(tg0);
 
-        // Copy gathered x_out [seq_len, D] from NPU 0
-        std::vector<uint16_t> x_out_h(static_cast<size_t>(layout.seq_len) * D);
-        g_cann.aclrtSetDevice(0);
-        g_cann.aclrtMemcpy(x_out_h.data(), x_out_h.size() * 2, rctx[0].x_full, x_out_h.size() * 2, ACL_MEMCPY_DEVICE_TO_HOST);
-
-        // Final layer modulation & Euler update for audio (+ video on step 0; save x_vid on final step!)
-        auto apply_final = [&](int row0, int n_rows, int ti_mod, std::vector<float> &x_f32_out, std::vector<float> &h_mod_out) {
-            x_f32_out.resize(static_cast<size_t>(n_rows) * D);
-            h_mod_out.resize(static_cast<size_t>(n_rows) * D);
+        // Apply final modulation only where a velocity needs to be projected.
+        auto apply_final = [&](int row0, int n_rows, int ti_mod, std::vector<float> &hidden) {
             const float *sh = &fn_h[static_cast<size_t>(ti_mod) * 2 * D];
             const float *sc = sh + D;
             #pragma omp parallel for schedule(static)
             for (int m = 0; m < n_rows; ++m) {
-                const uint16_t *sp = &x_out_h[static_cast<size_t>(row0 + m) * D];
-                float *xf = &x_f32_out[static_cast<size_t>(m) * D];
-                float *hm = &h_mod_out[static_cast<size_t>(m) * D];
+                const uint16_t *sp = &x_host[static_cast<size_t>(row0 + m) * D];
+                float *hm = &hidden[static_cast<size_t>(m) * D];
                 double sq = 0;
-                for (int d = 0; d < D; ++d) { float v = bf16_to_f32(sp[d]); xf[d] = v; sq += static_cast<double>(v) * v; }
+                for (int d = 0; d < D; ++d) {
+                    float v = bf16_to_f32(sp[d]);
+                    hm[d] = v;
+                    sq += static_cast<double>(v) * v;
+                }
                 float inv = static_cast<float>(1.0 / std::sqrt(sq / D + 1.0e-5));
-                for (int d = 0; d < D; ++d) hm[d] = (xf[d] * inv * fn_norm_w[d]) * (1.0f + sc[d]) + sh[d];
+                for (int d = 0; d < D; ++d) hm[d] = (hm[d] * inv * fn_norm_w[d]) * (1.0f + sc[d]) + sh[d];
             }
         };
 
-        std::vector<float> x_aud_f, h_aud_m, a_vel;
-        apply_final(layout.audio_start, layout.num_audio, at_idx, x_aud_f, h_aud_m);
-        cpu_linear_f32(h_aud_m, a_out_w, &a_out_b, layout.num_audio, D, 32, a_vel);
+        std::vector<float> a_vel;
+        apply_final(layout.audio_start, layout.num_audio, at_idx, audio_hidden);
+        cpu_linear_f32(audio_hidden, a_out_w, &a_out_b, layout.num_audio, D, 32, a_vel);
         float ca = a_sched.coeff_v(s);
         for (size_t i = 0; i < audio_rows.size(); ++i) audio_rows[i] += ca * a_vel[i];
 
-        std::vector<float> x_vid_f, h_vid_m;
-        apply_final(layout.video_start, layout.num_target_video, vt_idx, x_vid_f, h_vid_m);
         if (s + 1 < steps) {
+            apply_final(layout.video_start, layout.num_target_video, vt_idx, video_hidden);
             std::vector<float> v_vel;
-            cpu_linear_f32(h_vid_m, v_out_w, &v_out_b, layout.num_target_video, D, 96, v_vel);
+            cpu_linear_f32(video_hidden, v_out_w, &v_out_b, layout.num_target_video, D, 96, v_vel);
             float cv = v_sched.coeff_v(s);
             for (size_t i = 0; i < video_rows.size(); ++i) video_rows[i] += cv * v_vel[i];
         } else {
-            final_vid_hidden = std::move(x_vid_f);
+            // DWD takes the unmodulated hidden state on the final step.
+            const auto *src = x_host.data() + static_cast<size_t>(layout.video_start) * D;
+            #pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < video_hidden.size(); ++i) video_hidden[i] = bf16_to_f32(src[i]);
             final_vt_idx = vt_idx;
         }
         double v_rms = 0, a_rms = 0; int v_nan = 0, a_nan = 0;
-        for (float v : (s + 1 < steps ? video_rows : final_vid_hidden)) { if (!std::isfinite(v)) ++v_nan; else v_rms += v * v; }
+        for (float v : (s + 1 < steps ? video_rows : video_hidden)) { if (!std::isfinite(v)) ++v_nan; else v_rms += v * v; }
         for (float v : audio_rows) { if (!std::isfinite(v)) ++a_nan; else a_rms += v * v; }
-        v_rms = std::sqrt(v_rms / std::max<size_t>(1, (s + 1 < steps ? video_rows : final_vid_hidden).size()));
+        v_rms = std::sqrt(v_rms / std::max<size_t>(1, (s + 1 < steps ? video_rows : video_hidden).size()));
         a_rms = std::sqrt(a_rms / std::max<size_t>(1, audio_rows.size()));
-        printf("  [DiT] step %d/%d: 8x910B1_graph=%.1f ms | total_step=%.1f ms | vid_rms=%.3f(nan=%d) aud_rms=%.3f(nan=%d)\n",
+        printf("  [DiT] step %d/%d: 8x910B_graph_io=%.1f ms | total_step=%.1f ms | vid_rms=%.3f(nan=%d) aud_rms=%.3f(nan=%d)\n",
                s + 1, steps, npu_ms, ms_since(ts0), v_rms, v_nan, a_rms, a_nan);
     }
     double dit_s = ms_since(t_den0) / 1000.0;
@@ -987,7 +959,7 @@ int main(int argc, char **argv) {
         if (c.graph) g_cann.aclmdlRIDestroy(c.graph);
         c.sol.release();
         for (auto &b : c.blks) b.release();
-        for (void *p : {c.x_loc, c.x_full, c.adaln_loc, c.cos_loc, c.sin_loc, c.act_i8, c.act_sc, c.qkv_d,
+        for (void *p : {c.x_loc, c.adaln_loc, c.cos_loc, c.sin_loc, c.act_i8, c.act_sc, c.qkv_d,
                         c.tx_i8, c.rx_i8, c.q_bnsd, c.k_bnsd, c.v_bnsd, c.o_bnsd, c.otx_i8, c.orx_i8,
                         c.out_i8, c.out_sc, c.attn_out, c.fc1_d, c.swi_i8, c.swi_sc, c.mlp_out, c.ws})
             qwen_cann::free_dev_ptr(p);
@@ -999,14 +971,14 @@ int main(int argc, char **argv) {
     // =========================================================================
     auto t_dec0 = Clock::now();
     h3::SolDwdEngine dwd;
-    dwd.load_cpu(st_pi);
+    if (!dwd.load_cpu(st_pi)) return 1;
     std::vector<float> dwd_sc(&dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D],
                               &dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + D]);
     std::vector<float> dwd_sh(&dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + D],
                               &dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + 2 * D]);
 
     auto tvd0 = Clock::now();
-    std::vector<uint8_t> rgb = dwd.decode_from_dit_hidden(final_vid_hidden, dwd_sc, dwd_sh, lf, lh / 2, lw / 2, num_frames, comms);
+    std::vector<uint8_t> rgb = dwd.decode_from_dit_hidden(video_hidden, dwd_sc, dwd_sh, lf, lh / 2, lw / 2, num_frames, comms);
     double dwd_ms = ms_since(tvd0);
     int out_w = width, out_h = height;
     if (upscale_w > 0 && upscale_h > 0 && (upscale_w != width || upscale_h != height)) {
@@ -1025,7 +997,7 @@ int main(int argc, char **argv) {
 
     auto tad0 = Clock::now();
     h3::AudioVaeEngine avae;
-    avae.load(model_dir + "/audio_vae", 0);
+    if (!avae.load(model_dir + "/audio_vae", 0)) return 1;
     std::vector<float> wav_l, wav_r;
     avae.decode(a_lat, la, wav_l, wav_r);
     double audio_ms = ms_since(tad0);
@@ -1038,8 +1010,17 @@ int main(int argc, char **argv) {
     }
     rms = std::sqrt(rms / std::max<size_t>(1, wav_l.size()));
 
-    std::string mk = "mkdir -p \"" + out_dir + "\"";
-    std::system(mk.c_str());
+    // This runner also builds on installations with GCC 7.
+    for (size_t end = 0; end < out_dir.size();) {
+        end = out_dir.find('/', end + 1);
+        const std::string part = out_dir.substr(0, end);
+        struct stat st{};
+        if (mkdir(part.c_str(), 0777) != 0 &&
+            (errno != EEXIST || stat(part.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))) {
+            fprintf(stderr, "Could not create output directory %s\n", part.c_str());
+            return 1;
+        }
+    }
     std::string wav_path = out_dir + "/audio.wav";
     std::string mp4_path = out_dir + "/video.mp4";
     std::string png_path = out_dir + "/storyboard.png";
