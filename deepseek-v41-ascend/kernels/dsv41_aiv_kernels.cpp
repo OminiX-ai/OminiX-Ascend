@@ -1713,6 +1713,20 @@ extern "C" __global__ __aicore__ void dsv41_fused_router_pack_ep8_bf16_384(
         logits_bf16, gate_bias_f32, x_bf16, nullptr, pack_out, T64, scale_bits);
 }
 
+extern "C" __global__ __aicore__ void dsv41_pack_live_bf16_384(
+    GM_ADDR logits_bf16,
+    GM_ADDR gate_bias_f32,
+    GM_ADDR x_bf16,
+    GM_ADDR pack_out,
+    int64_t T64,
+    uint64_t scale_bits,
+    GM_ADDR active)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_router::pack<10240, 10304, 384, 6, false, ominix_router::DeepSeek, true>(
+        logits_bf16, gate_bias_f32, x_bf16, nullptr, pack_out, T64, scale_bits, active);
+}
+
 // =============================================================================
 // Kernel 19: dsv41_fused_unpack_mask_bf16_384
 // Unpacks [T_ep, 10304] I8 -> x_bf16_ep [T_ep, 5120], topk_ids [T_ep, 6], masked_w [T_ep, 6] BF16

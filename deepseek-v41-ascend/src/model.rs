@@ -2190,7 +2190,7 @@ struct DecodeGraphBufs {
     t_cap: usize, // = b_cap * q_len
     t_local_ep: usize,
     // SP inputs (`[t_local_ep, ...]`)
-    token_ids_sp: Tensor,      // [t_local_ep] I32
+    token_ids_sp: Tensor,      // [t_local_ep + 2] I32. The final two words count active rows.
     engram_l1_sp: Tensor,      // [t_local_ep, 6144] BF16
     engram_l14_sp: Tensor,     // [t_local_ep, 6144] BF16
     engram_mask_sp: Tensor,    // [t_local_ep, 1, 1] F32
@@ -2308,7 +2308,7 @@ impl DecodeGraphBufs {
             q_len,
             t_cap,
             t_local_ep,
-            token_ids_sp: Tensor::zeros(ctx, &[tl], DType::I32)?,
+            token_ids_sp: Tensor::zeros(ctx, &[tl + 2], DType::I32)?,
             engram_l1_sp: Tensor::zeros(ctx, &[tl, ENGRAM_OUT_DIM as i64], DType::BF16)?,
             engram_l14_sp: Tensor::zeros(ctx, &[tl, ENGRAM_OUT_DIM as i64], DType::BF16)?,
             engram_mask_sp: Tensor::zeros(ctx, &[tl, 1, 1], DType::F32)?,
@@ -2346,7 +2346,7 @@ impl DecodeGraphBufs {
             qsli_meta_c1_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
             winners: Tensor::zeros(ctx, &[tc_i, 2], DType::I32)?,
             dspark_ctx_hidden,
-            h_token_ids_sp: PinnedBuf::alloc_zeroed(t_local_ep)?,
+            h_token_ids_sp: PinnedBuf::alloc_zeroed(t_local_ep + 2)?,
             h_engram_l1_sp: PinnedBuf::alloc_filled(t_local_ep * ENGRAM_OUT_DIM, bf16::ZERO)?,
             h_engram_l14_sp: PinnedBuf::alloc_filled(t_local_ep * ENGRAM_OUT_DIM, bf16::ZERO)?,
             h_engram_mask_sp: PinnedBuf::alloc_filled(t_local_ep, 0.0)?,
@@ -2391,6 +2391,10 @@ impl DecodeGraphBufs {
         //    TP_AG reconstructs `[0..bc_h)` and `[bc_h..t_cap)` in exact global order!
         let bc_h = if key.use_tbo { self.t_cap / 2 } else { self.t_cap };
         let tl_h = if key.use_tbo { self.t_local_ep / 2 } else { self.t_local_ep };
+        // Appended counts travel with the existing IDs. Views of the metadata
+        // remain valid when the same captured bucket replays at a smaller B.
+        let counts = local_live_counts(t_real, self.t_cap, self.t_local_ep, tp_rank, key.use_tbo);
+        self.h_token_ids_sp[self.t_local_ep..].copy_from_slice(&counts);
         for i in 0..self.t_local_ep {
             let g = if key.use_tbo {
                 if i < tl_h {
@@ -2411,7 +2415,7 @@ impl DecodeGraphBufs {
                     .copy_from_slice(&pb.engram_bufs[1][src_off..src_off + ENGRAM_OUT_DIM]);
                 self.h_engram_mask_sp[i] = pb.engram_mask_f32[g];
             } else {
-                // Padded/dummy row copies real token 0 so MoE router hits same 6 experts (zero extra HBM weight reads!)
+                // Preserve valid inputs for dummy rows, even when they do not enter routed experts.
                 self.h_token_ids_sp[i] = fallback_tid;
                 self.h_engram_l1_sp[dst_off..dst_off + ENGRAM_OUT_DIM].fill(bf16::ZERO);
                 self.h_engram_l14_sp[dst_off..dst_off + ENGRAM_OUT_DIM].fill(bf16::ZERO);
@@ -2571,6 +2575,45 @@ struct DecodeGraphManager {
     disabled: bool,
     tbo_enabled: bool,
     tbo_min_b: usize,
+}
+
+// An EP8 packet can skip padded assignments without changing its wire size.
+// Use the old packing kernel on every TP slice guaranteed to be full in this
+// bucket. With multiple replicas a local batch can be empty even at cap 1.
+fn needs_padding_count(
+    key: DecodeGraphKey,
+    dp_size: usize,
+    ep_size: usize,
+    tp_rank: usize,
+    local: usize,
+    half: usize,
+) -> bool {
+    if ep_size != 8 {
+        return false;
+    }
+    if dp_size > 1 {
+        return true;
+    }
+    let first_batch = DECODE_BUCKETS
+        .iter()
+        .copied()
+        .take_while(|&b| b < key.b_cap)
+        .last()
+        .unwrap_or(0)
+        + 1;
+    let cap = key.b_cap * key.q_len;
+    // The direct one-row path already shortens its expansion after gathering.
+    if !key.use_tbo && local == 1 && tp_rank >= cap {
+        return false;
+    }
+    let end = half * (cap / 2) + (tp_rank + 1) * local;
+    end > first_batch * key.q_len
+}
+
+fn local_live_counts(real: usize, cap: usize, rows: usize, rank: usize, tbo: bool) -> [i32; 2] {
+    let slice = if tbo { rows / 2 } else { rows };
+    let active = |offset| real.saturating_sub(offset + rank * slice).min(slice) as i32;
+    [active(0), if tbo { active(cap / 2) } else { 0 }]
 }
 
 fn read_graph_env_flags() -> (bool, bool, usize) {
@@ -4000,6 +4043,7 @@ fn run_moe_ep_zerosync<F>(
     layer: &LayerWeights,
     ep_comm: &HcclHandle,
     active_rows: Option<i64>,
+    local_count: Option<&Tensor>,
     n_routed_experts: usize,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
@@ -4153,13 +4197,16 @@ where
         RoutedExpertsWeights::W4A16Group32(w4a16) => {
             let pack_bytes = 10304i64; // 64B-aligned: 10240 (x_bf16) + 24 (topk_ids) + 24 (norm_w) + 16 pad
             let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
-            ops::dsv41_fused_router_pack_ep8_bf16_384(
+            ops::pack_router_bf16_counted(
                 ctx,
                 &logits_bf16,
                 &layer.gate_bias,
                 x_norm_sp,
                 &mut pack_sp,
                 routed_scaling_factor,
+                local_count.filter(|_| {
+                    t_ep <= ops::MAX_EXPERT_EXPANSION_ROWS && n_local_experts <= 64 && h == 5120 && k == 6
+                }),
             )?;
 
             let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
@@ -4545,7 +4592,9 @@ fn run_decode_graph_body(
 
     // 1. Sequence-Parallel Embedding (`[tl, 4, 5120]`) + initial `pre_mix_sp` (`[tl, 4]`)
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    ops::embedding(ctx, &weights.embed, &gbuf.token_ids_sp, &mut emb_sp)?;
+    let mask = needs_padding_count(key, mode.dp_size(), ep_comm.world_size, tp_comm.rank, tl as usize, 0);
+    let active = gbuf.token_ids_sp.slice_dim0(tl, 1);
+    ops::embedding(ctx, &weights.embed, &gbuf.token_ids_sp.slice_dim0(0, tl), &mut emb_sp)?;
 
     let mut hidden_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
     let mut hidden_next_sp = ctx.arena_alloc(&[tl, hc, h], DType::BF16)?;
@@ -5078,6 +5127,7 @@ fn run_decode_graph_body(
             layer,
             ep_comm,
             (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(bc),
+            mask.then_some(&active),
             tc.n_routed_experts,
             tc.num_experts_per_tok,
             tc.routed_scaling_factor as f32,
@@ -5933,6 +5983,7 @@ fn tbo_mb_pre_moe(
     tl_h: i64,
     st: &mut TboMbState,
     pack_sp: &mut Tensor,
+    active: Option<&Tensor>,
 ) -> Result<()> {
     let tc = &cfg.text_config;
     let hc = tc.hc_mult as i64;
@@ -5981,13 +6032,14 @@ fn tbo_mb_pre_moe(
     let mut logits_bf16 = ctx.arena_alloc(&[tl_h, tc.n_routed_experts as i64], DType::BF16)?;
     ops::matmul(ctx, &st.x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
     if layer.routed_experts.is_w4a16() {
-        ops::dsv41_fused_router_pack_ep8_bf16_384(
+        ops::pack_router_bf16_counted(
             ctx,
             &logits_bf16,
             &layer.gate_bias,
             &st.x_norm_sp,
             pack_sp,
             tc.routed_scaling_factor as f32,
+            active,
         )
     } else {
         ops::dsv41_fused_router_pack_ep8_i8(
@@ -6245,6 +6297,15 @@ fn run_decode_graph_body_tbo(
     let h = cfg.text_config.hidden_size as i64;
     let pack_bytes = if weights.layers[0].routed_experts.is_w4a16() { 10304i64 } else { 5184i64 };
     let t_ep_h = tl_h * ep_size;
+    let mask_padding = |half| {
+        t_ep_h <= ops::MAX_EXPERT_EXPANSION_ROWS
+            && n_routed_experts as i64 / ep_size <= 64
+            && h == 5120
+            && num_experts_per_tok == 6
+            && needs_padding_count(key, mode.dp_size(), ep_comm.world_size, tp_comm.rank, tl_h as usize, half)
+    };
+    let active0 = gbuf.token_ids_sp.slice_dim0(2 * tl_h, 1);
+    let active1 = gbuf.token_ids_sp.slice_dim0(2 * tl_h + 1, 1);
 
     let mut mb0_v = TboMbViews::from_gbuf(gbuf, 0);
     let mut mb1_v = TboMbViews::from_gbuf(gbuf, 1);
@@ -6320,7 +6381,7 @@ fn run_decode_graph_body_tbo(
         })?;
 
         // MB0 Post-Attn mHC + FFN Pre-mHC + FusedNorm + Gate + Pack + EP_AG_0 -> ev3
-        tbo_mb_pre_moe(ctx, layer, cfg, tl_h, &mut mb0_s, &mut mb0_pack_sp)?;
+        tbo_mb_pre_moe(ctx, layer, cfg, tl_h, &mut mb0_s, &mut mb0_pack_sp, mask_padding(0).then_some(&active0))?;
         ep_comm.all_gather(
             mb0_pack_sp.buf.ptr,
             mb0_pack_ep.buf.ptr,
@@ -6340,7 +6401,7 @@ fn run_decode_graph_body_tbo(
                 DType::BF16,
                 ac.stream,
             )?;
-            tbo_mb_pre_moe(ac, layer, cfg, tl_h, &mut mb1_s, &mut mb1_pack_sp)
+            tbo_mb_pre_moe(ac, layer, cfg, tl_h, &mut mb1_s, &mut mb1_pack_sp, mask_padding(1).then_some(&active1))
         })?;
         ctx.tbo_wait_aux(3)?;
         ctx.with_aux_stream(|ac| {
@@ -7999,6 +8060,7 @@ fn run_rank_step_eager(
                 layer,
                 ep_comm,
                 (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(t),
+                None,
                 tc.n_routed_experts,
                 tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,
@@ -8155,5 +8217,69 @@ mod lm_head_tests {
         assert_eq!(scores[0].to_bits(), (-0.0f32).to_bits());
         assert_eq!(scores[1], -9.5);
         assert_eq!(ids, [32320, 64639]);
+    }
+}
+
+#[cfg(test)]
+mod padding_count_tests {
+    use super::*;
+
+    #[test]
+    fn local_counts_cover_every_bucket_and_dummy_replica() {
+        for tp in [4, 8] {
+            for (i, &cap) in DECODE_BUCKETS.iter().enumerate() {
+                let minimum = if tp == 4 {
+                    0
+                } else if i == 0 {
+                    1
+                } else {
+                    DECODE_BUCKETS[i - 1] + 1
+                };
+                for q in 1..=6 {
+                    let t = cap * q;
+                    let rows = t.div_ceil(tp);
+                    for tbo in [false, true] {
+                        if tbo && (cap % 2 != 0 || (t / 2) % tp != 0) {
+                            continue;
+                        }
+                        let key = DecodeGraphKey {
+                            b_cap: cap,
+                            q_len: q,
+                            has_c2: true,
+                            use_qli_c2: false,
+                            use_qli_c1: false,
+                            use_tbo: tbo,
+                        };
+                        let parts = if tbo { 2 } else { 1 };
+                        let local = rows / parts;
+                        for b in minimum..=cap {
+                            let mut total = 0;
+                            for rank in 0..tp {
+                                let counts = local_live_counts(b * q, t, rows, rank, tbo);
+                                for (half, &n) in counts.iter().enumerate().take(parts) {
+                                    let start = half * (t / parts) + rank * local;
+                                    let actual =
+                                        (start..start + local).filter(|&p| p < b * q).count();
+                                    assert_eq!(n as usize, actual);
+                                    total += actual;
+                                    if actual < local && (tp < 8 || rows != 1 || rank < t) {
+                                        assert!(needs_padding_count(
+                                            key,
+                                            8 / tp,
+                                            8,
+                                            rank,
+                                            local,
+                                            half
+                                        ));
+                                    }
+                                    assert!(!needs_padding_count(key, 2, 16, rank, local, half));
+                                }
+                            }
+                            assert_eq!(total, b * q);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

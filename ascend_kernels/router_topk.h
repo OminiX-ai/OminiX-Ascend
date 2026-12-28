@@ -330,9 +330,9 @@ __aicore__ inline void route(GM_ADDR logits, GM_ADDR bias, GM_ADDR ids, GM_ADDR 
 
 // Pack several rows with one payload DMA, leaving space after each row
 // for metadata. Nonlinear score computation is independent across tokens.
-template<int32_t H, int32_t Packet, int32_t E, int32_t K, bool Scaled, Model Kind>
+template<int32_t H, int32_t Packet, int32_t E, int32_t K, bool Scaled, Model Kind, bool Counted = false>
 __aicore__ inline void pack(GM_ADDR logits, GM_ADDR bias, GM_ADDR x, GM_ADDR scales,
-                            GM_ADDR packets, int32_t tokens, uint64_t scale_bits) {
+                            GM_ADDR packets, int32_t tokens, uint64_t scale_bits, GM_ADDR active = nullptr) {
     static_assert(Packet % 32 == 0 && H % 32 == 0 && Packet >= H + 4*(Scaled + 2*K));
     constexpr int32_t Rows = 8;
     if (tokens <= 0) return;
@@ -349,6 +349,14 @@ __aicore__ inline void pack(GM_ADDR logits, GM_ADDR bias, GM_ADDR x, GM_ADDR sca
     if constexpr (Scaled) pipe.InitBuffer(scale_buf, Rows * 4);
     auto row = row_buf.Get<int8_t>();
     auto words = row_buf.Get<int32_t>();
+    TBuf<TPosition::VECCALC> valid_buf;
+    if constexpr (Counted) {
+        pipe.InitBuffer(valid_buf, 32);
+        GlobalTensor<int32_t> live_count;
+        live_count.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(active), 1);
+        DataCopyPad(valid_buf.Get<int32_t>(), live_count, DataCopyExtParams{1,4,0,0,0},
+                    DataCopyPadExtParams<int32_t>{false,0,0,0});
+    }
 
     GlobalTensor<int8_t> src, dst;
     GlobalTensor<int32_t> src_sc;
@@ -373,7 +381,20 @@ __aicore__ inline void pack(GM_ADDR logits, GM_ADDR bias, GM_ADDR x, GM_ADDR sca
             if constexpr (Scaled) words.SetValue(meta, scale_buf.Get<int32_t>().GetValue(i));
             auto ids = words[meta + Scaled];
             auto weights = row_buf.Get<float>()[meta + Scaled + K];
-            router.topk(i, K, scale.f, ids, weights);
+            if constexpr (Counted) {
+                // Padding still participates in both collectives. Its IDs
+                // fall outside all local expert ranges in vector expansion.
+                if (pos+i < valid_buf.Get<int32_t>().GetValue(0)) {
+                    router.topk(i, K, scale.f, ids, weights);
+                } else {
+                    for (int j = 0; j < K; ++j) {
+                        ids.SetValue(j, E);
+                        weights.SetValue(j, 0.f);
+                    }
+                }
+            } else {
+                router.topk(i, K, scale.f, ids, weights);
+            }
             for (int32_t j = Scaled + 2 * K; j < (Packet - H) / 4; ++j) words.SetValue(meta+j, 0);
         }
         PipeBarrier<PIPE_ALL>();

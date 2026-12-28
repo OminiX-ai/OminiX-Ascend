@@ -71,3 +71,5 @@ for stem in dsv41 glm53; do
     python3 -u "$here/compare_fp8_aiv.py" "$out/candidate/${stem}_aiv_kernels.elf" \
         --device "$device" --trials "$trials" | tee "$out/${stem}_fp8.csv"
 done
+python3 -u "$here/compare_live_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
+    --device "$device" --trials "$trials" | tee "$out/live.csv"

@@ -207,6 +207,7 @@ pub struct CustomAivKernels {
     pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
     pub fn_mhc_collapse_norm: AclrtFuncHandle,
     pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
+    pub fn_pack_live_bf16_384: AclrtFuncHandle,
     pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
     pub fn_unpack_mask_bf16_384: AclrtFuncHandle,
     pub fn_unpack_route_small_bf16: AclrtFuncHandle,
@@ -272,6 +273,7 @@ impl CustomAivKernels {
             fn_kv_norm_rope_scatter: get_fn("dsv41_fused_kv_norm_rope_scatter")?,
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
+            fn_pack_live_bf16_384: get_fn("dsv41_pack_live_bf16_384")?,
             fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
             fn_unpack_route_small_bf16: get_fn("dsv41_unpack_route_small_bf16")?,
             fn_dspark_unpack_route_bf16: get_fn("dsv41_dspark_unpack_route_bf16")?,
@@ -4508,6 +4510,18 @@ pub mod ops {
         pack_out: &mut Tensor,  // [T, 10304] I8
         scale: f32,
     ) -> Result<()> {
+        pack_router_bf16_counted(ctx, logits_bf16, gate_bias_f32, x_bf16, pack_out, scale, None)
+    }
+
+    pub(crate) fn pack_router_bf16_counted(
+        ctx: &DeviceCtx,
+        logits_bf16: &Tensor,   // [T, 384] BF16
+        gate_bias_f32: &Tensor, // [384] F32
+        x_bf16: &Tensor,        // [T, 5120] BF16
+        pack_out: &mut Tensor,  // [T, 10304] I8
+        scale: f32,
+        active: Option<&Tensor>,
+    ) -> Result<()> {
         let t = logits_bf16.shape[0];
         if t <= 0 {
             return Ok(());
@@ -4520,6 +4534,7 @@ pub mod ops {
             out: *mut c_void,
             t: i64,
             scale_bits: u64,
+            valid: *mut c_void,
         }
         let mut args = Args {
             logits: logits_bf16.buf.ptr,
@@ -4528,17 +4543,23 @@ pub mod ops {
             out: pack_out.buf.ptr,
             t,
             scale_bits: scale.to_bits() as u64,
+            valid: active.map_or(ptr::null_mut(), |t| t.buf.ptr),
+        };
+        let (func, bytes) = if active.is_some() {
+            (ctx.custom_aiv.fn_pack_live_bf16_384, std::mem::size_of::<Args>())
+        } else {
+            (ctx.custom_aiv.fn_router_pack_ep8_bf16_384, std::mem::offset_of!(Args, valid))
         };
         let blocks = (t as u32).clamp(1, 48);
         check_acl(
             unsafe {
                 aclrtLaunchKernelWithHostArgs(
-                    ctx.custom_aiv.fn_router_pack_ep8_bf16_384,
+                    func,
                     blocks,
                     ctx.stream,
                     ptr::null_mut(),
                     &mut args as *mut Args as *mut c_void,
-                    std::mem::size_of::<Args>(),
+                    bytes,
                     ptr::null_mut(),
                     0,
                 )
