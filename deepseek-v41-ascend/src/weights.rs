@@ -1062,6 +1062,9 @@ fn load_bf16_linear_nz(
         let (c0, cn) = col_slice.unwrap_or((0, kf));
         Ok((nf, kf, r0, rn, c0, cn))
     })?;
+    if let Some(nz) = fp8_bf16::try_load(store, name, (r0, rn), (c0, cn), 0, ctx, staging)? {
+        return Ok(nz);
+    }
     staging.upload_to_nz_via_pinned::<u16, _>(
         ctx,
         &[cn as i64, rn as i64],
@@ -1657,6 +1660,9 @@ fn load_w4a8_routed_experts(
 #[path = "../../ascend_kernels/fp8_loader.rs"]
 mod fp8_loader;
 
+#[path = "fp8_bf16.rs"]
+mod fp8_bf16;
+
 #[path = "../../ascend_kernels/expert_loader.rs"]
 mod expert_loader;
 
@@ -1930,7 +1936,7 @@ fn load_mhc(store: &SafeTensorsStore, prefix: &str, ctx: &DeviceCtx, staging: &m
     })
 }
 
-/// Load `wo_a` `[8192, 4096]` BF16 -> TP-sharded `[n_local_groups, 4096, 1024]` BF16 ND via ONE pinned DMA,
+/// Transpose `wo_a` to TP-sharded `[n_local_groups, 4096, 1024]` BF16 ND,
 /// then convert optional 2D NZ (`TP8`) or 2× 2D NZ (`TP4`) directly on-device (ZERO 2nd PCIe transfer!).
 #[allow(clippy::too_many_arguments)]
 fn load_wo_a(
@@ -1951,62 +1957,68 @@ fn load_wo_a(
     let group_hidden = store.with_tensor(name, |meta, _| Ok(meta.shape[1]))?;
     let total_elems = n_local_groups * group_hidden * o_lora_rank;
 
-    let wo_a = staging.upload_nd_via_pinned::<u16, _>(
-        ctx,
-        &[n_local_groups as i64, group_hidden as i64, o_lora_rank as i64],
-        DType::BF16,
-        total_elems,
-        |out| {
-            store.with_tensor(name, |meta, bytes| {
-                let k_group = meta.shape[1];
-                if meta.dtype == "BF16" {
-                    let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, meta.shape[0] * k_group) };
-                    for g in 0..n_local_groups {
-                        let r_off = (row_start + g * o_lora_rank) * k_group;
-                        let src_g = &src[r_off..r_off + o_lora_rank * k_group];
-                        let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
-                        transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
-                    }
-                } else if meta.dtype == "F8_E4M3" {
-                    let s_name = scale_name_for_weight(name);
-                    let n_full = meta.shape[0];
-                    store.with_tensor(&s_name, |s_meta, s_bytes| {
-                        let br = n_full / s_meta.shape[0];
-                        let bc = k_group / s_meta.shape[1];
+    let wo_a = if let Some(weight) = fp8_bf16::try_load(
+        store, name, (row_start, group_rows), (0, group_hidden), o_lora_rank, ctx, staging,
+    )? {
+        weight
+    } else {
+        staging.upload_nd_via_pinned::<u16, _>(
+            ctx,
+            &[n_local_groups as i64, group_hidden as i64, o_lora_rank as i64],
+            DType::BF16,
+            total_elems,
+            |out| {
+                store.with_tensor(name, |meta, bytes| {
+                    let k_group = meta.shape[1];
+                    if meta.dtype == "BF16" {
+                        let src = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, meta.shape[0] * k_group) };
                         for g in 0..n_local_groups {
+                            let r_off = (row_start + g * o_lora_rank) * k_group;
+                            let src_g = &src[r_off..r_off + o_lora_rank * k_group];
                             let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
-                            dequant_fp8_e8m0_to_bf16_transposed(
-                                bytes,
-                                s_bytes,
-                                n_full,
-                                k_group,
-                                s_meta.shape[1],
-                                br,
-                                bc,
-                                row_start + g * o_lora_rank,
-                                o_lora_rank,
-                                0,
-                                k_group,
-                                dst_g,
-                                o_lora_rank,
-                                0,
-                            );
+                            transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
                         }
-                        Ok(())
-                    })?;
-                } else {
-                    let full = decode_bf16_slice(meta, bytes)?;
-                    for g in 0..n_local_groups {
-                        let r_off = (row_start + g * o_lora_rank) * k_group;
-                        let src_g = &full[r_off..r_off + o_lora_rank * k_group];
-                        let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
-                        transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
+                    } else if meta.dtype == "F8_E4M3" {
+                        let s_name = scale_name_for_weight(name);
+                        let n_full = meta.shape[0];
+                        store.with_tensor(&s_name, |s_meta, s_bytes| {
+                            let br = n_full / s_meta.shape[0];
+                            let bc = k_group / s_meta.shape[1];
+                            for g in 0..n_local_groups {
+                                let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
+                                dequant_fp8_e8m0_to_bf16_transposed(
+                                    bytes,
+                                    s_bytes,
+                                    n_full,
+                                    k_group,
+                                    s_meta.shape[1],
+                                    br,
+                                    bc,
+                                    row_start + g * o_lora_rank,
+                                    o_lora_rank,
+                                    0,
+                                    k_group,
+                                    dst_g,
+                                    o_lora_rank,
+                                    0,
+                                );
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        let full = decode_bf16_slice(meta, bytes)?;
+                        for g in 0..n_local_groups {
+                            let r_off = (row_start + g * o_lora_rank) * k_group;
+                            let src_g = &full[r_off..r_off + o_lora_rank * k_group];
+                            let dst_g = &mut out[g * k_group * o_lora_rank..(g + 1) * k_group * o_lora_rank];
+                            transpose_2d_par_into(src_g, o_lora_rank, k_group, dst_g);
+                        }
                     }
-                }
-                Ok(())
-            })
-        },
-    )?;
+                    Ok(())
+                })
+            },
+        )?
+    };
 
     // On-device FormatCast straight from `wo_a` HBM (eliminates 2nd PCIe transfer across all 40 layers!)
     let wo_a_2d_nz = if n_local_groups == 1 {
@@ -2071,50 +2083,58 @@ fn load_dspark(
 
     // Pack all 3 draft layers' wkv into one `[5120, 3*512]` BF16 NZ matrix directly in pinned staging
     let n_ctx_wkv = tc.num_nextn_predict_layers * tc.head_dim;
-    let context_wkv_nz = staging.upload_to_nz_via_pinned::<u16, _>(
-        ctx,
-        &[tc.hidden_size as i64, n_ctx_wkv as i64],
-        DType::BF16,
-        DType::BF16,
-        tc.hidden_size * n_ctx_wkv,
-        |dst| {
-            for stage in 0..tc.num_nextn_predict_layers {
-                let w_name = format!("mtp.{stage}.attn.wkv.weight");
-                store.with_tensor(&w_name, |m, b| {
-                    if m.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.head_dim * tc.hidden_size) };
-                        transpose_2d_par_strided(src, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
-                    } else if m.dtype == "F8_E4M3" {
-                        let s_name = scale_name_for_weight(&w_name);
-                        store.with_tensor(&s_name, |sm, sb| {
-                            dequant_fp8_e8m0_to_bf16_transposed(
-                                b,
-                                sb,
-                                tc.head_dim,
-                                tc.hidden_size,
-                                sm.shape[1],
-                                tc.head_dim / sm.shape[0],
-                                tc.hidden_size / sm.shape[1],
-                                0,
-                                tc.head_dim,
-                                0,
-                                tc.hidden_size,
-                                dst,
-                                n_ctx_wkv,
-                                stage * tc.head_dim,
-                            );
-                            Ok(())
-                        })?;
-                    } else {
-                        let v = decode_bf16_slice(m, b)?;
-                        transpose_2d_par_strided(&v, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        },
-    )?;
+    let names: Vec<_> = (0..tc.num_nextn_predict_layers).map(|i| format!("mtp.{i}.attn.wkv")).collect();
+    let prefixes: Vec<_> = names.iter().map(String::as_str).collect();
+    let context_wkv_nz = if let Some(weight) = fp8_bf16::try_projections(
+        store, &prefixes, (0, tc.head_dim), (0, tc.hidden_size), 0, ctx, staging,
+    )? {
+        weight
+    } else {
+        staging.upload_to_nz_via_pinned::<u16, _>(
+            ctx,
+            &[tc.hidden_size as i64, n_ctx_wkv as i64],
+            DType::BF16,
+            DType::BF16,
+            tc.hidden_size * n_ctx_wkv,
+            |dst| {
+                for stage in 0..tc.num_nextn_predict_layers {
+                    let w_name = format!("mtp.{stage}.attn.wkv.weight");
+                    store.with_tensor(&w_name, |m, b| {
+                        if m.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.head_dim * tc.hidden_size) };
+                            transpose_2d_par_strided(src, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
+                        } else if m.dtype == "F8_E4M3" {
+                            let s_name = scale_name_for_weight(&w_name);
+                            store.with_tensor(&s_name, |sm, sb| {
+                                dequant_fp8_e8m0_to_bf16_transposed(
+                                    b,
+                                    sb,
+                                    tc.head_dim,
+                                    tc.hidden_size,
+                                    sm.shape[1],
+                                    tc.head_dim / sm.shape[0],
+                                    tc.hidden_size / sm.shape[1],
+                                    0,
+                                    tc.head_dim,
+                                    0,
+                                    tc.hidden_size,
+                                    dst,
+                                    n_ctx_wkv,
+                                    stage * tc.head_dim,
+                                );
+                                Ok(())
+                            })?;
+                        } else {
+                            let v = decode_bf16_slice(m, b)?;
+                            transpose_2d_par_strided(&v, tc.head_dim, tc.hidden_size, tc.hidden_size, dst, n_ctx_wkv, stage * tc.head_dim);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            },
+        )?
+    };
 
     let local_heads = tc.num_attention_heads / tp_size;
     let head_start = tp_rank * local_heads;
@@ -2175,81 +2195,88 @@ fn load_dspark(
         let gate_w_nz = load_bf16_linear_nz(store, &format!("{p}.ffn.gate.weight"), ctx, staging, None, None)?;
         let gate_bias = load_f32_tensor(store, &format!("{p}.ffn.gate.bias"), ctx, staging)?;
 
-        // BF16 shared experts (packed [w1; w3] -> [5120, 4608] NZ directly in pinned staging!)
+        // Convert both shared projections together to [5120, 4608] BF16 NZ.
         let n13 = 2 * tc.moe_intermediate_size;
-        let shared_w13_nz = staging.upload_to_nz_via_pinned::<u16, _>(
-            ctx,
-            &[tc.hidden_size as i64, n13 as i64],
-            DType::BF16,
-            DType::BF16,
-            tc.hidden_size * n13,
-            |dst| {
-                let w1_name = format!("{p}.ffn.shared_experts.w1.weight");
-                store.with_tensor(&w1_name, |m, b| {
-                    if m.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
-                        transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
-                    } else if m.dtype == "F8_E4M3" {
-                        let s_name = scale_name_for_weight(&w1_name);
-                        store.with_tensor(&s_name, |sm, sb| {
-                            dequant_fp8_e8m0_to_bf16_transposed(
-                                b,
-                                sb,
-                                tc.moe_intermediate_size,
-                                tc.hidden_size,
-                                sm.shape[1],
-                                tc.moe_intermediate_size / sm.shape[0],
-                                tc.hidden_size / sm.shape[1],
-                                0,
-                                tc.moe_intermediate_size,
-                                0,
-                                tc.hidden_size,
-                                dst,
-                                n13,
-                                0,
-                            );
-                            Ok(())
-                        })?;
-                    } else {
-                        let v = decode_bf16_slice(m, b)?;
-                        transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
-                    }
-                    Ok(())
-                })?;
-                let w3_name = format!("{p}.ffn.shared_experts.w3.weight");
-                store.with_tensor(&w3_name, |m, b| {
-                    if m.dtype == "BF16" {
-                        let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
-                        transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
-                    } else if m.dtype == "F8_E4M3" {
-                        let s_name = scale_name_for_weight(&w3_name);
-                        store.with_tensor(&s_name, |sm, sb| {
-                            dequant_fp8_e8m0_to_bf16_transposed(
-                                b,
-                                sb,
-                                tc.moe_intermediate_size,
-                                tc.hidden_size,
-                                sm.shape[1],
-                                tc.moe_intermediate_size / sm.shape[0],
-                                tc.hidden_size / sm.shape[1],
-                                0,
-                                tc.moe_intermediate_size,
-                                0,
-                                tc.hidden_size,
-                                dst,
-                                n13,
-                                tc.moe_intermediate_size,
-                            );
-                            Ok(())
-                        })?;
-                    } else {
-                        let v = decode_bf16_slice(m, b)?;
-                        transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
-                    }
-                    Ok(())
-                })
-            },
-        )?;
+        let shared_w13_nz = if let Some(weight) = fp8_bf16::try_projections(
+            store, &[&format!("{p}.ffn.shared_experts.w1"), &format!("{p}.ffn.shared_experts.w3")],
+            (0, tc.moe_intermediate_size), (0, tc.hidden_size), 0, ctx, staging,
+        )? {
+            weight
+        } else {
+            staging.upload_to_nz_via_pinned::<u16, _>(
+                ctx,
+                &[tc.hidden_size as i64, n13 as i64],
+                DType::BF16,
+                DType::BF16,
+                tc.hidden_size * n13,
+                |dst| {
+                    let w1_name = format!("{p}.ffn.shared_experts.w1.weight");
+                    store.with_tensor(&w1_name, |m, b| {
+                        if m.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                            transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
+                        } else if m.dtype == "F8_E4M3" {
+                            let s_name = scale_name_for_weight(&w1_name);
+                            store.with_tensor(&s_name, |sm, sb| {
+                                dequant_fp8_e8m0_to_bf16_transposed(
+                                    b,
+                                    sb,
+                                    tc.moe_intermediate_size,
+                                    tc.hidden_size,
+                                    sm.shape[1],
+                                    tc.moe_intermediate_size / sm.shape[0],
+                                    tc.hidden_size / sm.shape[1],
+                                    0,
+                                    tc.moe_intermediate_size,
+                                    0,
+                                    tc.hidden_size,
+                                    dst,
+                                    n13,
+                                    0,
+                                );
+                                Ok(())
+                            })?;
+                        } else {
+                            let v = decode_bf16_slice(m, b)?;
+                            transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, 0);
+                        }
+                        Ok(())
+                    })?;
+                    let w3_name = format!("{p}.ffn.shared_experts.w3.weight");
+                    store.with_tensor(&w3_name, |m, b| {
+                        if m.dtype == "BF16" {
+                            let src = unsafe { std::slice::from_raw_parts(b.as_ptr() as *const u16, tc.moe_intermediate_size * tc.hidden_size) };
+                            transpose_2d_par_strided(src, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
+                        } else if m.dtype == "F8_E4M3" {
+                            let s_name = scale_name_for_weight(&w3_name);
+                            store.with_tensor(&s_name, |sm, sb| {
+                                dequant_fp8_e8m0_to_bf16_transposed(
+                                    b,
+                                    sb,
+                                    tc.moe_intermediate_size,
+                                    tc.hidden_size,
+                                    sm.shape[1],
+                                    tc.moe_intermediate_size / sm.shape[0],
+                                    tc.hidden_size / sm.shape[1],
+                                    0,
+                                    tc.moe_intermediate_size,
+                                    0,
+                                    tc.hidden_size,
+                                    dst,
+                                    n13,
+                                    tc.moe_intermediate_size,
+                                );
+                                Ok(())
+                            })?;
+                        } else {
+                            let v = decode_bf16_slice(m, b)?;
+                            transpose_2d_par_strided(&v, tc.moe_intermediate_size, tc.hidden_size, tc.hidden_size, dst, n13, tc.moe_intermediate_size);
+                        }
+                        Ok(())
+                    })
+                },
+            )?
+        };
         let shared_w2_nz = load_bf16_linear_nz(
             store,
             &format!("{p}.ffn.shared_experts.w2.weight"),
@@ -2640,41 +2667,47 @@ pub fn load_rank_weights(
                 // Native `1214`: read directly from already-mmapped `engram_tables.shard(slot)` (avoids 2nd 94.5 GiB mmap!)
                 let (m_wkv, b_wkv) = eng_shard.get_bytes(&wkv_name)?;
                 let (n_full, k_full) = (m_wkv.shape[0], m_wkv.shape[1]);
-                let wkv_nz = staging.upload_to_nz_via_pinned::<u16, _>(
-                    ctx,
-                    &[k_full as i64, n_full as i64],
-                    DType::BF16,
-                    DType::BF16,
-                    n_full * k_full,
-                    |dst| {
-                        if m_wkv.dtype == "F8_E4M3" {
-                            let (ms, bs) = eng_shard.get_bytes(&format!("{ep}.wkv.scale"))?;
-                            dequant_fp8_e8m0_to_bf16_transposed(
-                                b_wkv,
-                                bs,
-                                n_full,
-                                k_full,
-                                ms.shape[1],
-                                n_full / ms.shape[0],
-                                k_full / ms.shape[1],
-                                0,
-                                n_full,
-                                0,
-                                k_full,
-                                dst,
-                                n_full,
-                                0,
-                            );
-                        } else if m_wkv.dtype == "BF16" {
-                            let src = unsafe { std::slice::from_raw_parts(b_wkv.as_ptr() as *const u16, n_full * k_full) };
-                            transpose_2d_par_strided(src, n_full, k_full, k_full, dst, n_full, 0);
-                        } else {
-                            let v = decode_bf16_slice(m_wkv, b_wkv)?;
-                            transpose_2d_par_strided(&v, n_full, k_full, k_full, dst, n_full, 0);
-                        }
-                        Ok(())
-                    },
-                )?;
+                let wkv_nz = if let Some(weight) = fp8_bf16::try_load(
+                    eng_shard, &wkv_name, (0, n_full), (0, k_full), 0, ctx, &mut staging,
+                )? {
+                    weight
+                } else {
+                    staging.upload_to_nz_via_pinned::<u16, _>(
+                        ctx,
+                        &[k_full as i64, n_full as i64],
+                        DType::BF16,
+                        DType::BF16,
+                        n_full * k_full,
+                        |dst| {
+                            if m_wkv.dtype == "F8_E4M3" {
+                                let (ms, bs) = eng_shard.get_bytes(&format!("{ep}.wkv.scale"))?;
+                                dequant_fp8_e8m0_to_bf16_transposed(
+                                    b_wkv,
+                                    bs,
+                                    n_full,
+                                    k_full,
+                                    ms.shape[1],
+                                    n_full / ms.shape[0],
+                                    k_full / ms.shape[1],
+                                    0,
+                                    n_full,
+                                    0,
+                                    k_full,
+                                    dst,
+                                    n_full,
+                                    0,
+                                );
+                            } else if m_wkv.dtype == "BF16" {
+                                let src = unsafe { std::slice::from_raw_parts(b_wkv.as_ptr() as *const u16, n_full * k_full) };
+                                transpose_2d_par_strided(src, n_full, k_full, k_full, dst, n_full, 0);
+                            } else {
+                                let v = decode_bf16_slice(m_wkv, b_wkv)?;
+                                transpose_2d_par_strided(&v, n_full, k_full, k_full, dst, n_full, 0);
+                            }
+                            Ok(())
+                        },
+                    )?
+                };
                 let qk_weight_f32 = staging.upload_nd_via_pinned::<f32, _>(
                     ctx,
                     &[tc.hc_mult as i64, tc.hidden_size as i64],

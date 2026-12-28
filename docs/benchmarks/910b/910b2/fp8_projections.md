@@ -20,3 +20,18 @@ Times sum the slowest rank for each projection. The median uses ratios of paired
 A [kernel sweep](fp8_variants.csv) compared 11 candidates on 68 inputs, including patterns used only for correctness. All 748 outputs matched. On the 28 timed inputs with 16 interleaved trials each, the selected quantizer won 26 times with a median speedup of 1.08× over the first AIV implementation. It reuses scales and uses a 16-bit intermediate. For the transpose, 1,024-byte strips with 32 bytes of additional row spacing won 28 times against the first AIV implementation with a median speedup of 2.50×. Short strips at the end of a matrix use their true width.
 
 The final [independent tests](fp8_tiles.csv) cover 170 cases per executable, including nonzero starting offsets, ties, signed zeros, and extreme scales. The test checks the intermediate INT8 rows, corresponding FP32 scale bits, blocked output, and guard regions. Run `tests/compare_decoder_aiv.sh` with the baseline tree and the device number, or run `tests/compare_fp8_aiv.py` with the path to each decoder's kernel ELF.
+
+## DeepSeek BF16 output projections
+
+Where the runtime needs BF16, a separate kernel decodes FP8 with the 32 × 32 E8M0 scale grid, casts to BF16 and writes the final matrix. It transposes 16 channels at a time directly into the native blocked layout, or into groups of 1,024 for the first output projection. Stacked DSpark KV and shared gate/up pairs can share a launch. The host fallback handles incompatible dimensions, scales and layouts.
+
+A [tile sweep](fp8_to_bf16_tiles.csv) matched all 61 cases, including guard buffers, signed zeros and extreme scales. A 256-column tile covers all 22 input shapes and patterns and was within one percent of both alternatives at the median. The production test is in `tests/compare_bf16_aiv.py`.
+
+The host reference dequantizes, transposes and uploads through pinned buffers. The AIV path uploads raw rows and scales and performs the conversion on the NPU. Timings include staging and synchronization. Eight ranks started each arm at a barrier with alternating test order. All physical formats, shapes and bytes agreed on the 40 main layers and three draft layers, including both Engram matrices. [Raw samples](fp8_to_bf16.csv) include both four-rank replicas at TP4.
+
+| TP | Matched bytes | Per-rank median speedup | Slowest-rank median speedup | CPU sum (s) | AIV sum (s) | Faster projections |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 21,172,846,592 | 2.79× | 1.16× | 8.53 | 5.61 | 108 / 185 |
+| 4 | 27,917,287,424 | 3.46× | 1.44× | 9.20 | 4.88 | 120 / 185 |
+
+The [per-rank summary](fp8_to_bf16_summary.csv) reports the median of individual ratios over 1,480 pairs per configuration. The other columns use the [maximum time across all eight ranks](fp8_to_bf16_max.csv) in each arm before taking ratios or sums. The latter includes delays due to competing host work. The measurements are single pairs per layer and rank and exclude reading results back for comparison. End-to-end model load can overlap transfers with other work.

@@ -50,6 +50,8 @@ The EP8 decoder counts real rows in each sequence-parallel slice and keeps fixed
 
 The GLM-5.4 pilot matched greedy generation in all 60 boundary runs with up to three drafts after splitting at 2,048 tokens. At width five the teacher-forced experiment found 419 divergent rows even outside the transition.
 
+All 2,960 rank-level DeepSeek FP8 to BF16 uploads matched 49,090,134,016 bytes. The median of paired slowest-rank ratios was 1.16× at TP8 and 1.44× at TP4 across 185 matrix groups each.
+
 ## 4. Architecture target
 
 ```text
@@ -238,6 +240,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Keep one attention mode per GLM-5.4 verification group in the pilot. The comparison covered 306,662,400 logits and 200 generation runs, including direct controls. Continue to default to greedy and cap the optional draft length at three.
 
+- 2026-12-27. Use 256 input columns per BF16 tile and preserve grouped and stacked output layouts. Keep host conversion outside the validated scale and slice constraints. All 61 tile probes matched.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -277,6 +281,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/fp8_{weights.h,loader.rs}`, both FP8 loader integrations, `tests/compare_fp8_aiv.py` and `docs/benchmarks/910b/910b2/fp8_projections.md` cover FP8 conversion.
 - `ascend_kernels/router_topk.h`, DeepSeek graph buffers, `tests/compare_live_aiv.py` and `docs/benchmarks/910b/910b2/live_padding.md` cover active packet counts.
 - `docs/benchmarks/910b/910b2/glm54-draft.md` links the teacher-forced probe, per-region totals and matched-length comparison on both expert scale types.
+- `deepseek-v41-ascend/kernels/fp8_bf16.h` performs BF16 conversion. `docs/benchmarks/910b/910b2/fp8_projections.md` links both the rank samples and paired maxima.
 
 ## 11. Session boot checklist
 

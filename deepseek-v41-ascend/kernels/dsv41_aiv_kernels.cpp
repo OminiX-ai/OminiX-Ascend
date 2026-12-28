@@ -1841,6 +1841,7 @@ extern "C" __global__ __aicore__ void dsv41_recv_metadata(
 
 #include "../../ascend_kernels/expert_pack.h"
 #include "../../ascend_kernels/fp8_weights.h"
+#include "fp8_bf16.h"
 
 extern "C" __global__ __aicore__ void dsv41_expert_pack(
     GM_ADDR w, GM_ADDR exp, GM_ADDR table, GM_ADDR out, GM_ADDR sc, int64_t batch, int64_t n, int64_t k) {
@@ -1858,4 +1859,10 @@ extern "C" __global__ __aicore__ void fp8_pack_nz(
     GM_ADDR src, GM_ADDR dst, int64_t rows, int64_t cols) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix_fp8::pack_bytes<1024, true>(src, dst, rows, cols);
+}
+
+extern "C" __global__ __aicore__ void dsv41_fp8_bf16(
+    GM_ADDR weights, GM_ADDR scales, GM_ADDR lut, GM_ADDR dst, int64_t n, int64_t k, int64_t group) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    dsv41_weights::convert<256>(weights, scales, lut, dst, n, k, group);
 }
