@@ -192,15 +192,25 @@ pub fn glm53_fused_add_rms_norm_inplace_bf16_i8(
         eps_bits: eps.to_bits() as u64,
     };
     let blocks = (t as u32).clamp(1, 48);
-    unsafe {
-        launch_aiv(
+    // MoE inputs and outputs use the two mixed BF16/FP16 layouts.
+    // Keep the generic implementation for unquantized and dense calls.
+    let (handle, name) = if d == 6144
+        && matches!(do_quant, 3 | 5)
+        && ctx.enable_add_norm_6144
+        && ctx.mixed_w4.is_some()
+    {
+        if ctx.device_id == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("GLM fixed residual norm selected on 910B2"));
+        }
+        (ctx.custom_aiv.fn_add_norm_6144, "glm53_add_norm_6144")
+    } else {
+        (
             ctx.custom_aiv.fn_add_rms_norm_bf16_i8,
-            blocks,
-            ctx.stream,
-            &mut args,
             "glm53_fused_add_rms_norm_inplace_bf16_i8",
         )
-    }
+    };
+    unsafe { launch_aiv(handle, blocks, ctx.stream, &mut args, name) }
 }
 
 /// Kernel 3: GLM-5.3 exact MLA KV prep: RMSNorm ONLY on `[0..512)` + interleaved RoPE on `[512..576)`

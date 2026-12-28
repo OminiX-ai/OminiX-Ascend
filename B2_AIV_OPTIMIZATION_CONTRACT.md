@@ -94,6 +94,8 @@ The GLM query experiment matched 187,038,720 operator output bytes. Combining th
 
 Testing on B2 with text-only DeepSeek showed a 1.403× replay gain over native grouped matmul when all W4-related paths were enabled. Two optional AIV paths for mHC and dispatch did not show stable incremental gains over W4 with replicated rows. They are opt-in. An independent vision test is measuring the image encoder.
 
+The fixed 6,144-channel GLM add and normalization path is enabled for the two supported B2 mixed quantization layouts. Its isolated median improved by 4.16%. The 9-shape engine medians changed by less than 0.15%.
+
 ## 4. Architecture target
 
 ```text
@@ -183,7 +185,7 @@ Testing on B2 with text-only DeepSeek showed a 1.403× replay gain over native g
    - [x] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
    - [x] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
    - [x] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
-   - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
+   - [x] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [ ] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
    - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
    - [ ] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
@@ -349,6 +351,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. DeepSeek column mHC and direct dispatch won all 608 and 576 isolated cases. W4 with replicated TP8 rows already captures most of the benefit. Enabling both extra paths changed 445 replay calls by a factor of 0.989. Column mHC alone reached 1.007 with inconsistent pair directions. The native-to-combined text comparison includes 445 replay, three capture and seven prefill calls, with no image inputs. A failed AIV name lookup now unloads that binary. A unit test checks each requested name against the linked vector ELF.
 
+- 2026-12-28. All 572 quantized GLM residual tests matched the generic kernel. Verified the exact outputs of four fresh engines in each of TP8 and DP2. Keep the generic entry point for all other layouts and the opt-out path. Catch missing AIV symbols at build test time and release partially resolved GLM vector images.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -410,6 +414,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/projections/check_selections.py` checks shared controls and recomputes the selective projection ratios.
 - The query experiment is in `docs/benchmarks/910b/910b2/projections/query_*.csv`. The measurement package includes the isolated source transformation, build and validation checks.
 - `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/` contains separate operator, shape and token-level comparisons.
+- `docs/benchmarks/910b/910b2/glm_residual/` includes the operator counts and per-engine digests.
 
 ## 11. Session boot checklist
 

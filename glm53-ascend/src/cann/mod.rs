@@ -195,6 +195,7 @@ pub struct CustomAivKernels {
     pub bin_handle: AclrtBinHandle,
     pub fn_rms_norm_bf16_i8: AclrtFuncHandle,
     pub fn_add_rms_norm_bf16_i8: AclrtFuncHandle,
+    pub fn_add_norm_6144: AclrtFuncHandle,
     pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
     pub fn_q_rope_concat: AclrtFuncHandle,
     pub fn_qli_k_norm_rope_scatter: AclrtFuncHandle,
@@ -252,10 +253,23 @@ impl CustomAivKernels {
             Ok(fh)
         };
 
+        let kernels = Self::resolve(bin_handle, get_fn);
+        if kernels.is_err() {
+            // A partial table will never reach DeviceCtx::drop.
+            let _ = unsafe { aclrtBinaryUnLoad(bin_handle) };
+        }
+        kernels
+    }
+
+    fn resolve(
+        bin_handle: AclrtBinHandle,
+        get_fn: impl Fn(&str) -> Result<AclrtFuncHandle>,
+    ) -> Result<Self> {
         Ok(Self {
             bin_handle,
             fn_rms_norm_bf16_i8: get_fn("glm53_fused_rms_norm_bf16_i8")?,
             fn_add_rms_norm_bf16_i8: get_fn("glm53_fused_add_rms_norm_bf16_i8")?,
+            fn_add_norm_6144: get_fn("glm53_add_norm_6144")?,
             fn_kv_norm_rope_scatter: get_fn("glm53_fused_kv_norm_rope_scatter")?,
             fn_q_rope_concat: get_fn("glm53_fused_q_rope_concat")?,
             fn_qli_k_norm_rope_scatter: get_fn("glm53_fused_qli_k_norm_rope_scatter")?,
@@ -280,6 +294,20 @@ impl CustomAivKernels {
             fn_fill_dense_sparse_indices: get_fn("glm53_fill_dense_sparse_indices")?,
         })
     }
+}
+
+// Exercise the complete lookup list without initializing CANN or a device.
+// The installed CANN linker emits NUL-delimited kernel symbol names.
+#[test]
+fn aiv_lookup_names_are_in_the_linked_image() {
+    let names: std::collections::HashSet<_> = GLM53_AIV_KERNELS_ELF
+        .split(|&byte| byte == 0)
+        .collect();
+    CustomAivKernels::resolve(ptr::null_mut(), |name| {
+        anyhow::ensure!(names.contains(name.as_bytes()), "missing AIV symbol {name}");
+        Ok(ptr::null_mut())
+    })
+    .unwrap();
 }
 
 pub struct DeviceCtx {
@@ -312,6 +340,7 @@ pub struct DeviceCtx {
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
     enable_dispatch_one: bool,
+    enable_add_norm_6144: bool,
     enable_restore_add: bool,
     mixed_w4: Option<w4a16::Kernel>,
     heads: Option<aicore::Kernel>,
@@ -387,6 +416,7 @@ impl DeviceCtx {
             custom_aiv,
             heads: heads::load(device_id),
             enable_dispatch_one: std::env::var_os("OMINIX_DISPATCH_ONE_DISABLE").is_none(),
+            enable_add_norm_6144: std::env::var_os("OMINIX_NORM_DISABLE").is_none(),
             enable_restore_add: std::env::var_os("OMINIX_RESTORE_DISABLE").is_none(),
             mixed_w4: w4a16::Kernel::load(DType::F16, device_id),
             shared_aiv,

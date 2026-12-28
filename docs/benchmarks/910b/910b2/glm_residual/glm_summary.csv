@@ -1,0 +1,3 @@
+prefix,layers,dp,bytes,rank0_baseline_s,rank0_candidate_s,engine_baseline_s,engine_candidate_s,replay_median,prefill_median
+gp208,78,1,91165096,20.735,20.98,32.635,32.36,1.00125,0.995814
+gt208,64,2,182327120,18.81,18.01,29.46,29.985,1.001469,1.008571

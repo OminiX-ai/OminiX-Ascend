@@ -192,7 +192,21 @@ extern "C" __global__ __aicore__ void glm53_fused_rms_norm_bf16_i8(
 //   if do_quant: (y_i8, y_sc) = DynamicQuant(y_bf16)
 // Eliminates 156 separate Add + RmsNorm + DynamicQuant launches per step!
 // =============================================================================
-extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
+// Once the vector cast is ready the DMA store and the next vector
+// operation can read the same buffer. Each row drains both before reuse.
+template <bool Fixed>
+__aicore__ inline void before_norm_store(event_t store_event) {
+    if constexpr (Fixed) {
+        SetFlag<HardEvent::V_MTE3>(store_event);
+        WaitFlag<HardEvent::V_MTE3>(store_event);
+        PipeBarrier<PIPE_V>();
+    } else {
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+template <bool Fixed>
+__aicore__ inline void add_norm_quant(
     GM_ADDR res_in_bf16,
     GM_ADDR delta_bf16,
     GM_ADDR gamma_bf16,
@@ -205,9 +219,8 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
     int64_t do_quant64,
     uint64_t eps_bits)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     const int32_t T = static_cast<int32_t>(T64);
-    const int32_t D = static_cast<int32_t>(D64);
+    const int32_t D = Fixed ? 6144 : static_cast<int32_t>(D64);
     const bool do_quant = ((do_quant64 & 1) != 0);
     const bool delta_is_f16 = ((do_quant64 & 2) != 0);
     const bool y_is_f16 = ((do_quant64 & 4) != 0);
@@ -225,7 +238,9 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
     constexpr int32_t MAX_D = 6144;
 
     TPipe pipe;
+    TBuf<TPosition::VECCALC> gamma;
     TBuf<TPosition::VECCALC> buf_xbf, buf_dbf, buf_xf, buf_gf, buf_tmp, buf_f16, buf_i8, buf_work, buf_sc;
+    if constexpr (Fixed) pipe.InitBuffer(gamma, MAX_D * sizeof(bfloat16_t));
     pipe.InitBuffer(buf_xbf, MAX_D * sizeof(bfloat16_t));  // 12 KB
     pipe.InitBuffer(buf_dbf, MAX_D * sizeof(bfloat16_t));  // 12 KB (aliased as half when delta/y is F16)
     pipe.InitBuffer(buf_xf, MAX_D * sizeof(float));        // 24 KB
@@ -234,7 +249,7 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
     pipe.InitBuffer(buf_f16, MAX_D * sizeof(half));        // 12 KB
     pipe.InitBuffer(buf_i8, MAX_D * sizeof(int8_t));       // 6 KB
     pipe.InitBuffer(buf_work, 1024);                       // 1 KB
-    pipe.InitBuffer(buf_sc, 32);                           // 32 B (Total ~115 KB)
+    pipe.InitBuffer(buf_sc, 32);                           // 32 B (total under 128 KiB)
 
     LocalTensor<bfloat16_t> u_xbf = buf_xbf.Get<bfloat16_t>();
     LocalTensor<bfloat16_t> u_dbf = buf_dbf.Get<bfloat16_t>();
@@ -270,10 +285,18 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
         g_ysc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y_sc_out), T);
     }
 
-    DataCopy(u_dbf, g_g, D);
-    PipeBarrier<PIPE_ALL>();
-    Cast(u_gf, u_dbf, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_ALL>();
+    event_t store_event{};
+    if constexpr (Fixed) {
+        // Fetch gamma alongside the two inputs of the first row.
+        DataCopy(gamma.Get<bfloat16_t>(), g_g, D);
+        store_event = static_cast<event_t>(pipe.FetchEventID(HardEvent::V_MTE3));
+        if (do_quant) SetDeqScale(static_cast<half>(1.0f));
+    } else {
+        DataCopy(u_dbf, g_g, D);
+        PipeBarrier<PIPE_ALL>();
+        Cast(u_gf, u_dbf, RoundMode::CAST_NONE, D);
+        PipeBarrier<PIPE_ALL>();
+    }
 
     DataCopyExtParams sc_out{1, 4, 0, 0, 0};
 
@@ -287,6 +310,9 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
         PipeBarrier<PIPE_ALL>();
 
         Cast(u_xf, u_xbf, RoundMode::CAST_NONE, D);
+        if constexpr (Fixed) {
+            if (r == blk_idx) Cast(u_gf, gamma.Get<bfloat16_t>(), RoundMode::CAST_NONE, D);
+        }
         if (delta_is_f16) {
             Cast(u_tmp, u_df16, RoundMode::CAST_NONE, D);
         } else {
@@ -297,7 +323,7 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
         PipeBarrier<PIPE_V>();
         // Round updated residual to BF16 to match PyTorch residual stream
         Cast(u_xbf, u_xf, RoundMode::CAST_RINT, D);
-        PipeBarrier<PIPE_ALL>();
+        before_norm_store<Fixed>(store_event);
         DataCopy(g_rout[(int64_t)r * D], u_xbf, D);
 
         // RMSNorm on exact BF16-rounded residual
@@ -316,11 +342,11 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
         PipeBarrier<PIPE_V>();
         if (y_is_f16) {
             Cast(u_df16, u_xf, RoundMode::CAST_RINT, D);
-            PipeBarrier<PIPE_ALL>();
+            before_norm_store<Fixed>(store_event);
             DataCopy(g_yf16[(int64_t)r * D], u_df16, D);
         } else {
             Cast(u_dbf, u_xf, RoundMode::CAST_RINT, D);
-            PipeBarrier<PIPE_ALL>();
+            before_norm_store<Fixed>(store_event);
             DataCopy(g_ybf[(int64_t)r * D], u_dbf, D);
         }
 
@@ -348,9 +374,15 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
             PipeBarrier<PIPE_V>();
             Cast(u_i32, u_xf, RoundMode::CAST_RINT, D);
             PipeBarrier<PIPE_V>();
-            Cast(u_xf, u_i32, RoundMode::CAST_NONE, D);
-            PipeBarrier<PIPE_V>();
-            Cast(u_f16, u_xf, RoundMode::CAST_NONE, D);
+            if constexpr (Fixed) {
+                // The quantized integers are in [-127,127]. The unit
+                // dequantization scale converts them exactly to half.
+                Cast(u_f16, u_i32, RoundMode::CAST_NONE, D);
+            } else {
+                Cast(u_xf, u_i32, RoundMode::CAST_NONE, D);
+                PipeBarrier<PIPE_V>();
+                Cast(u_f16, u_xf, RoundMode::CAST_NONE, D);
+            }
             PipeBarrier<PIPE_V>();
             Cast(u_i8, u_f16, RoundMode::CAST_RINT, D);
             PipeBarrier<PIPE_ALL>();
@@ -362,6 +394,43 @@ extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
             PipeBarrier<PIPE_ALL>();
         }
     }
+}
+
+extern "C" __global__ __aicore__ void glm53_fused_add_rms_norm_bf16_i8(
+    GM_ADDR res_in_bf16,
+    GM_ADDR delta_bf16,
+    GM_ADDR gamma_bf16,
+    GM_ADDR res_out_bf16,
+    GM_ADDR y_bf16_out,
+    GM_ADDR y_i8_out,
+    GM_ADDR y_sc_out,
+    int64_t T64,
+    int64_t D64,
+    int64_t do_quant64,
+    uint64_t eps_bits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    add_norm_quant<false>(res_in_bf16, delta_bf16, gamma_bf16, res_out_bf16, y_bf16_out,
+                          y_i8_out, y_sc_out, T64, D64, do_quant64, eps_bits);
+}
+
+extern "C" __global__ __aicore__ void glm53_add_norm_6144(
+    GM_ADDR res_in_bf16,
+    GM_ADDR delta_bf16,
+    GM_ADDR gamma_bf16,
+    GM_ADDR res_out_bf16,
+    GM_ADDR y_bf16_out,
+    GM_ADDR y_i8_out,
+    GM_ADDR y_sc_out,
+    int64_t T64,
+    int64_t D64,
+    int64_t do_quant64,
+    uint64_t eps_bits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (D64 != 6144) return;
+    add_norm_quant<true>(res_in_bf16, delta_bf16, gamma_bf16, res_out_bf16, y_bf16_out,
+                          y_i8_out, y_sc_out, T64, D64, do_quant64, eps_bits);
 }
 
 // =============================================================================
