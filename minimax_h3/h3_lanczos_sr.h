@@ -7,6 +7,12 @@
 // =============================================================================
 
 #include <algorithm>
+#include <cerrno>
+#include <future>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -106,21 +112,87 @@ inline std::vector<uint8_t> upscale_lanczos3_cas_rgb8(
     return out;
 }
 
+// Keep filenames as individual arguments even when paths contain shell
+// characters. A socket lets the writer handle an encoder exit without
+// changing SIGPIPE handling for the whole inference process.
+inline bool mux_clip(const std::vector<uint8_t> &rgb, int h, int w,
+                     const std::string &wav, const std::string &mp4)
+{
+    if (mp4.empty()) return true;
+    std::string size = std::to_string(w) + "x" + std::to_string(h);
+    std::string audio = "file:" + wav;
+    std::string video = "file:" + mp4;
+    const char *args[] = {
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", size.c_str(),
+        "-r", "24", "-i", "pipe:0", "-i", audio.c_str(),
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-preset", "fast", "-c:a", "aac", "-b:a", "192k",
+        "-shortest", video.c_str(), nullptr,
+    };
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fd) < 0) return false;
+    posix_spawn_file_actions_t actions;
+    int rc = posix_spawn_file_actions_init(&actions);
+    pid_t pid = -1;
+    if (rc == 0) {
+        rc = posix_spawn_file_actions_adddup2(&actions, fd[1], STDIN_FILENO);
+        if (rc == 0) {
+            rc = posix_spawnp(&pid, args[0], &actions, nullptr, const_cast<char **>(args), environ);
+        }
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(fd[1]);
+    if (rc != 0) {
+        close(fd[0]);
+        // As before, ffmpeg is optional on image-only installations.
+        if (rc == ENOENT) {
+            std::fprintf(stderr, "[H3] ffmpeg unavailable, skipping MP4\n");
+            return true;
+        }
+        std::fprintf(stderr, "[H3] Cannot start ffmpeg (%d)\n", rc);
+        return false;
+    }
+    size_t sent = 0;
+    while (sent < rgb.size()) {
+        ssize_t n = send(fd[0], rgb.data() + sent, rgb.size() - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+    close(fd[0]);
+    int status = 0;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return sent == rgb.size() && result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 inline bool write_png_and_storyboard(
     const std::vector<uint8_t> &rgb, int T, int H, int W,
     const std::string &wav_path, const std::string &mp4_path, const std::string &storyboard_png,
     const std::string &frame0_png = "", const std::string &frame_mid_png = "")
 {
+    if (W <= 0 || H <= 0 || T <= 0 || rgb.size() != static_cast<size_t>(T) * H * W * 3) {
+        return false;
+    }
+    // Encoding and each PNG consume read-only pixels. Keep all futures
+    // in this scope and wait for every job before returning to the caller.
+    auto movie = std::async(std::launch::async, [&] {
+        return mux_clip(rgb, H, W, wav_path, mp4_path);
+    });
+    auto write_frame = [&](const std::string &name, int f) {
+        if (name.empty()) return true;
+        const uint8_t *src = rgb.data() + static_cast<size_t>(f) * H * W * 3;
+        return stbi_write_png(name.c_str(), W, H, 3, src, W * 3) != 0;
+    };
+    auto first = std::async(std::launch::async, [&] { return write_frame(frame0_png, 0); });
+    auto middle = std::async(std::launch::async, [&] {
+        return T < 2 || write_frame(frame_mid_png, T / 2);
+    });
     bool ok = true;
-    // 1. Write full-res keyframe PNGs directly via stb_image_write (no ffmpeg needed!)
-    if (!frame0_png.empty() && T > 0) {
-        ok &= (stbi_write_png(frame0_png.c_str(), W, H, 3, rgb.data(), W * 3) != 0);
-    }
-    if (!frame_mid_png.empty() && T > 1) {
-        int mid = T / 2;
-        ok &= (stbi_write_png(frame_mid_png.c_str(), W, H, 3, rgb.data() + static_cast<size_t>(mid) * H * W * 3, W * 3) != 0);
-    }
-    // 2. Write crisp 4x2 storyboard PNG (8 evenly spaced frames across the full clip!)
+    // Arrange eight evenly spaced frames in a 4 by 2 grid.
     if (!storyboard_png.empty() && T > 0) {
         const int tw = 480;
         const int th = std::max(1, static_cast<int>(std::llround(static_cast<double>(H) * tw / W)));
@@ -155,19 +227,9 @@ inline bool write_png_and_storyboard(
         }
         ok &= (stbi_write_png(storyboard_png.c_str(), gw, gh, 3, grid.data(), gw * 3) != 0);
     }
-    // 3. Optional MP4 mux if ffmpeg is installed
-    if (!mp4_path.empty() && std::system("which ffmpeg >/dev/null 2>&1") == 0) {
-        std::string cmd = "ffmpeg -y -hide_banner -loglevel error "
-                          "-f rawvideo -pix_fmt rgb24 -s " + std::to_string(W) + "x" + std::to_string(H) +
-                          " -r 24 -i pipe:0 -i \"" + wav_path + "\" "
-                          "-c:v libx264 -pix_fmt yuv420p -crf 18 -preset fast "
-                          "-c:a aac -b:a 192k -shortest \"" + mp4_path + "\"";
-        FILE *fp = popen(cmd.c_str(), "w");
-        if (fp) {
-            std::fwrite(rgb.data(), 1, rgb.size(), fp);
-            pclose(fp);
-        }
-    }
+    ok &= first.get();
+    ok &= middle.get();
+    ok &= movie.get();
     return ok;
 }
 

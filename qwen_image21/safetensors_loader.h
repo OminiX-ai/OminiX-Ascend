@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <cmath>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -93,6 +94,23 @@ public:
         auto it = tensors_.find(name);
         if (it == tensors_.end()) return nullptr;
         return static_cast<const uint8_t *>(shards_[it->second.shard_idx].base) + it->second.data_offset;
+    }
+
+    // Read a contiguous slice into caller-owned staging without faulting
+    // a second copy of every projection into the process page tables.
+    bool read_bytes(const TensorInfo &ti, size_t offset, size_t bytes, void *out) const {
+        if (ti.shard_idx < 0 || static_cast<size_t>(ti.shard_idx) >= shards_.size() ||
+            offset > ti.nbytes || bytes > ti.nbytes - offset || (bytes && !out)) return false;
+        const auto &s = shards_[ti.shard_idx];
+        if (ti.data_offset > s.size || ti.nbytes > s.size - ti.data_offset) return false;
+        auto *p = static_cast<uint8_t *>(out);
+        for (size_t done = 0; done < bytes;) {
+            ssize_t n = pread(s.fd, p + done, bytes - done, ti.data_offset + offset + done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += static_cast<size_t>(n);
+        }
+        return true;
     }
 
     bool read_f32(const std::string &name, std::vector<float> &out) const {

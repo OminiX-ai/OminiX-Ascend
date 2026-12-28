@@ -5,6 +5,8 @@
 //   D3: h3_dwd_window_gather_f16    - Gather Q/K/V into BNSD [nW, HL, 1280/1290, 64] for FIAv2
 //   D4: h3_dwd_window_scatter_q8_f16- Scatter O_win + O_glob -> [N_pad, HL*64] + DynamicQuant INT8
 //   D5: h3_dwd_scale_res_f16        - x += scale * delta (D=2048)
+//   D6: h3_dwd_pixels               - Exact FP16 lookup and RGB byte packing by channel
+//   D7: h3_dwd_expand_mask          - Replicate FIAv2 masks in HBM
 //   A1: h3_audio_snakebeta_f16      - Exact FP32 SnakeBeta: x + inv_beta * sin(alpha * x)^2 for BigVGAN!
 // =============================================================================
 
@@ -915,3 +917,365 @@ extern "C" __global__ __aicore__ void h3_audio_act1d_f16(
     }
 }
 
+
+// Map each FP16 code to its exact RGB byte via a channel-specific table.
+// Table indices are the signed 16-bit payload translated to [0, 65536).
+extern "C" __global__ __aicore__ void h3_dwd_pixels(
+    GM_ADDR proj, GM_ADDR lookup, GM_ADDR out, int64_t rows64, int64_t frames64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const int core = GetBlockIdx(), groups = GetBlockNum() / 3;
+    const int channel = core % 3, rank = core / 3;
+    const int frames = static_cast<int32_t>(frames64);
+    const int rows = static_cast<int32_t>(rows64);
+    if (rank >= groups || rank >= rows || (frames != 1 && frames != 4)) return;
+    const int plane = frames * 256;
+    const int step = rows / groups, tail = rows - groups * step;
+    const int begin = rank * step + (rank < tail ? rank : tail);
+    const int end = begin + step + (rank < tail);
+    constexpr int MAX = 4096;
+    constexpr int TABLE = 65536;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> tb, inb, fb, ib, gb, ob;
+    pipe.InitBuffer(tb, TABLE * 2);
+    pipe.InitBuffer(inb, MAX * 2);
+    pipe.InitBuffer(fb, MAX * 4);
+    pipe.InitBuffer(ib, MAX * 4);
+    pipe.InitBuffer(gb, MAX * 2);
+    pipe.InitBuffer(ob, MAX);
+    auto lut = tb.Get<half>();
+    auto codes = inb.Get<int16_t>();
+    auto f = fb.Get<float>();
+    auto ids = ib.Get<int32_t>();
+    auto values = gb.Get<half>();
+    auto rgb = ob.Get<uint8_t>();
+    GlobalTensor<int16_t> src;
+    GlobalTensor<half> lx;
+    GlobalTensor<uint8_t> dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t *>(proj));
+    lx.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(lookup));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t *>(out));
+    DataCopy(lut, lx[channel*TABLE], TABLE);
+    const int tile = MAX / plane;
+    for (int first = begin; first < end; first += tile) {
+        const int count = end - first < tile ? end - first : tile;
+        const int n = count * plane;
+        const int64_t offset = (int64_t(first) * 3 + channel) * plane;
+        DataCopyParams read{uint16_t(count), uint16_t(plane/16), uint16_t(plane/8), 0};
+        DataCopy(codes, src[offset], read);
+        PipeBarrier<PIPE_ALL>();
+        Cast(f, codes, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        Adds(f, f, 32768.0f, n);
+        PipeBarrier<PIPE_V>();
+        Muls(f, f, 2.0f, n);
+        PipeBarrier<PIPE_V>();
+        Cast(ids, f, RoundMode::CAST_RINT, n);
+        PipeBarrier<PIPE_V>();
+        Gather(values, lut, ids.ReinterpretCast<uint32_t>(), 0u, n);
+        PipeBarrier<PIPE_V>();
+        Cast(rgb, values, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyParams write{uint16_t(count), uint16_t(plane/32), 0, uint16_t(plane/16)};
+        DataCopy(dst[offset], rgb, write);
+        if (first + tile < end) PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// D7. Expand each key mask across query rows for FIAv2. Each work item
+// starts at a multiple of 32 rows so adjacent workers do not share tails.
+extern "C" __global__ __aicore__ void h3_dwd_expand_mask(
+    GM_ADDR input, GM_ADDR output, int64_t batches64, int64_t repeats64, int64_t width64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const int batches = static_cast<int32_t>(batches64);
+    const int repeats = static_cast<int32_t>(repeats64);
+    const int width = static_cast<int32_t>(width64);
+    if (batches <= 0 || repeats <= 0 || width <= 0) return;
+    const int slices = (repeats + 31) / 32;
+    constexpr int Tile = 32768;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, Tile);
+    auto row = buf.Get<uint8_t>();
+    GlobalTensor<uint8_t> src, dst;
+    src.SetGlobalBuffer(input);
+    dst.SetGlobalBuffer(output);
+    const DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+    for (int job = GetBlockIdx(); job < batches * slices; job += GetBlockNum()) {
+        const int batch = job / slices;
+        const int first = job % slices * 32;
+        const int last = first + 32 < repeats ? first + 32 : repeats;
+        for (int64_t start = 0; start < width; start += Tile) {
+            const int n = width - start < Tile ? width - start : Tile;
+            const DataCopyExtParams cp{1, static_cast<uint32_t>(n), 0, 0, 0};
+            DataCopyPad(row, src[int64_t(batch) * width + start], cp, pad);
+            PipeBarrier<PIPE_ALL>();
+            for (int j = first; j < last; ++j) {
+                DataCopyPad(dst[(int64_t(batch) * repeats + j) * width + start], row, cp);
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
+// Qwen3-VL weight shards arrive as row-major 16-bit words. Convert the
+// payload using the host encoder's exact bit mapping, including signed
+// zeros and saturation, and transpose each tile for the same FP16 GEMM.
+extern "C" __global__ __aicore__ void h3_text_weight_kn(
+    GM_ADDR source, GM_ADDR mapping, GM_ADDR order, GM_ADDR dest,
+    int64_t rows, int64_t cols)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int Side = 64;
+    constexpr int Tile = Side * Side;
+    constexpr int Codes = 65536;
+    if (rows < Side || cols < Side || rows % Side || cols % Side) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> tb, pb, xb, fb, ib;
+    pipe.InitBuffer(tb, Codes * 2);
+    pipe.InitBuffer(pb, Tile * 4);
+    pipe.InitBuffer(xb, Tile * 2);
+    pipe.InitBuffer(fb, Tile * 4);
+    pipe.InitBuffer(ib, Tile * 4);
+    auto lut = tb.Get<half>();
+    auto perm = pb.Get<uint32_t>();
+    auto data = xb.Get<half>();
+    auto tmp = fb.Get<float>();
+    auto offsets = ib.Get<int32_t>();
+    GlobalTensor<half> src, table, dst;
+    GlobalTensor<uint32_t> positions;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(source));
+    table.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(mapping));
+    positions.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(order));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(dest));
+    DataCopy(lut, table, Codes);
+    DataCopy(perm, positions, Tile);
+    const int height = rows / Side, width = cols / Side;
+    const int tiles = height * width;
+    const DataCopyParams read{Side, Side / 16, uint16_t((cols - Side) / 16), 0};
+    const DataCopyParams write{Side, Side / 16, 0, uint16_t((rows - Side) / 16)};
+    // MTE and Gather move bits without interpreting them as floating point.
+    for (int job = GetBlockIdx(); job < tiles; job += GetBlockNum()) {
+        const int row = (job / width) * Side;
+        const int col = (job % width) * Side;
+        DataCopy(data, src[row * cols + col], read);
+        PipeBarrier<PIPE_ALL>();
+        Cast(tmp, data.ReinterpretCast<int16_t>(), RoundMode::CAST_NONE, Tile);
+        PipeBarrier<PIPE_V>();
+        Adds(tmp, tmp, 32768.0f, Tile);
+        PipeBarrier<PIPE_V>();
+        Muls(tmp, tmp, 2.0f, Tile);
+        PipeBarrier<PIPE_V>();
+        Cast(offsets, tmp, RoundMode::CAST_RINT, Tile);
+        PipeBarrier<PIPE_V>();
+        Gather(data, lut, offsets.ReinterpretCast<uint32_t>(), 0u, Tile);
+        PipeBarrier<PIPE_V>();
+        auto transposed = fb.Get<half>();
+        Gather(transposed, data, perm, 0u, Tile);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dst[col * rows + row], transposed, write);
+        if (job + GetBlockNum() < tiles) PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// Fold a rank-64 adapter in the original order. Each core consumes a
+// 32 by 256 block of the BF16 matrix. Both adapter operands are FP16,
+// so their product is exact in FP32. The addition rounds after each rank.
+extern "C" __global__ __aicore__ void h3_fold_lora64(
+    GM_ADDR base, GM_ADDR a, GM_ADDR b, GM_ADDR merged, int64_t rows, int64_t cols)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int M = 32, K = 256, R = 64;
+    if (rows <= 0 || cols <= 0 || rows % M || cols % K) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> ta, tb, tx, fa, fb, fx;
+    pipe.InitBuffer(ta, R * K * 2);
+    pipe.InitBuffer(tb, M * R * 2);
+    pipe.InitBuffer(tx, M * K * 2);
+    pipe.InitBuffer(fa, R * K * 4);
+    pipe.InitBuffer(fb, M * R * 4);
+    pipe.InitBuffer(fx, M * K * 4);
+    GlobalTensor<bfloat16_t> w;
+    GlobalTensor<half> av, bv;
+    GlobalTensor<float> output;
+    w.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(base));
+    av.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(a));
+    bv.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(b));
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(merged));
+    auto ah = ta.Get<half>();
+    auto bh = tb.Get<half>();
+    auto xh = tx.Get<bfloat16_t>();
+    auto af = fa.Get<float>();
+    auto bf = fb.Get<float>();
+    auto x = fx.Get<float>();
+    const int h = rows / M;
+    const int tiles = h * (cols / K);
+    const DataCopyParams load_a{R, K / 16, uint16_t((cols - K) / 16), 0};
+    const DataCopyParams load_x{M, K / 16, uint16_t((cols - K) / 16), 0};
+    const DataCopyParams save{M, K / 8, 0, uint16_t((cols - K) / 8)};
+    int last = -1;
+    for (int job = GetBlockIdx(); job < tiles; job += GetBlockNum()) {
+        const int row = (job % h) * M;
+        const int col = (job / h) * K;
+        const int64_t off = row * cols + col;
+        if (last != col) DataCopy(ah, av[col], load_a);
+        DataCopy(bh, bv[row * R], M * R);
+        DataCopy(xh, w[off], load_x);
+        PipeBarrier<PIPE_ALL>();
+        Cast(bf, bh, RoundMode::CAST_NONE, M * R);
+        if (last != col) Cast(af, ah, RoundMode::CAST_NONE, R * K);
+        Cast(x, xh, RoundMode::CAST_NONE, M * K);
+        PipeBarrier<PIPE_ALL>();
+        last = col;
+        for (int r = 0; r < R; ++r) {
+            for (int m = 0; m < M; ++m) {
+                Axpy(x[m * K], af[r * K], bf.GetValue(m * R + r), K);
+            }
+            PipeBarrier<PIPE_V>();
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(output[off], x, save);
+        if (job + GetBlockNum() < tiles) PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// Preserve both the scale floor and FP32 reciprocal multiplication of
+// the H3 host quantizer. The caller interleaves the matrix in KN order.
+extern "C" __global__ __aicore__ void h3_quant_rows(
+    GM_ADDR source, GM_ADDR dest, GM_ADDR scales, int64_t rows, int64_t cols, int64_t dtype)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    const int n = cols;
+    if (rows <= 0 || n < 32 || n % 32 || n > 14336) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> input, data, tmp, work, maxval, out;
+    pipe.InitBuffer(input, n * 2);
+    pipe.InitBuffer(data, n * 4);
+    pipe.InitBuffer(tmp, n * 4);
+    pipe.InitBuffer(work, 2048);
+    pipe.InitBuffer(maxval, 32);
+    pipe.InitBuffer(out, n);
+    auto x = data.Get<float>();
+    auto amax = maxval.Get<float>();
+    auto q = out.Get<int8_t>();
+    auto h = input.Get<half>();
+    GlobalTensor<half> w16;
+    GlobalTensor<float> w32, s;
+    GlobalTensor<int8_t> y;
+    w16.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(source));
+    w32.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(source));
+    s.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(scales));
+    y.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(dest));
+    const DataCopyExtParams scalar{1, 4, 0, 0, 0};
+    for (int r = GetBlockIdx(); r < rows; r += GetBlockNum()) {
+        const int64_t off = r * cols;
+        if (dtype == 0) {
+            DataCopy(x, w32[off], n);
+            PipeBarrier<PIPE_ALL>();
+        } else {
+            DataCopy(h, w16[off], n);
+            PipeBarrier<PIPE_ALL>();
+            if (dtype == 1) Cast(x, h, RoundMode::CAST_NONE, n);
+            else Cast(x, input.Get<bfloat16_t>(), RoundMode::CAST_NONE, n);
+            PipeBarrier<PIPE_V>();
+        }
+        Abs(tmp.Get<float>(), x, n);
+        PipeBarrier<PIPE_V>();
+        ReduceMax(amax, tmp.Get<float>(), work.Get<float>(), n, false);
+        PipeBarrier<PIPE_ALL>();
+        const float peak = amax.GetValue(0);
+        const float scale = peak / 127.0f;
+        const float sc = scale > 1.0e-8f ? scale : 1.0e-8f;
+        amax.SetValue(0, sc);
+        Muls(x, x, 1.0f / sc, n);
+        PipeBarrier<PIPE_V>();
+        Cast(tmp.Get<int32_t>(), x, RoundMode::CAST_RINT, n);
+        PipeBarrier<PIPE_V>();
+        Cast(x, tmp.Get<int32_t>(), RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        Cast(h, x, RoundMode::CAST_NONE, n);
+        PipeBarrier<PIPE_V>();
+        Cast(q, h, RoundMode::CAST_RINT, n);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(y[off], q, n);
+        DataCopyPad(s[r], amax, scalar);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// Write a block of N output channels at its final position in [K, N].
+// FP16 represents the full signed byte range exactly, including -128.
+extern "C" __global__ __aicore__ void h3_i8_pack_kn(
+    GM_ADDR input, GM_ADDR order, GM_ADDR dest, int64_t rows, int64_t cols, int64_t pitch)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int Side = 64;
+    constexpr int Tile = Side * Side;
+    if (rows < Side || cols < Side || rows % Side || cols % Side || pitch < rows || pitch % Side) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> pb, xb, fb, tb;
+    pipe.InitBuffer(pb, Tile * 4);
+    pipe.InitBuffer(xb, Tile);
+    pipe.InitBuffer(fb, Tile * 2);
+    pipe.InitBuffer(tb, Tile * 2);
+    auto perm = pb.Get<uint32_t>();
+    auto data = xb.Get<int8_t>();
+    auto fp = fb.Get<half>();
+    auto transposed = tb.Get<half>();
+    GlobalTensor<int8_t> src, dst;
+    GlobalTensor<uint32_t> positions;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(input));
+    positions.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(order));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t *>(dest));
+    DataCopy(perm, positions, Tile);
+    const int height = rows / Side, width = cols / Side;
+    const int tiles = height * width;
+    const DataCopyParams read{Side, Side / 32, uint16_t((cols - Side) / 32), 0};
+    const DataCopyParams write{Side, Side / 32, 0, uint16_t((pitch - Side) / 32)};
+    for (int job = GetBlockIdx(); job < tiles; job += GetBlockNum()) {
+        const int row = (job / width) * Side;
+        const int col = (job % width) * Side;
+        DataCopy(data, src[row * cols + col], read);
+        PipeBarrier<PIPE_ALL>();
+        Cast(fp, data, RoundMode::CAST_NONE, Tile);
+        PipeBarrier<PIPE_V>();
+        Gather(transposed, fp, perm, 0u, Tile);
+        PipeBarrier<PIPE_V>();
+        Cast(data, transposed, RoundMode::CAST_RINT, Tile);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dst[col * pitch + row], data, write);
+        if (job + GetBlockNum() < tiles) PipeBarrier<PIPE_ALL>();
+    }
+}
+
+// Contiguous strips of [rows, ranks * width] become one contiguous
+// [rows,width] packet per destination rank before AllToAll.
+extern "C" __global__ __aicore__ void h3_text_split_k(
+    GM_ADDR input, GM_ADDR output, int64_t rows, int64_t width, int64_t ranks)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int Capacity = 49152;
+    if (rows < 1 || width < 16 || width % 16 || ranks < 1 ||
+        width > Capacity || ranks * width > 65535 * 16) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buffer;
+    pipe.InitBuffer(buffer, Capacity*2);
+    auto tile = buffer.Get<uint16_t>();
+    GlobalTensor<uint16_t> src, dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(input));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(output));
+    const int step = Capacity / width < 16 ? Capacity / width : 16;
+    const int blocks = (rows + step - 1) / step;
+    for (int job = GetBlockIdx(); job < ranks * blocks; job += GetBlockNum()) {
+        const int rank = job % ranks;
+        const int row = job / ranks * step;
+        const int n = rows - row < step ? rows - row : step;
+        const DataCopyParams read{uint16_t(n), uint16_t(width / 16),
+                                  uint16_t((ranks - 1) * width / 16), 0};
+        DataCopy(tile, src[(row * ranks + rank) * width], read);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dst[(rank * rows + row) * width], tile, n * width);
+        PipeBarrier<PIPE_ALL>();
+    }
+}

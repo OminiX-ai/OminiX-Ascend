@@ -4,6 +4,20 @@
 #include <iterator>
 #include <stdexcept>
 
+#ifdef H3_INJECT_SHORT_WRITE
+#include <atomic>
+extern "C" ssize_t __real_pwrite(int, const void *, size_t, off_t);
+extern "C" ssize_t __wrap_pwrite(int fd, const void *p, size_t size, off_t off) {
+    static std::atomic<int> calls{0};
+    if (++calls == 3 && size >= 8192) {
+        std::fputs("Injecting a short direct write\n", stderr);
+        return __real_pwrite(fd, p, 4096, off);
+    }
+    return __real_pwrite(fd, p, size, off);
+}
+#endif
+
+
 namespace {
 void check(bool condition, const char *what) {
     if (!condition) throw std::runtime_error(what);
@@ -62,6 +76,42 @@ int main() {
         check(loaded.front().qkv_i8.data()[0] == -7, "stale contents");
         check(h3::QuantCache::save(path, loaded), "save borrowed data");
         check(load() && loaded.back().fc2_sc == blocks.back().fc2_sc, "final scales");
+
+        // Cross the parallel writer threshold, an 8 MiB chunk boundary
+        // inside a tensor and a partial 4 KiB final sector.
+        {
+            constexpr int dim = 2049, heads = 2047, head_dim = 3, ffn = 4098;
+            std::vector<h3::BlockCPUQuant> large(2), view(2);
+            unsigned seed = 0;
+            auto init = [&](auto &dst, size_t count) {
+                dst.resize(count, ++seed);
+                for (size_t i = 0; i < count; i += 4093) dst[i] = (i + seed) % 123;
+                dst.back() = 126;
+            };
+            for (auto &b : large) {
+                init(b.norm1, dim); init(b.norm2, dim); init(b.qn, head_dim); init(b.kn, head_dim);
+                init(b.qkv_i8.owned, dim * 3 * heads); init(b.qkv_sc, 3 * heads);
+                init(b.out_i8.owned, heads * dim); init(b.out_sc, dim);
+                init(b.fc1_i8.owned, dim * 2 * ffn); init(b.fc1_sc, 2 * ffn);
+                init(b.fc2_i8.owned, ffn * dim); init(b.fc2_sc, dim);
+            }
+            h3::QuantCache mapped;
+            check(h3::QuantCache::save(path, large), "large save");
+            check(mapped.load(path, view, dim, heads, head_dim, ffn), "large load");
+            mapped.prefetch();
+            auto equal = [&](const h3::Int8Matrix &a, const h3::Int8Matrix &b) {
+                return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+            };
+            for (size_t i = 0; i < large.size(); ++i) {
+                const auto &a = large[i], &b = view[i];
+                check(a.norm1 == b.norm1 && a.norm2 == b.norm2 && a.qn == b.qn && a.kn == b.kn, "large norms");
+                check(equal(a.qkv_i8, b.qkv_i8) && a.qkv_sc == b.qkv_sc, "large qkv");
+                check(equal(a.out_i8, b.out_i8) && a.out_sc == b.out_sc, "large out");
+                check(equal(a.fc1_i8, b.fc1_i8) && a.fc1_sc == b.fc1_sc, "large up");
+                check(equal(a.fc2_i8, b.fc2_i8) && a.fc2_sc == b.fc2_sc, "large down");
+            }
+            check(loaded.front().qkv_i8.data()[0] == -7, "large save changed old mapping");
+        }
     } catch (...) {
         unlink(path.c_str());
         rmdir(temp.c_str());

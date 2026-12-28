@@ -63,10 +63,10 @@ struct AudioAmpBlock {
     }
 };
 
-inline void write_wav_stereo_pcm16(const std::string &path, const float *ch0, const float *ch1,
+inline bool write_wav_stereo_pcm16(const std::string &path, const float *ch0, const float *ch1,
                                    size_t n_samples, uint32_t sample_rate = 32000) {
     FILE *fp = std::fopen(path.c_str(), "wb");
-    if (!fp) return;
+    if (!fp) return false;
     std::vector<int16_t> pcm(n_samples * 2);
     for (size_t i = 0; i < n_samples; ++i) {
         auto q = [](float v) -> int16_t {
@@ -88,7 +88,8 @@ inline void write_wav_stereo_pcm16(const std::string &path, const float *ch0, co
     std::fwrite(&block_align, 2, 1, fp); std::fwrite(&bits_ps, 2, 1, fp);
     std::fwrite("data", 1, 4, fp); std::fwrite(&data_bytes, 4, 1, fp);
     std::fwrite(pcm.data(), 2, pcm.size(), fp);
-    std::fclose(fp);
+    const bool ok = !std::ferror(fp);
+    return std::fclose(fp) == 0 && ok;
 }
 
 } // namespace h3

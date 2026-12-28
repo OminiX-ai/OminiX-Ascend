@@ -48,6 +48,24 @@ public:
         aclrtStream stream,
         void *x_f16, void *delta_f16, void *scale_f16, int32_t T, int32_t D) const;
 
+    bool launch_text_split_k(aclrtStream stream, void *src, void *dst,
+                             int32_t rows, int32_t width, int32_t ranks) const;
+    bool launch_text_weight_kn(aclrtStream stream, void *src, void *mapping, void *order,
+                               void *dst, int32_t rows, int32_t cols) const;
+
+    bool launch_fold(aclrtStream stream, void *src, void *a, void *b, void *dst,
+                     int32_t rows, int32_t cols) const;
+    bool launch_quant(aclrtStream stream, void *src, void *dst, void *scales,
+                      int32_t rows, int32_t cols, int32_t dtype) const;
+    bool launch_pack(aclrtStream stream, void *src, void *order, void *dst,
+                     int32_t rows, int32_t cols, int32_t pitch) const;
+
+    bool launch_dwd_pixels(aclrtStream stream, void *proj, void *lookup, void *out,
+                           int32_t rows, int32_t frames) const;
+
+    bool launch_dwd_expand_mask(aclrtStream stream, void *keys, void *out,
+                                int32_t batches, int32_t repeats, int32_t width) const;
+
     bool launch_audio_snakebeta(
         aclrtStream stream,
         void *x_f16, void *alpha_f32, void *inv_beta_f32, void *y_f16,
@@ -73,6 +91,13 @@ private:
     aclrtFuncHandle fn_dwd_gather_ = nullptr;
     aclrtFuncHandle fn_dwd_scatter_ = nullptr;
     aclrtFuncHandle fn_dwd_res_ = nullptr;
+    aclrtFuncHandle fn_fold_ = nullptr;
+    aclrtFuncHandle fn_quant_ = nullptr;
+    aclrtFuncHandle fn_pack_ = nullptr;
+    aclrtFuncHandle fn_text_split_ = nullptr;
+    aclrtFuncHandle fn_text_weight_ = nullptr;
+    aclrtFuncHandle fn_dwd_pixels_ = nullptr;
+    aclrtFuncHandle fn_dwd_expand_mask_ = nullptr;
     aclrtFuncHandle fn_audio_snake_ = nullptr;
     aclrtFuncHandle fn_audio_pad_ = nullptr;
     aclrtFuncHandle fn_audio_act1d_ = nullptr;

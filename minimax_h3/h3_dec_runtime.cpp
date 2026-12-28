@@ -58,13 +58,20 @@ bool H3DecRuntime::ensure_loaded(int dev_id) {
         !load("h3_dwd_window_gather_f16", fn_dwd_gather_) ||
         !load("h3_dwd_window_scatter_q8_f16", fn_dwd_scatter_) ||
         !load("h3_dwd_scale_res_f16", fn_dwd_res_) ||
+        !load("h3_dwd_pixels", fn_dwd_pixels_) ||
+        !load("h3_dwd_expand_mask", fn_dwd_expand_mask_) ||
+        !load("h3_text_split_k", fn_text_split_) ||
+        !load("h3_text_weight_kn", fn_text_weight_) ||
+        !load("h3_fold_lora64", fn_fold_) ||
+        !load("h3_quant_rows", fn_quant_) ||
+        !load("h3_i8_pack_kn", fn_pack_) ||
         !load("h3_audio_snakebeta_f16", fn_audio_snake_) ||
         !load("h3_audio_edge_pad_f16", fn_audio_pad_) ||
         !load("h3_audio_act1d_f16", fn_audio_act1d_)) {
         return false;
     }
     ready_ = true;
-    if (dev_id == 0) fprintf(stderr, "[h3_dec] Loaded 8 decoder AIV kernels (%zu bytes ELF)\n", H3_DEC_ELF_LEN);
+    if (dev_id == 0) fprintf(stderr, "[h3_dec] Loaded 15 text, weight and decoder AIV kernels (%zu bytes ELF)\n", H3_DEC_ELF_LEN);
     return true;
 }
 
@@ -116,6 +123,77 @@ bool H3DecRuntime::launch_dwd_scale_res(
     if (!ready_) return false;
     struct Args { void *x, *d, *s; int64_t T64, D64; } a = {x_f16, delta_f16, scale_f16, T, D};
     return g_cann.aclrtLaunchKernelWithHostArgs(fn_dwd_res_, choose_blocks(T, 48U), stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_text_split_k(aclrtStream stream, void *src, void *dst,
+                                      int32_t rows, int32_t width, int32_t ranks) const {
+    if (!ready_ || rows <= 0 || width < 16 || width > 49152 || width % 16 ||
+        ranks <= 0 || int64_t(ranks) * width > 65535 * 16) return false;
+    struct Args { void *src, *dst; int64_t rows, width, ranks; };
+    Args a{src, dst, rows, width, ranks};
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_text_split_, 48, stream, nullptr, &a,
+                                                sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_text_weight_kn(aclrtStream stream, void *src, void *mapping, void *order,
+                                          void *dst, int32_t rows, int32_t cols) const {
+    // Both pitches use a 16-bit stride in 32-byte units.
+    if (!ready_ || rows <= 0 || cols <= 0 || rows % 64 || cols % 64 ||
+        rows > 65535 * 16 || cols > 65535 * 16) return false;
+    struct Args { void *src, *mapping, *order, *dst; int64_t rows, cols; };
+    Args a{src, mapping, order, dst, rows, cols};
+    auto blocks = choose_blocks((rows / 64) * (cols / 64));
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_text_weight_, blocks, stream, nullptr, &a,
+                                                sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_fold(aclrtStream stream, void *src, void *a, void *b, void *dst,
+                               int32_t rows, int32_t cols) const {
+    if (!ready_ || rows <= 0 || rows % 32 || cols <= 0 || cols % 256 || cols > 14336) return false;
+    struct Args { void *src, *a, *b, *dst; int64_t rows, cols; };
+    Args args{src, a, b, dst, rows, cols};
+    auto blocks = choose_blocks((rows / 32) * (cols / 256));
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_fold_, blocks, stream, nullptr, &args,
+                                                sizeof(args), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_quant(aclrtStream stream, void *src, void *dst, void *scales,
+                                int32_t rows, int32_t cols, int32_t dtype) const {
+    if (!ready_ || rows <= 0 || cols <= 0 || cols % 32 || cols > 14336 || dtype < 0 || dtype > 2)
+        return false;
+    struct Args { void *src, *dst, *scales; int64_t rows, cols, dtype; };
+    Args args{src, dst, scales, rows, cols, dtype};
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_quant_, choose_blocks(rows), stream,
+                                                nullptr, &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_pack(aclrtStream stream, void *src, void *order, void *dst,
+                               int32_t rows, int32_t cols, int32_t pitch) const {
+    if (!ready_ || rows <= 0 || rows % 64 || cols <= 0 || cols % 64 || pitch < rows ||
+        pitch % 64 || pitch > 28672 || cols > 14336) return false;
+    struct Args { void *src, *order, *dst; int64_t rows, cols, pitch; };
+    Args args{src, order, dst, rows, cols, pitch};
+    auto blocks = choose_blocks((rows / 64) * (cols / 64));
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_pack_, blocks, stream, nullptr, &args,
+                                                sizeof(args), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_dwd_pixels(aclrtStream stream, void *proj, void *lookup, void *out,
+                                     int32_t rows, int32_t frames) const {
+    if (!ready_ || rows <= 0 || (frames != 1 && frames != 4)) return false;
+    struct Args { void *proj, *lookup, *out; int64_t rows, frames; }
+    a = {proj, lookup, out, rows, frames};
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_dwd_pixels_, choose_blocks(rows, 16U) * 3U,
+                                              stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
+}
+
+bool H3DecRuntime::launch_dwd_expand_mask(aclrtStream stream, void *keys, void *out,
+                                          int32_t batches, int32_t repeats, int32_t width) const {
+    if (!ready_ || batches <= 0 || repeats <= 0 || width <= 0) return false;
+    struct Args { void *keys, *out; int64_t batches, repeats, width; }
+    a = {keys, out, batches, repeats, width};
+    return g_cann.aclrtLaunchKernelWithHostArgs(fn_dwd_expand_mask_, choose_blocks(batches * ((repeats + 31) / 32)),
+                                              stream, nullptr, &a, sizeof(a), nullptr, 0) == ACL_SUCCESS;
 }
 
 bool H3DecRuntime::launch_audio_snakebeta(

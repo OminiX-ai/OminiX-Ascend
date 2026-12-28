@@ -16,6 +16,8 @@
 #include "h3_cpu_linear.h"
 #include "h3_cpu_weights.h"
 #include "h3_quant_cache.h"
+#include "h3_device_quant.h"
+#include "h3_dit_upload.h"
 #include "h3_audio_vae_engine.h"
 #include "h3_dec_runtime.h"
 #include "h3_dwd_engine.h"
@@ -41,6 +43,7 @@
 #include <cerrno>
 #include <sys/stat.h>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -90,7 +93,10 @@ void alloc_dev(void *&p, size_t sz) {
 }
 void upload_dev(void *&p, const void *h, size_t sz) {
     alloc_dev(p, sz);
-    g_cann.aclrtMemcpy(p, sz, h, sz, ACL_MEMCPY_HOST_TO_DEVICE);
+    if (g_cann.aclrtMemcpy(p, sz, h, sz, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+        fprintf(stderr, "H3 host upload of %zu bytes failed\n", sz);
+        std::exit(1);
+    }
 }
 
 void load_tensor_f32(const qimg21::SafetensorsDir &st, const std::string &name, std::vector<float> &out) {
@@ -357,8 +363,33 @@ struct BlockDev {
     void *norm1 = nullptr, *norm2 = nullptr, *qn = nullptr, *kn = nullptr;
     void *sh1 = nullptr, *sc1 = nullptr, *g1 = nullptr, *sh2 = nullptr, *sc2 = nullptr, *g2 = nullptr;
     qwen_cann::W8A8Weight qkv, out, fc1, fc2;
+    void *parameters = nullptr;
+
+    // All ten parameter vectors live as long as this transformer block.
+    // Keep 512-byte offsets so each view has the same DMA alignment.
+    void upload_parameters(const h3::BlockCPUQuant &source) {
+        std::vector<uint16_t> packed;
+        const auto parts = {&source.norm1, &source.norm2, &source.qn, &source.kn,
+                            &source.sh1, &source.sc1, &source.g1, &source.sh2, &source.sc2, &source.g2};
+        auto padded = [](size_t size) { return (size + 255) & ~size_t(255); };
+        size_t total = 0;
+        for (auto *part : parts) total += padded(part->size());
+        packed.reserve(total);
+        for (auto *part : parts) {
+            packed.insert(packed.end(), part->begin(), part->end());
+            packed.resize(padded(packed.size()));
+        }
+        upload_dev(parameters, packed.data(), packed.size() * sizeof(uint16_t));
+        auto *p = static_cast<uint16_t *>(parameters);
+        auto it = parts.begin();
+        for (auto **view : {&norm1, &norm2, &qn, &kn, &sh1, &sc1, &g1, &sh2, &sc2, &g2}) {
+            *view = p;
+            p += padded((*it++)->size());
+        }
+    }
+
     void release() {
-        for (void *p : {norm1, norm2, qn, kn, sh1, sc1, g1, sh2, sc2, g2}) qwen_cann::free_dev_ptr(p);
+        qwen_cann::free_dev_ptr(parameters);
         qkv.release(); out.release(); fc1.release(); fc2.release();
     }
 };
@@ -409,6 +440,23 @@ int main(int argc, char **argv) {
     printf("Resolution: %dx%d (SR -> %dx%d) | frames=%d (lf=%d lh=%d lw=%d la=%d) | steps=%d | sol_keep=%.2f\n",
            width, height, upscale_w ? upscale_w : width, upscale_h ? upscale_h : height,
            num_frames, lf, lh, lw, la, steps, sol_keep);
+
+    constexpr int D = 5376, H = 56, HD = 128, FFN = 14336, NL = 50;
+    std::vector<h3::BlockCPUQuant> blocks_cpu(NL);
+    h3::QuantCache cache;
+    // The map owns the borrowed matrices. Join mapping before touching
+    // blocks_cpu, and finish the independent hints before unmapping.
+    std::future<void> prefetch;
+    std::future<bool> cached;
+    if (!quant_cache_path.empty()) {
+        cached = std::async(std::launch::async, [&] {
+            if (!cache.load(quant_cache_path, blocks_cpu, D, H * HD, HD, FFN)) return false;
+            prefetch = std::async(std::launch::async, [&cache] {
+                cache.prefetch();
+            });
+            return true;
+        });
+    }
 
     aclInit(nullptr);
     cp_cann_load_symbols();
@@ -509,7 +557,6 @@ int main(int argc, char **argv) {
     }
 
     // Compute final_shift/scale & dwd_scale/shift!
-    constexpr int D = 5376, H = 56, HD = 128, FFN = 14336, NL = 50;
     std::vector<float> fn_w, fn_b, fn_h, dwd_w, dwd_b, dwd_h;
     load_tensor_f32(st_pi, "norm_out.linear.weight", fn_w);
     load_tensor_f32(st_pi, "norm_out.linear.bias", fn_b);
@@ -530,18 +577,11 @@ int main(int argc, char **argv) {
     load_tensor_f32(st_pi, "audio_proj_out.weight", a_out_w);
     load_tensor_f32(st_pi, "audio_proj_out.bias",   a_out_b);
 
-    std::vector<float> refined_text = run_token_refiner_f32(st_base, text_embeds, L_text);
-    {
-        double sq = 0, ma = 0; int nn = 0;
-        for (float v : refined_text) { if (!std::isfinite(v)) ++nn; else { sq += v*v; ma = std::max(ma, (double)std::fabs(v)); } }
-        printf("[Phase 2] TokenRefiner [%d, 5376]: rms=%.3f max=%.3f nan=%d\n", L_text, std::sqrt(sq/refined_text.size()), ma, nn);
-    }
-
-    // Prepare all 50 blocks (optionally load/save quantized INT8 weights from --quant-cache to skip 200s CPU quant!)
-    std::vector<h3::BlockCPUQuant> blocks_cpu(NL);
-    h3::QuantCache cache;
-    const bool loaded_qcache = !quant_cache_path.empty() &&
-        cache.load(quant_cache_path, blocks_cpu, D, H * HD, HD, FFN);
+    // Load the INT8 cache or quantize all 50 blocks.
+    const bool loaded_qcache = cached.valid() && cached.get();
+    // Keep the host path for checkpoints with other adapter ranks or storage types.
+    const bool device_weights = !loaded_qcache &&
+        h3::quantize_dit_blocks(st_base, st_pi, blocks_cpu, W, D, H * HD, FFN);
     for (int i = 0; i < NL; ++i) {
         auto &bc = blocks_cpu[i];
         std::string p = "transformer_blocks." + std::to_string(i) + ".";
@@ -577,6 +617,7 @@ int main(int argc, char **argv) {
         };
         load_f16_v(st_base, p + "attn.norm_q.weight", bc.qn);
         load_f16_v(st_base, p + "attn.norm_k.weight", bc.kn);
+        if (device_weights) continue;
 
         // QKV = [to_q; to_k; to_v]
         std::vector<float> wq, wk, wv, qkv(static_cast<size_t>(3 * H * HD) * D);
@@ -616,14 +657,16 @@ int main(int argc, char **argv) {
         quantize_nk_to_i8_kn(w1, 2 * FFN, D, bc.fc1_i8.owned, bc.fc1_sc);
         quantize_nk_to_i8_kn(w2, D, FFN, bc.fc2_i8.owned, bc.fc2_sc);
     }
+    // The uploader and cache writer only read these finished arrays.
+    // Wait for both before freeing any of the host weights.
+    std::future<bool> saved;
     if (!loaded_qcache && !quant_cache_path.empty()) {
-        if (h3::QuantCache::save(quant_cache_path, blocks_cpu))
-            printf("[Phase 2] Saved quantized 50L DiT cache to %s\n", quant_cache_path.c_str());
-        else
-            fprintf(stderr, "Could not write quantization cache to %s\n", quant_cache_path.c_str());
+        saved = std::async(std::launch::async, [&] {
+            return h3::QuantCache::save(quant_cache_path, blocks_cpu);
+        });
     }
     printf("[Phase 2] Loaded & folded REAL 50L DiT + pi-H3 weights (%s) in %.2f s\n",
-           loaded_qcache ? "from quant cache" : "fresh fold+quant", ms_since(t_load0) / 1000.0);
+           loaded_qcache ? "from quant cache" : (device_weights ? "device fold+quant" : "fresh fold+quant"), ms_since(t_load0) / 1000.0);
 
     // Deterministic Box-Muller N(0, 1) noise matching seed
     std::vector<float> video_rows(static_cast<size_t>(layout.num_target_video) * 96);
@@ -662,6 +705,23 @@ int main(int argc, char **argv) {
     const int HL = H / W; // 7
     const double attn_scale = 1.0 / std::sqrt(static_cast<double>(HD));
 
+    // Initial projection and graph capture have disjoint storage. Use
+    // the host while rank workers transfer weights and warm up the graph.
+    std::vector<float> refined_text, video_hidden, audio_hidden;
+    std::vector<uint16_t> x_host;
+    auto prepare_inputs = [&] {
+        // Project video & audio rows -> pack [refined_text | a_emb | v_emb] into BF16 [S_pad, D]
+        cpu_linear_f32(video_rows, v_in_w, &v_in_b, layout.num_target_video, 96, D, video_hidden);
+        cpu_linear_f32(audio_rows, a_in_w, &a_in_b, layout.num_audio, 32, D, audio_hidden);
+        auto pack_bf16 = [&](const std::vector<float> &src, int dst_row0) {
+            #pragma omp parallel for schedule(static)
+            for (size_t i = 0; i < src.size(); ++i) x_host[static_cast<size_t>(dst_row0) * D + i] = f32_to_bf16(src[i]);
+        };
+        pack_bf16(refined_text, 0);
+        pack_bf16(audio_hidden, layout.audio_start);
+        pack_bf16(video_hidden, layout.video_start);
+    };
+
     auto t_up0 = Clock::now();
     {
         std::vector<std::thread> ths;
@@ -673,32 +733,10 @@ int main(int argc, char **argv) {
                 qwen_cann::ensure_workspace(c.ws, c.ws_cap, 512ULL * 1024 * 1024);
                 auto &aiv = h3::H3AivRuntime::for_device(r); aiv.ensure_loaded(r);
 
-                // Each sequence-parallel rank needs the same DiT weights.
-                // Transfer each byte from the host once, then concatenate the
-                // eight contiguous INT8 shards on every rank before NZ packing.
-                const size_t capacity = std::max({blocks_cpu[0].qkv_i8.size(), blocks_cpu[0].out_i8.size(),
-                                                  blocks_cpu[0].fc1_i8.size(), blocks_cpu[0].fc2_i8.size()}) / W;
-                void *staging = nullptr, *shard = nullptr;
-                alloc_dev(shard, capacity);
-                if (aclrtMallocHost(&staging, capacity) != ACL_SUCCESS) staging = nullptr;
+                h3::DiTUpload dit(c.stream, comms[r], r, W, c.ws, c.ws_cap);
                 auto replicate = [&](qwen_cann::W8A8Weight &out, const h3::Int8Matrix &w,
                                      const std::vector<float> &sc, int k, int n, int layer) {
-                    auto gather = [&](void *dst, size_t bytes) {
-                        if (bytes != w.size()) return false;
-                        const size_t part = bytes / W;
-                        if (bytes % W || part > capacity)
-                            return g_cann.aclrtMemcpy(dst, bytes, w.data(), bytes,
-                                                       ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS;
-                        const void *src = w.data() + part * r;
-                        if (staging) {
-                            std::memcpy(staging, src, part);
-                            src = staging;
-                        }
-                        return g_cann.aclrtMemcpy(shard, part, src, part, ACL_MEMCPY_HOST_TO_DEVICE) == ACL_SUCCESS &&
-                               HcclAllGather(shard, dst, part, HCCL_DATA_TYPE_INT8, comms[r], c.stream) == HCCL_SUCCESS &&
-                               g_cann.aclrtSynchronizeStream(c.stream) == ACL_SUCCESS;
-                    };
-                    if (!out.init_i8_kn(c.stream, c.ws, c.ws_cap, sc.data(), k, n, true, gather)) {
+                    if (!dit.add(out, w, sc, k, n)) {
                         fprintf(stderr, "DiT weight upload failed on rank %d layer %d (%d x %d)\n", r, layer, k, n);
                         std::exit(1);
                     }
@@ -707,17 +745,16 @@ int main(int argc, char **argv) {
                 for (int i = 0; i < NL; ++i) {
                     const auto &bc = blocks_cpu[i];
                     auto &bd = c.blks[i];
-                    upload_dev(bd.norm1, bc.norm1.data(), D * 2); upload_dev(bd.norm2, bc.norm2.data(), D * 2);
-                    upload_dev(bd.qn, bc.qn.data(), HD * 2);      upload_dev(bd.kn, bc.kn.data(), HD * 2);
-                    upload_dev(bd.sh1, bc.sh1.data(), M_mod * D * 2); upload_dev(bd.sc1, bc.sc1.data(), M_mod * D * 2); upload_dev(bd.g1, bc.g1.data(), M_mod * D * 2);
-                    upload_dev(bd.sh2, bc.sh2.data(), M_mod * D * 2); upload_dev(bd.sc2, bc.sc2.data(), M_mod * D * 2); upload_dev(bd.g2, bc.g2.data(), M_mod * D * 2);
+                    bd.upload_parameters(bc);
                     replicate(bd.qkv, bc.qkv_i8, bc.qkv_sc, D, 3 * H * HD, i);
                     replicate(bd.out, bc.out_i8, bc.out_sc, H * HD, D, i);
                     replicate(bd.fc1, bc.fc1_i8, bc.fc1_sc, D, 2 * FFN, i);
                     replicate(bd.fc2, bc.fc2_i8, bc.fc2_sc, FFN, D, i);
+                    if (!dit.finish()) {
+                        fprintf(stderr, "Failed to synchronize DiT layer %d on device %d\n", i, r);
+                        std::exit(1);
+                    }
                 }
-                qwen_cann::free_dev_ptr(shard);
-                if (staging) aclrtFreeHost(staging);
                 alloc_dev(c.x_loc, static_cast<size_t>(SL) * D * 2);
                 aclrtMemset(c.x_loc, static_cast<size_t>(SL) * D * 2, 0, static_cast<size_t>(SL) * D * 2);
                 alloc_dev(c.adaln_loc, static_cast<size_t>(SL) * 4);
@@ -746,7 +783,7 @@ int main(int argc, char **argv) {
                 if (sol_keep > 0.0f) c.sol.init(layout.seq_len, layout.video_start, layout.rows_per_frame, HL, sol_keep);
                 g_cann.aclrtSynchronizeStream(c.stream);
 
-                // Capture 50-layer DiT forward into ONE AclGraph!
+                // Capture all 50 DiT layers in one graph.
                 // Residual stream (x_loc), attn_out, fc1_d, mlp_out use native hardware ACL_BF16 (±3.4e38 range)!
                 aclTensor *ta_i8 = mk_t2d(c.act_i8, SL, D, ACL_INT8), *ta_sc = mk_t1d(c.act_sc, SL, ACL_FLOAT);
                 aclTensor *tqkv  = mk_t2d(c.qkv_d, SL, 3 * H * HD, ACL_FLOAT16);
@@ -756,10 +793,10 @@ int main(int argc, char **argv) {
                 aclTensor *tsw_i = mk_t2d(c.swi_i8, SL, FFN, ACL_INT8), *tsw_s = mk_t1d(c.swi_sc, SL, ACL_FLOAT);
                 aclTensor *tmlp  = mk_t2d(c.mlp_out, SL, D, ACL_BF16);
 
-                auto run_50l = [&]() {
+                auto run_layers = [&](int layers) {
                     const uint64_t qkv_cnt = static_cast<uint64_t>(3) * SL * (static_cast<uint64_t>(HL) * 128 + static_cast<uint64_t>((HL + 7) & ~7) * 2);
                     const uint64_t out_cnt = static_cast<uint64_t>(SL) * (static_cast<uint64_t>(HL) * 128 + static_cast<uint64_t>((HL + 7) & ~7) * 2);
-                    for (int i = 0; i < NL; ++i) {
+                    for (int i = 0; i < layers; ++i) {
                         const auto &b = c.blks[i];
                         aiv.launch_rmsnorm_adaln_q8_bf16(c.stream, c.x_loc, nullptr, b.norm1, b.sh1, b.sc1, nullptr, c.adaln_loc,
                                                          nullptr, c.act_i8, c.act_sc, SL, D, 1.0e-5f, h3::H3_NORM_EMIT_I8);
@@ -785,30 +822,50 @@ int main(int argc, char **argv) {
                     }
                 };
 
-                // Warmup + capture (skip graph if --trace)
-                if (!trace_layers) {
-                    run_50l();
-                    g_cann.aclrtSynchronizeStream(c.stream);
-                    if (g_cann.has_aclgraph() && g_cann.aclmdlRICaptureBegin(c.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
-                        run_50l();
+                // Initialize every operator shape before capture. Blocks have
+                // identical shapes. Sparse attention first appears at layer 2.
+                if (!trace_layers && g_cann.has_aclgraph()) {
+                    run_layers(sol_keep > 0.0f ? 3 : 1);
+                    if (g_cann.aclrtSynchronizeStream(c.stream) != ACL_SUCCESS) {
+                        fprintf(stderr, "DiT warmup failed on rank %d\n", r);
+                        std::exit(1);
+                    }
+                    if (g_cann.aclmdlRICaptureBegin(c.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) == ACL_SUCCESS) {
+                        run_layers(NL);
                         if (g_cann.aclmdlRICaptureEnd(c.stream, &c.graph) != ACL_SUCCESS) c.graph = nullptr;
                     }
                 }
                 for (auto *t : {ta_i8, ta_sc, tqkv, to_i8, to_sc, tao, tfc1, tsw_i, tsw_s, tmlp}) g_cann.aclDestroyTensor(t);
             });
         }
+        // Text refinement is independent of weight upload and graph capture.
+        refined_text = run_token_refiner_f32(st_base, text_embeds, L_text);
+        {
+            double sq = 0, ma = 0; int nn = 0;
+            for (float v : refined_text) { if (!std::isfinite(v)) ++nn; else { sq += v*v; ma = std::max(ma, (double)std::fabs(v)); } }
+            printf("[Phase 2] TokenRefiner [%d, 5376]: rms=%.3f max=%.3f nan=%d\n", L_text, std::sqrt(sq/refined_text.size()), ma, nn);
+        }
+        x_host.resize(static_cast<size_t>(S_pad) * D);
+        prepare_inputs();
         for (auto &th : ths) th.join();
     }
-    blocks_cpu.clear(); blocks_cpu.shrink_to_fit();
-    cache.release();
+    if (saved.valid()) {
+        if (saved.get())
+            printf("[Phase 2] Saved quantized 50L DiT cache to %s\n", quant_cache_path.c_str());
+        else
+            fprintf(stderr, "Could not write quantization cache to %s\n", quant_cache_path.c_str());
+    }
+    if (prefetch.valid()) prefetch.get();
+    if (!loaded_qcache) blocks_cpu.clear();
     printf("[Phase 2] Uploaded 50L W8A8_NZ to 8x 910B + captured AclGraph(%s) in %.2f s\n",
            rctx[0].graph ? "OK" : "OFF", ms_since(t_up0) / 1000.0);
 
-    // Run rectified-flow Euler denoising!
+    // The decoder converts its projection weights into owned host buffers.
+    h3::SolDwdEngine dwd;
+    auto dwd_ready = std::async(std::launch::async, [&] { return dwd.load_cpu(st_pi); });
+
+    // Run rectified-flow Euler denoising.
     auto t_den0 = Clock::now();
-    // Reuse the projection storage for modulation and the last hidden state.
-    std::vector<float> video_hidden, audio_hidden;
-    std::vector<uint16_t> x_host(static_cast<size_t>(S_pad) * D, 0);
     int final_vt_idx = 0;
 
     for (int s = 0; s < steps; ++s) {
@@ -818,16 +875,7 @@ int main(int argc, char **argv) {
         std::vector<int32_t> t_idx, adaln_idx;
         layout.build_step_adaln_indices(vt_idx, at_idx, S_pad, t_idx, adaln_idx);
 
-        // Project video & audio rows -> pack [refined_text | a_emb | v_emb] into BF16 [S_pad, D]
-        cpu_linear_f32(video_rows, v_in_w, &v_in_b, layout.num_target_video, 96, D, video_hidden);
-        cpu_linear_f32(audio_rows, a_in_w, &a_in_b, layout.num_audio, 32, D, audio_hidden);
-        auto pack_bf16 = [&](const std::vector<float> &src, int dst_row0) {
-            #pragma omp parallel for schedule(static)
-            for (size_t i = 0; i < src.size(); ++i) x_host[static_cast<size_t>(dst_row0) * D + i] = f32_to_bf16(src[i]);
-        };
-        pack_bf16(refined_text, 0);
-        pack_bf16(audio_hidden, layout.audio_start);
-        pack_bf16(video_hidden, layout.video_start);
+        if (s != 0) prepare_inputs();
 
         // Execute 50L DiT AclGraph across all 8 NPUs!
         auto tg0 = Clock::now();
@@ -962,9 +1010,15 @@ int main(int argc, char **argv) {
             final_vt_idx = vt_idx;
         }
         double v_rms = 0, a_rms = 0; int v_nan = 0, a_nan = 0;
-        for (float v : (s + 1 < steps ? video_rows : video_hidden)) { if (!std::isfinite(v)) ++v_nan; else v_rms += v * v; }
+        const auto &video_check = s + 1 < steps ? video_rows : video_hidden;
+        #pragma omp parallel for schedule(static) reduction(+:v_rms,v_nan) if(video_check.size() >= 262144)
+        for (size_t i = 0; i < video_check.size(); ++i) {
+            const float v = video_check[i];
+            if (!std::isfinite(v)) ++v_nan;
+            else v_rms += v * v;
+        }
         for (float v : audio_rows) { if (!std::isfinite(v)) ++a_nan; else a_rms += v * v; }
-        v_rms = std::sqrt(v_rms / std::max<size_t>(1, (s + 1 < steps ? video_rows : video_hidden).size()));
+        v_rms = std::sqrt(v_rms / std::max<size_t>(1, video_check.size()));
         a_rms = std::sqrt(a_rms / std::max<size_t>(1, audio_rows.size()));
         printf("  [DiT] step %d/%d: 8x910B_graph_io=%.1f ms | total_step=%.1f ms | vid_rms=%.3f(nan=%d) aud_rms=%.3f(nan=%d)\n",
                s + 1, steps, npu_ms, ms_since(ts0), v_rms, v_nan, a_rms, a_nan);
@@ -972,29 +1026,58 @@ int main(int argc, char **argv) {
     double dit_s = ms_since(t_den0) / 1000.0;
 
     // Release DiT device memory before SolH3DWDHead + AudioVAE
+    // All denoising streams have joined. Each rank owns its graph,
+    // weights and stream and can release them independently.
+    std::vector<std::thread> release_threads;
     for (int r = 0; r < W; ++r) {
-        g_cann.aclrtSetDevice(r);
-        auto &c = rctx[r];
-        if (c.graph) g_cann.aclmdlRIDestroy(c.graph);
-        c.sol.release();
-        for (auto &b : c.blks) b.release();
-        for (void *p : {c.x_loc, c.adaln_loc, c.cos_loc, c.sin_loc, c.act_i8, c.act_sc, c.qkv_d,
-                        c.tx_i8, c.rx_i8, c.q_bnsd, c.k_bnsd, c.v_bnsd, c.o_bnsd, c.otx_i8, c.orx_i8,
-                        c.out_i8, c.out_sc, c.attn_out, c.fc1_d, c.swi_i8, c.swi_sc, c.mlp_out, c.ws})
-            qwen_cann::free_dev_ptr(p);
-        g_cann.aclrtDestroyStream(c.stream);
+        release_threads.emplace_back([&, r] {
+            g_cann.aclrtSetDevice(r);
+            auto &c = rctx[r];
+            if (c.graph) g_cann.aclmdlRIDestroy(c.graph);
+            c.sol.release();
+            for (auto &b : c.blks) b.release();
+            for (void *p : {c.x_loc, c.adaln_loc, c.cos_loc, c.sin_loc, c.act_i8, c.act_sc, c.qkv_d,
+                            c.tx_i8, c.rx_i8, c.q_bnsd, c.k_bnsd, c.v_bnsd, c.o_bnsd, c.otx_i8, c.orx_i8,
+                            c.out_i8, c.out_sc, c.attn_out, c.fc1_d, c.swi_i8, c.swi_sc, c.mlp_out, c.ws})
+                qwen_cann::free_dev_ptr(p);
+            g_cann.aclrtDestroyStream(c.stream);
+        });
     }
+    for (auto &worker : release_threads) worker.join();
 
     // =========================================================================
     // Phase 3: Real-Weight 8L SolH3DWDHead + Real-Weight BigVGAN AudioVAE!
     // =========================================================================
     auto t_dec0 = Clock::now();
-    h3::SolDwdEngine dwd;
-    if (!dwd.load_cpu(st_pi)) return 1;
+    if (!dwd_ready.get()) return 1;
     std::vector<float> dwd_sc(&dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D],
                               &dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + D]);
     std::vector<float> dwd_sh(&dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + D],
                               &dwd_h[static_cast<size_t>(final_vt_idx) * 2 * D + 2 * D]);
+
+    // The audio decoder owns a separate stream. Use the last device
+    // while rank zero prepares the video projections.
+    std::vector<float> wav_l, wav_r;
+    double audio_ms = 0;
+    auto audio_ready = std::async(std::launch::async, [&] {
+        // Unpack audio_rows [2*la, 32] -> [2, 32, la] & decode via real BigVGAN AudioVAE!
+        std::vector<float> a_lat(static_cast<size_t>(2) * 32 * la);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int t = 0; t < la; ++t)
+                for (int c = 0; c < 32; ++c)
+                    a_lat[(ch * 32 + c) * la + t] = audio_rows[(ch * la + t) * 32 + c];
+
+        auto tad0 = Clock::now();
+        h3::AudioVaeEngine avae;
+        if (!avae.load(model_dir + "/audio_vae", W - 1)) {
+            avae.release();
+            return false;
+        }
+        avae.decode(a_lat, la, wav_l, wav_r);
+        audio_ms = ms_since(tad0);
+        avae.release();
+        return true;
+    });
 
     auto tvd0 = Clock::now();
     std::vector<uint8_t> rgb = dwd.decode_from_dit_hidden(video_hidden, dwd_sc, dwd_sh, lf, lh / 2, lw / 2, num_frames, comms);
@@ -1007,21 +1090,22 @@ int main(int argc, char **argv) {
         printf("[Phase 3] Lanczos-3+CAS 2x SR (%dx%d -> %dx%d): %.1f ms\n", width, height, out_w, out_h, ms_since(tsr0));
     }
 
-    // Unpack audio_rows [2*la, 32] -> [2, 32, la] & decode via real BigVGAN AudioVAE!
-    std::vector<float> a_lat(static_cast<size_t>(2) * 32 * la);
-    for (int ch = 0; ch < 2; ++ch)
-        for (int t = 0; t < la; ++t)
-            for (int c = 0; c < 32; ++c)
-                a_lat[(ch * 32 + c) * la + t] = audio_rows[(ch * la + t) * 32 + c];
+    if (!audio_ready.get()) return 1;
 
-    auto tad0 = Clock::now();
-    h3::AudioVaeEngine avae;
-    if (!avae.load(model_dir + "/audio_vae", 0)) return 1;
-    std::vector<float> wav_l, wav_r;
-    avae.decode(a_lat, la, wav_l, wav_r);
-    double audio_ms = ms_since(tad0);
-    avae.release();
+    // Each rank has stopped using its communicator. Release the group
+    // while the CPU prepares the media files.
+    std::vector<std::future<bool>> teardown;
+    for (int r = 0; r < W; ++r) {
+        teardown.emplace_back(std::async(std::launch::async, [&, r] {
+            if (g_cann.aclrtSetDevice(r) != ACL_SUCCESS) return false;
+            return HcclCommDestroy(comms[r]) == HCCL_SUCCESS;
+        }));
+    }
 
+    auto unmap = std::async(std::launch::async, [&] {
+        blocks_cpu.clear();
+        cache.release();
+    });
     double rms = 0; int nans = 0;
     for (size_t i = 0; i < wav_l.size(); ++i) {
         if (!std::isfinite(wav_l[i]) || !std::isfinite(wav_r[i])) ++nans;
@@ -1045,15 +1129,24 @@ int main(int argc, char **argv) {
     std::string png_path = out_dir + "/storyboard.png";
     std::string f0_path  = out_dir + "/frame0.png";
     std::string fm_path  = out_dir + "/frame_mid.png";
-    h3::write_wav_stereo_pcm16(wav_path, wav_l.data(), wav_r.data(), wav_l.size(), 32000);
-    bool png_ok = h3::write_png_and_storyboard(rgb, num_frames, out_h, out_w, wav_path, mp4_path, png_path, f0_path, fm_path);
+    if (!h3::write_wav_stereo_pcm16(wav_path, wav_l.data(), wav_r.data(), wav_l.size(), 32000)) {
+        std::fprintf(stderr, "Failed to write %s\n", wav_path.c_str());
+        return 1;
+    }
+    bool output_ok = h3::write_png_and_storyboard(rgb, num_frames, out_h, out_w, wav_path, mp4_path, png_path, f0_path, fm_path);
 
-    printf("[Phase 3] SolH3DWDHead=%.1f ms | AudioVAE=%.1f ms (rms=%.4f nans=%d) | PNG+Storyboard=%s\n",
-           dwd_ms, audio_ms, rms, nans, png_ok ? "OK" : "FAIL");
-    printf("=== DONE! DiT(%d-step)=%.2fs | Decode=%.2fs | Out: %s + %s + %s ===\n",
+    printf("[Phase 3] SolH3DWDHead=%.1f ms | AudioVAE=%.1f ms (rms=%.4f nans=%d) | Output=%s\n",
+           dwd_ms, audio_ms, rms, nans, output_ok ? "OK" : "FAIL");
+    if (output_ok) printf("=== DONE! DiT(%d-step)=%.2fs | Decode=%.2fs | Out: %s + %s + %s ===\n",
            steps, dit_s, ms_since(t_dec0) / 1000.0, png_path.c_str(), f0_path.c_str(), wav_path.c_str());
 
-    for (int r = 0; r < W; ++r) HcclCommDestroy(comms[r]);
+    for (auto &rank : teardown) {
+        if (!rank.get()) {
+            fprintf(stderr, "[H3] Failed to destroy HCCL communicator\n");
+            output_ok = false;
+        }
+    }
+    unmap.get();
     aclFinalize();
-    return 0;
+    return output_ok ? 0 : 1;
 }

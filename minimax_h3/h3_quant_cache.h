@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,6 +47,18 @@ public:
         mapping_ = MAP_FAILED;
     }
 
+    // The uploader eventually touches every matrix on every cold load.
+    // Issue bounded hints while the device group and text encoder start.
+    void prefetch() const {
+#ifdef MADV_WILLNEED
+        if (mapping_ == MAP_FAILED) return;
+        constexpr size_t window = 2u << 20;
+        auto *p = static_cast<uint8_t *>(mapping_);
+        for (size_t offset = 0; offset < size_; offset += window)
+            if (madvise(p + offset, std::min(window, size_ - offset), MADV_WILLNEED) != 0) break;
+#endif
+    }
+
     bool load(const std::string &path, std::vector<BlockCPUQuant> &blocks,
               int D, int hidden, int HD, int FFN) {
         // Parse into temporary storage. A short file must not leave the
@@ -86,25 +100,95 @@ public:
     // Publish complete files by rename. Truncating a file mapped by
     // another inference process would invalidate that reader's pages.
     static bool save(const std::string &path, const std::vector<BlockCPUQuant> &blocks) {
+        struct Slice {
+            const void *data;
+            size_t offset;
+            size_t bytes;
+        };
+        std::vector<Slice> plan{{&magic, 0, sizeof(magic)}};
+        size_t length = sizeof(magic);
+        auto append = [&](const auto &v) {
+            if (!v.size()) return;
+            const size_t n = v.size() * sizeof(*v.data());
+            plan.push_back({v.data(), length, n});
+            length += n;
+        };
+        for (const auto &b : blocks) {
+            append(b.norm1); append(b.norm2); append(b.qn); append(b.kn);
+            append(b.qkv_i8); append(b.qkv_sc); append(b.out_i8); append(b.out_sc);
+            append(b.fc1_i8); append(b.fc1_sc); append(b.fc2_i8); append(b.fc2_sc);
+        }
+
         std::string temp = path + ".XXXXXX";
         const int fd = mkstemp(temp.data());
         if (fd < 0) return false;
-        FILE *file = fdopen(fd, "wb");
-        if (!file) {
-            close(fd);
-            unlink(temp.c_str());
-            return false;
+        bool written = false;
+#if defined(__linux__) && defined(O_DIRECT)
+        // The usual H3 file is 18 GiB. Stage aligned chunks and write
+        // disjoint offsets so NVMe can drain more than one request at once.
+        // Skip the page cache for this one-time write. Keep the legacy
+        // format, including its 8-byte header and unaligned file length.
+        constexpr size_t chunk = 8u << 20;
+        constexpr size_t align = 4096;
+        const size_t rounded = (length + align - 1) & ~(align - 1);
+        const int flags = fcntl(fd, F_GETFL);
+        if (length >= 8 * chunk && flags >= 0 &&
+            fcntl(fd, F_SETFL, flags | O_DIRECT) == 0) {
+            if (posix_fallocate(fd, 0, static_cast<off_t>(rounded)) == 0) {
+                int errors = 0;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(8) reduction(+:errors)
+#endif
+                {
+                    void *mem = nullptr;
+                    if (posix_memalign(&mem, align, chunk) != 0) ++errors;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                    for (size_t off = 0; off < rounded; off += chunk) {
+                        if (!mem) continue;
+                        const size_t n = std::min(chunk, rounded - off);
+                        auto *dst = static_cast<uint8_t *>(mem);
+                        for (const auto &p : plan) {
+                            if (p.offset >= off + n) break;
+                            if (p.offset + p.bytes <= off) continue;
+                            const auto *src = static_cast<const uint8_t *>(p.data);
+                            const size_t first = std::max(p.offset, off);
+                            const size_t end = std::min(p.offset + p.bytes, off + n);
+                            std::memcpy(dst + (first - off), src + (first - p.offset), end - first);
+                        }
+                        if (off + n > length)
+                            std::memset(dst + (length - off), 0, off + n - length);
+                        if (pwrite(fd, mem, n, off) != static_cast<ssize_t>(n)) ++errors;
+                    }
+                    std::free(mem);
+                }
+                written = errors == 0 && ftruncate(fd, static_cast<off_t>(length)) == 0;
+            }
+            // Short or unsupported direct writes leave only our private
+            // file. Reset it before a normal buffered retry at offset zero.
+            if (!written && (fcntl(fd, F_SETFL, flags) != 0 || ftruncate(fd, 0) != 0)) {
+                close(fd);
+                unlink(temp.c_str());
+                return false;
+            }
         }
-        bool ok = std::fwrite(&magic, sizeof(magic), 1, file) == 1;
-        auto wr = [&](const auto &v) {
-            if (ok) ok = std::fwrite(v.data(), sizeof(*v.data()), v.size(), file) == v.size();
-        };
-        for (const auto &b : blocks) {
-            wr(b.norm1); wr(b.norm2); wr(b.qn); wr(b.kn);
-            wr(b.qkv_i8); wr(b.qkv_sc); wr(b.out_i8); wr(b.out_sc);
-            wr(b.fc1_i8); wr(b.fc1_sc); wr(b.fc2_i8); wr(b.fc2_sc);
+#endif
+        if (!written) {
+            // pwrite leaves the descriptor's sequential offset at zero.
+            written = true;
+            for (const auto &part : plan) {
+                auto *src = static_cast<const uint8_t *>(part.data);
+                for (size_t done = 0; done < part.bytes;) {
+                    ssize_t n = write(fd, src + done, part.bytes - done);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) { written = false; break; }
+                    done += static_cast<size_t>(n);
+                }
+                if (!written) break;
+            }
         }
-        if (std::fclose(file) == 0 && ok && std::rename(temp.c_str(), path.c_str()) == 0) return true;
+        if (close(fd) == 0 && written && std::rename(temp.c_str(), path.c_str()) == 0) return true;
         unlink(temp.c_str());
         return false;
     }

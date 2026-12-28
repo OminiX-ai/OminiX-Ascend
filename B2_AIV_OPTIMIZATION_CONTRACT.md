@@ -54,6 +54,8 @@ All 2,960 rank-level DeepSeek FP8 to BF16 uploads matched 49,090,134,016 bytes. 
 
 The DP2 GLM 64-layer fixture agreed with a synchronized control on 425/425 calls after the shared reduction moved before the routed gather. The old order diverged on 130 calls with 17 changed IDs. A synthetic burst of collectives still showed differences in both orders.
 
+Fifteen MiniMax H3 invocations matched all 75 media files. Both new 19,280,870,408-byte quantization caches and six text embeddings matched their reference. Complete process time fell from 307.84 to 37.31 s in the single fresh pair, from 148.03 to 24.86 s with the quantized cache and from 27.09 to 18.27 s with both caches at 768 × 448.
+
 ## 4. Architecture target
 
 ```text
@@ -111,7 +113,7 @@ The DP2 GLM 64-layer fixture agreed with a synchronized control on 425/425 calls
    - [x] Check Mistral single-token projection views, sparse cache gather and causal scaling on B2, then repeat eager and captured replay checks.
    - [x] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
    - [x] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
-   - [ ] Profile H3 output preparation, decode and file writing on B2.
+   - [x] Profile H3 output preparation, decode and file writing on B2.
    - [x] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
    - [x] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
    - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
@@ -129,6 +131,7 @@ The DP2 GLM 64-layer fixture agreed with a synchronized control on 425/425 calls
    - [ ] Repeat the HTTP comparison with per-request stream digests.
    - [ ] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
    - [ ] Repeat the isolated collective checks with the built-in AIV choice removed and compare the 64-layer DP2 runs.
+   - [ ] Check the combined 910B2 media ELFs and the new H3 text, weight, mask and output kernels.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -247,6 +250,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Reorder the GLM shared expert reduction on the throughput path. Across equal and unequal shapes the median paired ratio to the original order was 1.002×. Explicit synchronization cost 26% and 52% more time than the reordered variant. Keep the stress test limitations separate from the model results.
 
+- 2026-12-28. Use device-side H3 text and weight conversion, overlap independent reads and writes and co-schedule audio and video decoding. Larger cached jobs took 37.50 and 24.87 seconds in the two builds. The audio leg alone was slower. Complete decode and output improved in every tested group.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -288,6 +293,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/glm54-draft.md` links the teacher-forced probe, per-region totals and matched-length comparison on both expert scale types.
 - `deepseek-v41-ascend/kernels/fp8_bf16.h` performs BF16 conversion. `docs/benchmarks/910b/910b2/fp8_projections.md` links both the rank samples and paired maxima.
 - `glm53-ascend/src/model.rs` sequences the expert reductions and TP gather. `docs/benchmarks/910b/910b2/glm-engine.md` links deterministic order, sender and receiver checks and the standalone burst test.
+- `minimax_h3/h3_device_quant.h`, `h3_dit_upload.h`, `h3_text_encoder.h` and the decoder runtime implement H3 staging and computation. `docs/benchmarks/910b/910b2/h3.md` records the full comparison and host checks.
 
 ## 11. Session boot checklist
 

@@ -60,4 +60,8 @@ if [[ $group != speech ]]; then
     compare vae "$base"
     compare h3_decoder "$base"
     compare h3_sol "$base"
+    for step in pixels mask text quant; do
+        python3 -u "$here/compare_h3_${step}_aiv.py" "$work/minimax_h3/h3_dec_kernels.elf" \
+            --device "$device" --trials "$trials" | tee "$out/h3_${step}.csv"
+    done
 fi

@@ -17,6 +17,10 @@
 #include "h3_cpu_weights.h"
 
 #include <algorithm>
+#include <future>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -115,80 +119,88 @@ public:
         const int S_local = (((N_tot + W - 1) / W + 63) / 64) * 64;
         const int N_pad = S_local * W;
 
-        // Large host tensors are filled completely by their producers.
-        // Avoid a serial zero pass over several GiB before the parallel work.
+        auto check = [](bool ok) {
+            if (!ok) {
+                std::fprintf(stderr, "H3 decoder device operation failed\n");
+                std::exit(1);
+            }
+        };
         auto copy = [](void *dst, const void *src, size_t bytes, aclrtMemcpyKind kind) {
             if (g_cann.aclrtMemcpy(dst, bytes, src, bytes, kind) != ACL_SUCCESS) {
                 std::fprintf(stderr, "H3 decoder transfer failed (%zu bytes)\n", bytes);
                 std::exit(1);
             }
         };
-        // 1. MiniMaxH3DWDAdaLayerNormOut: LayerNorm(no affine, eps=1e-5) * (1 + scale) + shift
-        const size_t feat_size = static_cast<size_t>(N_patch) * 5376;
-        std::unique_ptr<uint16_t[]> feat_h(new uint16_t[feat_size]);
-        #pragma omp parallel for schedule(static)
-        for (int r = 0; r < N_patch; ++r) {
-            const float *src = &x_vid[static_cast<size_t>(r) * 5376];
-            double sum = 0.0;
-            for (int d = 0; d < 5376; ++d) sum += src[d];
-            double mean = sum / 5376.0;
-            double var = 0.0;
-            for (int d = 0; d < 5376; ++d) { double v = src[d] - mean; var += v * v; }
-            float inv = static_cast<float>(1.0 / std::sqrt(var / 5376.0 + SOL_NORM_EPS));
-            uint16_t *dst = &feat_h[static_cast<size_t>(r) * 5376];
-            for (int d = 0; d < 5376; ++d) {
-                float y = (static_cast<float>(src[d] - mean) * inv) * (1.0f + dwd_scale[d]) + dwd_shift[d];
-                dst[d] = f32_to_f16(y);
-            }
-        }
-
-        // 2. feature_expand on NPU 0 (FP16 Cube GEMM: [N_patch, 5376] x [5376, 8192] + bias -> ~5 ms!)
+        // Skip the serial zero pass. The projection writes all spatial rows.
         std::unique_ptr<uint16_t[]> xg_h(new uint16_t[static_cast<size_t>(N_pad) * D]);
-        // The register, class and padding rows do not all have explicit writers.
-        std::fill_n(xg_h.get() + static_cast<size_t>(N) * D, static_cast<size_t>(N_pad - N) * D, 0);
-        {
-            g_cann.aclrtSetDevice(0);
-            aclrtStream s0 = nullptr; g_cann.aclrtCreateStream(&s0);
-            void *ws0 = nullptr; size_t ws0_cap = 0;
-            qwen_cann::ensure_workspace(ws0, ws0_cap, 256ULL * 1024 * 1024);
-
-            void *in_d, *w_d, *b_d, *out_d;
-            upload_dev(in_d, feat_h.get(), feat_size * 2);
-            feat_h.reset();
-            build_f16_kn(fe_w_.data(), 8192, 5376, w_d);
-            upload_f16_vec(b_d, fe_b_);
-            alloc_dev(out_d, static_cast<size_t>(N_patch) * 8192 * 2);
-            run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, out_d, N_patch, 5376, 8192);
-            g_cann.aclrtSynchronizeStream(s0);
-
-            const size_t expanded = static_cast<size_t>(N_patch) * 8192;
-            std::unique_ptr<uint16_t[]> exp_h(new uint16_t[expanded]);
-            copy(exp_h.get(), out_d, expanded * 2, ACL_MEMCPY_DEVICE_TO_HOST);
-            for (void *p : {in_d, w_d, b_d, out_d, ws0}) qwen_cann::free_dev_ptr(p);
-            g_cann.aclrtDestroyStream(s0);
-
-            // Spatial 2x2 unpack: [t, ph, pw, 2, 2, 2048] -> [t, ph*2, pw*2, 2048]
+        // Input expansion and rank preparation use separate streams and
+        // disjoint storage. Each rank waits before reading its host slice.
+        auto inputs = std::async(std::launch::async, [&] {
+            // 1. MiniMaxH3DWDAdaLayerNormOut: LayerNorm(no affine, eps=1e-5) * (1 + scale) + shift
+            const size_t feat_size = static_cast<size_t>(N_patch) * 5376;
+            std::unique_ptr<uint16_t[]> feat_h(new uint16_t[feat_size]);
             #pragma omp parallel for schedule(static)
-            for (int y = 0; y < t_lat * patch_h; ++y) {
-                for (int x = 0; x < patch_w; ++x) {
-                    const size_t patch = (static_cast<size_t>(y) * patch_w + x) * 4;
-                    const size_t top = (static_cast<size_t>(y) * w_lat + x) * 2;
-                    std::memcpy(&xg_h[top * D], &exp_h[patch * D], 2 * D * sizeof(uint16_t));
-                    std::memcpy(&xg_h[(top + w_lat) * D], &exp_h[(patch + 2) * D], 2 * D * sizeof(uint16_t));
+            for (int r = 0; r < N_patch; ++r) {
+                const float *src = &x_vid[static_cast<size_t>(r) * 5376];
+                double sum = 0.0;
+                for (int d = 0; d < 5376; ++d) sum += src[d];
+                double mean = sum / 5376.0;
+                double var = 0.0;
+                for (int d = 0; d < 5376; ++d) { double v = src[d] - mean; var += v * v; }
+                float inv = static_cast<float>(1.0 / std::sqrt(var / 5376.0 + SOL_NORM_EPS));
+                uint16_t *dst = &feat_h[static_cast<size_t>(r) * 5376];
+                for (int d = 0; d < 5376; ++d) {
+                    float y = (static_cast<float>(src[d] - mean) * inv) * (1.0f + dwd_scale[d]) + dwd_shift[d];
+                    dst[d] = f32_to_f16(y);
                 }
             }
-            // Append nb * 5 global tokens (4 register_tokens + 1 zero cls)
-            for (int b = 0; b < nb; ++b) {
-                for (int gi = 0; gi < 4; ++gi) {
-                    size_t dst_tok = static_cast<size_t>(N + b * SOL_GLOBAL_S + gi);
-                    for (int d = 0; d < D; ++d) xg_h[dst_tok * D + d] = f32_to_f16(reg_tok_[gi * D + d]);
+
+            // 2. feature_expand on NPU 0 (FP16 Cube GEMM: [N_patch, 5376] x [5376, 8192] + bias -> ~5 ms!)
+            // The register, class and padding rows do not all have explicit writers.
+            std::fill_n(xg_h.get() + static_cast<size_t>(N) * D, static_cast<size_t>(N_pad - N) * D, 0);
+            {
+                check(g_cann.aclrtSetDevice(0) == ACL_SUCCESS);
+                aclrtStream s0 = nullptr;
+                check(g_cann.aclrtCreateStream(&s0) == ACL_SUCCESS);
+                void *ws0 = nullptr; size_t ws0_cap = 0;
+                check(qwen_cann::ensure_workspace(ws0, ws0_cap, 256ULL * 1024 * 1024));
+
+                void *in_d, *w_d, *b_d, *out_d;
+                upload_dev(in_d, feat_h.get(), feat_size * 2);
+                feat_h.reset();
+                build_f16_kn(fe_w_.data(), 8192, 5376, w_d);
+                upload_f16_vec(b_d, fe_b_);
+                alloc_dev(out_d, static_cast<size_t>(N_patch) * 8192 * 2);
+                run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, out_d, N_patch, 5376, 8192);
+                check(g_cann.aclrtSynchronizeStream(s0) == ACL_SUCCESS);
+
+                const size_t expanded = static_cast<size_t>(N_patch) * 8192;
+                std::unique_ptr<uint16_t[]> exp_h(new uint16_t[expanded]);
+                copy(exp_h.get(), out_d, expanded * 2, ACL_MEMCPY_DEVICE_TO_HOST);
+                for (void *p : {in_d, w_d, b_d, out_d, ws0}) qwen_cann::free_dev_ptr(p);
+                check(g_cann.aclrtDestroyStream(s0) == ACL_SUCCESS);
+
+                // Spatial 2x2 unpack: [t, ph, pw, 2, 2, 2048] -> [t, ph*2, pw*2, 2048]
+                #pragma omp parallel for schedule(static)
+                for (int y = 0; y < t_lat * patch_h; ++y) {
+                    for (int x = 0; x < patch_w; ++x) {
+                        const size_t patch = (static_cast<size_t>(y) * patch_w + x) * 4;
+                        const size_t top = (static_cast<size_t>(y) * w_lat + x) * 2;
+                        std::memcpy(&xg_h[top * D], &exp_h[patch * D], 2 * D * sizeof(uint16_t));
+                        std::memcpy(&xg_h[(top + w_lat) * D], &exp_h[(patch + 2) * D], 2 * D * sizeof(uint16_t));
+                    }
+                }
+                // Append nb * 5 global tokens (4 register_tokens + 1 zero cls)
+                for (int b = 0; b < nb; ++b) {
+                    for (int gi = 0; gi < 4; ++gi) {
+                        size_t dst_tok = static_cast<size_t>(N + b * SOL_GLOBAL_S + gi);
+                        for (int d = 0; d < D; ++d) xg_h[dst_tok * D + d] = f32_to_f16(reg_tok_[gi * D + d]);
+                    }
                 }
             }
-        }
+        }).share();
 
-        // 3. CANN 9.3 FIAv2 requires [B, 1, Sq, Sk] BOOL mask (0 plog errors!)
-        const bool mask_bcast_ok = false;
-
+        // CANN 9.3 FIAv2 requires a [B, 1, Sq, Sk] boolean mask.
         SolGeometryCPU ge_cpu = SolGeometryCPU::build(t_lat, h_lat, w_lat, false);
         SolGeometryCPU go_cpu = SolGeometryCPU::build(t_lat, h_lat, w_lat, true);
 
@@ -196,17 +208,19 @@ public:
         std::vector<std::thread> ths;
         for (int r = 0; r < W; ++r) {
             ths.emplace_back([&, r]() {
-                g_cann.aclrtSetDevice(r);
-                aclrtStream stream = nullptr; g_cann.aclrtCreateStream(&stream);
+                check(g_cann.aclrtSetDevice(r) == ACL_SUCCESS);
+                aclrtStream stream = nullptr;
+                check(g_cann.aclrtCreateStream(&stream) == ACL_SUCCESS);
                 void *ws = nullptr; size_t ws_cap = 0;
-                qwen_cann::ensure_workspace(ws, ws_cap, 512ULL * 1024 * 1024);
-                auto &aiv = H3AivRuntime::for_device(r); aiv.ensure_loaded(r);
-                auto &dec = H3DecRuntime::for_device(r); dec.ensure_loaded(r);
+                check(qwen_cann::ensure_workspace(ws, ws_cap, 512ULL * 1024 * 1024));
+                auto &aiv = H3AivRuntime::for_device(r); check(aiv.ensure_loaded(r));
+                auto &dec = H3DecRuntime::for_device(r); check(dec.ensure_loaded(r));
 
                 auto upload_geom = [&](const SolGeometryCPU &g) {
                     struct GDev {
                         int n_win, g_stride, w_len, wk_len, mask_sq_g, mask_sq_w;
                         void *cos, *sin, *gq, *gk, *gm, *wq, *wk, *wm, *wo;
+                        void *global_keys, *window_keys;
                     } gd{};
                     gd.n_win = g.n_win; gd.g_stride = g.g_stride; gd.w_len = g.w_len; gd.wk_len = g.wk_len;
                     upload_dev(gd.cos, g.cos_arr.data(), g.cos_arr.size() * 4);
@@ -219,24 +233,25 @@ public:
                     upload_dev(gd.wq, g.w_q_rows.data(), g.w_q_rows.size() * 4);
                     upload_dev(gd.wk, g.w_k_rows.data(), g.w_k_rows.size() * 4);
                     upload_dev(gd.wo, g.w_out_rows.data(), g.w_out_rows.size() * 4);
-                    if (mask_bcast_ok) {
-                        gd.mask_sq_g = 1; gd.mask_sq_w = 1;
-                        upload_dev(gd.gm, g.g_k_mask.data(), g.g_k_mask.size());
-                        upload_dev(gd.wm, g.w_k_mask.data(), g.w_k_mask.size());
-                    } else {
-                        gd.mask_sq_g = SOL_GLOBAL_S; gd.mask_sq_w = g.w_len;
-                        std::vector<uint8_t> gm_e(static_cast<size_t>(nb) * SOL_GLOBAL_S * g.g_stride);
-                        for (int b = 0; b < nb; ++b)
-                            for (int sq = 0; sq < SOL_GLOBAL_S; ++sq)
-                                std::memcpy(&gm_e[(b * SOL_GLOBAL_S + sq) * g.g_stride], &g.g_k_mask[b * g.g_stride], g.g_stride);
-                        upload_dev(gd.gm, gm_e.data(), gm_e.size());
-                        std::vector<uint8_t> wm_e(static_cast<size_t>(g.n_win) * g.w_len * g.wk_len);
-                        for (int wi = 0; wi < g.n_win; ++wi)
-                            for (int sq = 0; sq < g.w_len; ++sq)
-                                std::memcpy(&wm_e[(static_cast<size_t>(wi) * g.w_len + sq) * g.wk_len],
-                                            &g.w_k_mask[static_cast<size_t>(wi) * g.wk_len], g.wk_len);
-                        upload_dev(gd.wm, wm_e.data(), wm_e.size());
-                    }
+                    // The CPU mask has one row per window. Upload it once.
+                    // FIAv2 consumes the expansion later on the same stream.
+                    auto expand = [&](void *&keys, void *&out, const std::vector<uint8_t> &mask,
+                                      int batches, int repeats, int width) {
+                        if (static_cast<size_t>(batches) * width != mask.size()) {
+                            std::fprintf(stderr, "H3 mask shape mismatch\n");
+                            std::exit(1);
+                        }
+                        upload_dev(keys, mask.data(), mask.size());
+                        alloc_dev(out, mask.size() * repeats);
+                        if (!dec.launch_dwd_expand_mask(stream, keys, out, batches, repeats, width)) {
+                            std::fprintf(stderr, "H3 mask expansion failed on rank %d\n", r);
+                            std::exit(1);
+                        }
+                    };
+                    gd.mask_sq_g = SOL_GLOBAL_S;
+                    gd.mask_sq_w = g.w_len;
+                    expand(gd.global_keys, gd.gm, g.g_k_mask, nb, gd.mask_sq_g, g.g_stride);
+                    expand(gd.window_keys, gd.wm, g.w_k_mask, g.n_win, gd.mask_sq_w, g.wk_len);
                     return gd;
                 };
                 auto ge = upload_geom(ge_cpu), go = upload_geom(go_cpu);
@@ -283,7 +298,7 @@ public:
 
                 const int max_win = std::max(ge.n_win, go.n_win);
                 const int max_gs  = std::max(ge.g_stride, go.g_stride);
-                const int win_chunk = mask_bcast_ok ? max_win : 32;
+                constexpr int win_chunk = 32;
 
                 void *xg_loc, *ql_i8, *ql_sc, *qf_i8, *qf_sc, *qkv_d, *q_d, *k_d, *v_d;
                 void *qg_d, *kg_d, *vg_d, *og_d, *qw_d, *kw_d, *vw_d, *ow_d;
@@ -314,6 +329,7 @@ public:
                 alloc_dev(mlp_part, static_cast<size_t>(N_pad) * D * 2);
                 alloc_dev(mlp_loc, static_cast<size_t>(S_local) * D * 2);
                 // Each rank exclusively owns its padded row range on the host.
+                inputs.get();
                 uint16_t *local = xg_h.get() + static_cast<size_t>(r) * S_local * D;
                 copy(xg_loc, local, static_cast<size_t>(S_local) * D * 2, ACL_MEMCPY_HOST_TO_DEVICE);
 
@@ -388,13 +404,13 @@ public:
                     qwen_cann::destroy_tensor(b.w1bt); qwen_cann::destroy_tensor(b.w2bt);
                     b.qkv.release(); b.out.release(); b.w1.release();
                 }
-                for (void *p : {ge.cos, ge.sin, ge.gq, ge.gk, ge.gm, ge.wq, ge.wk, ge.wm, ge.wo,
-                                go.cos, go.sin, go.gq, go.gk, go.gm, go.wq, go.wk, go.wm, go.wo,
+                for (void *p : {ge.cos, ge.sin, ge.gq, ge.gk, ge.gm, ge.wq, ge.wk, ge.wm, ge.wo, ge.global_keys, ge.window_keys,
+                                go.cos, go.sin, go.gq, go.gk, go.gm, go.wq, go.wk, go.wm, go.wo, go.global_keys, go.window_keys,
                                 xg_loc, ql_i8, ql_sc, qf_i8, qf_sc, qkv_d, q_d, k_d, v_d,
                                 qg_d, kg_d, vg_d, og_d, qw_d, kw_d, vw_d, ow_d,
                                 o_i8, o_sc, o_part, attn_loc, fc1_d, swi_f16, mlp_part, mlp_loc, ws})
                     qwen_cann::free_dev_ptr(p);
-                g_cann.aclrtDestroyStream(stream);
+                check(g_cann.aclrtDestroyStream(stream) == ACL_SUCCESS);
             });
         }
         for (auto &th : ths) th.join();
@@ -428,84 +444,96 @@ public:
         ln_rows(rest_t, xr_h);
 
         xg_h.reset();
-        const size_t ff_size = first_t.size() * hw * 768;
-        const size_t rr_size = rest_t.size() * hw * 3072;
-        std::unique_ptr<uint16_t[]> ff_out_h(new uint16_t[ff_size]), rr_out_h(new uint16_t[rr_size]);
-        {
-            g_cann.aclrtSetDevice(0);
-            aclrtStream s0 = nullptr; g_cann.aclrtCreateStream(&s0);
-            void *ws0 = nullptr; size_t ws0_cap = 0;
-            qwen_cann::ensure_workspace(ws0, ws0_cap, 256ULL * 1024 * 1024);
-
-            if (!first_t.empty()) {
-                int64_t M = static_cast<int64_t>(first_t.size()) * hw;
-                void *in_d, *w_d, *b_d, *o_d;
-                upload_dev(in_d, xf_h, static_cast<size_t>(M) * D * 2);
-                build_f16_kn(ff_proj_w_.data(), 768, D, w_d);
-                upload_f16_vec(b_d, ff_proj_b_);
-                alloc_dev(o_d, static_cast<size_t>(M) * 768 * 2);
-                run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, o_d, M, D, 768);
-                g_cann.aclrtSynchronizeStream(s0);
-                copy(ff_out_h.get(), o_d, ff_size * 2, ACL_MEMCPY_DEVICE_TO_HOST);
-                for (void *p : {in_d, w_d, b_d, o_d}) qwen_cann::free_dev_ptr(p);
-            }
-            if (!rest_t.empty()) {
-                int64_t M = static_cast<int64_t>(rest_t.size()) * hw;
-                void *in_d, *w_d, *b_d, *o_d;
-                upload_dev(in_d, xr_h, static_cast<size_t>(M) * D * 2);
-                build_f16_kn(proj_w_.data(), 3072, D, w_d);
-                upload_f16_vec(b_d, proj_b_);
-                alloc_dev(o_d, static_cast<size_t>(M) * 3072 * 2);
-                run_mm_f16_bias(s0, ws0, ws0_cap, in_d, w_d, b_d, o_d, M, D, 3072);
-                g_cann.aclrtSynchronizeStream(s0);
-                copy(rr_out_h.get(), o_d, rr_size * 2, ACL_MEMCPY_DEVICE_TO_HOST);
-                for (void *p : {in_d, w_d, b_d, o_d}) qwen_cann::free_dev_ptr(p);
-            }
-            qwen_cann::free_dev_ptr(ws0);
-            g_cann.aclrtDestroyStream(s0);
-        }
-
-        norm.reset();
-        // Unpatchify + RGB affine decode: clip(raw * half_std + half_bias, 0, 1) * 255
+        // Convert on the projection device before downloading. Integer RGB
+        // values through 255 are exactly representable as half. The signed
+        // lookup index is also exact for every one of the 65,536 FP16 codes.
         const int H_px = h_lat * 16, W_px = w_lat * 16;
-        // Each FP16 code maps to one byte per channel. Keep the original
-        // FP32 multiply-add and rounding when constructing the lookup table.
+        auto storage = std::async(std::launch::async, [=] {
+            return std::vector<uint8_t>(static_cast<size_t>(num_frames) * H_px * W_px * 3);
+        });
         const float half_std[3]  = {0.229f, 0.224f, 0.225f};
         const float half_bias[3] = {0.485f, 0.456f, 0.406f};
-        std::vector<uint8_t> lut(3 * 65536);
+        std::vector<uint16_t> lut(3 * 65536);
         for (int i = 0; i < 65536; ++i) {
             const float v = f16_to_f32(static_cast<uint16_t>(i));
             for (int c = 0; c < 3; ++c) {
                 float y = std::max(0.0f, std::min(1.0f, v * half_std[c] + half_bias[c]));
-                lut[c * 65536 + i] = static_cast<uint8_t>(std::lrintf(y * 255.0f));
+                const auto byte = static_cast<uint8_t>(std::lrintf(y * 255.0f));
+                lut[c * 65536 + (i ^ 0x8000)] = f32_to_f16(static_cast<float>(byte));
             }
         }
-        std::vector<uint8_t> rgb(static_cast<size_t>(num_frames) * H_px * W_px * 3, 0);
+        const size_t ff_size = first_t.size() * hw * 768;
+        const size_t rr_size = rest_t.size() * hw * 3072;
+        std::unique_ptr<uint8_t[]> ff_out_h(new uint8_t[ff_size]), rr_out_h(new uint8_t[rr_size]);
+        {
+            check(g_cann.aclrtSetDevice(0) == ACL_SUCCESS);
+            auto &dec = H3DecRuntime::for_device(0);
+            check(dec.ensure_loaded(0));
+            aclrtStream s0 = nullptr;
+            check(g_cann.aclrtCreateStream(&s0) == ACL_SUCCESS);
+            void *ws = nullptr, *table = nullptr;
+            size_t ws_cap = 0;
+            check(qwen_cann::ensure_workspace(ws, ws_cap, 256ULL * 1024 * 1024));
+            upload_dev(table, lut.data(), lut.size() * sizeof(uint16_t));
+            auto project = [&](const uint16_t *in, uint8_t *out, const std::vector<float> &weight,
+                               const std::vector<float> &bias, int rows, int frames) {
+                if (!rows) return;
+                const int width = frames * 768;
+                const size_t bytes = static_cast<size_t>(rows) * width;
+                void *x, *w, *b, *o, *pixels;
+                upload_dev(x, in, static_cast<size_t>(rows) * D * sizeof(uint16_t));
+                build_f16_kn(weight.data(), width, D, w);
+                upload_f16_vec(b, bias);
+                alloc_dev(o, bytes * sizeof(uint16_t));
+                alloc_dev(pixels, bytes);
+                run_mm_f16_bias(s0, ws, ws_cap, x, w, b, o, rows, D, width);
+                check(dec.launch_dwd_pixels(s0, o, table, pixels, rows, frames));
+                check(g_cann.aclrtSynchronizeStream(s0) == ACL_SUCCESS);
+                copy(out, pixels, bytes, ACL_MEMCPY_DEVICE_TO_HOST);
+                for (void *p : {x, w, b, o, pixels}) qwen_cann::free_dev_ptr(p);
+            };
+            project(xf_h, ff_out_h.get(), ff_proj_w_, ff_proj_b_, first_t.size() * hw, 1);
+            project(xr_h, rr_out_h.get(), proj_w_, proj_b_, rest_t.size() * hw, 4);
+            for (void *p : {ws, table}) qwen_cann::free_dev_ptr(p);
+            check(g_cann.aclrtDestroyStream(s0) == ACL_SUCCESS);
+        }
+        norm.reset();
 
-        int f_out = 0, fi = 0, ri = 0;
-        for (int ti = 0; ti < t_lat && f_out < num_frames; ++ti) {
-            bool is_first = (ti % SOL_BLOCK == 0);
-            int nf_blk = is_first ? 1 : 4;
-            const uint16_t *src_blk = is_first
-                ? &ff_out_h[static_cast<size_t>(fi++) * hw * 768]
-                : &rr_out_h[static_cast<size_t>(ri++) * hw * 3072];
-            int stride_tok = is_first ? 768 : 3072; // [3, nf_blk, 16, 16]
-            for (int dt = 0; dt < nf_blk && f_out < num_frames; ++dt, ++f_out) {
-                uint8_t *frame_dst = &rgb[static_cast<size_t>(f_out) * H_px * W_px * 3];
-                #pragma omp parallel for schedule(static)
-                for (int hy = 0; hy < h_lat; ++hy) {
-                    for (int wx = 0; wx < w_lat; ++wx) {
-                        const uint16_t *tok = src_blk + (static_cast<size_t>(hy) * w_lat + wx) * stride_tok;
-                        for (int py = 0; py < 16; ++py) {
-                            uint8_t *row_p = frame_dst + (static_cast<size_t>(hy * 16 + py) * W_px + wx * 16) * 3;
-                            for (int px = 0; px < 16; ++px) {
-                                for (int c = 0; c < 3; ++c) {
-                                    const uint16_t v = tok[((c * nf_blk + dt) * 16 + py) * 16 + px];
-                                    row_p[px * 3 + c] = lut[c * 65536 + v];
-                                }
-                            }
-                        }
-                    }
+        struct Frame {
+            const uint8_t *base;
+            int channel_stride;
+        };
+        std::vector<Frame> frames;
+        size_t fi = 0, ri = 0;
+        for (int ti = 0; ti < t_lat; ++ti) {
+            const bool first = ti % SOL_BLOCK == 0;
+            const int n = first ? 1 : 4;
+            const uint8_t *src = first ? ff_out_h.get() + fi++ * hw * 768
+                                       : rr_out_h.get() + ri++ * hw * 3072;
+            for (int dt = 0; dt < n && frames.size() < static_cast<size_t>(num_frames); ++dt)
+                frames.push_back({src + dt * 256, n * 256});
+        }
+        auto rgb = storage.get();
+        #pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < frames.size() * h_lat; ++i) {
+            const Frame &frame = frames[i / h_lat];
+            const int stride = frame.channel_stride;
+            const uint8_t *in = frame.base + (i % h_lat) * w_lat * 3 * stride;
+            uint8_t *out = rgb.data() + i * 16 * W_px * 3;
+            for (int wx = 0; wx < w_lat; ++wx) {
+                for (int py = 0; py < 16; ++py) {
+                    const uint8_t *src = in + wx * 3 * stride + py * 16;
+                    uint8_t *dst = out + (py * W_px + wx * 16) * 3;
+#if defined(__aarch64__)
+                    uint8x16x3_t triplet;
+                    triplet.val[0] = vld1q_u8(src);
+                    triplet.val[1] = vld1q_u8(src + stride);
+                    triplet.val[2] = vld1q_u8(src + 2 * stride);
+                    vst3q_u8(dst, triplet);
+#else
+                    for (int px = 0; px < 16; ++px)
+                        for (int c = 0; c < 3; ++c) dst[px * 3 + c] = src[c * stride + px];
+#endif
                 }
             }
         }
@@ -525,8 +553,19 @@ private:
         int64_t s[4] = {d0, d1, d2, d3}, st[4] = {d1 * d2 * d3, d2 * d3, d3, 1};
         return g_cann.aclCreateTensor(s, 4, dt, st, 0, ACL_FORMAT_ND, s, 4, p);
     }
-    static void alloc_dev(void *&p, size_t sz) { g_cann.aclrtMalloc(&p, std::max<size_t>(sz, 64), ACL_MEM_MALLOC_HUGE_FIRST); }
-    static void upload_dev(void *&p, const void *h, size_t sz) { alloc_dev(p, sz); g_cann.aclrtMemcpy(p, sz, h, sz, ACL_MEMCPY_HOST_TO_DEVICE); }
+    static void alloc_dev(void *&p, size_t sz) {
+        if (g_cann.aclrtMalloc(&p, std::max<size_t>(sz, 64), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+            std::fprintf(stderr, "H3 decoder allocation failed (%zu bytes)\n", sz);
+            std::exit(1);
+        }
+    }
+    static void upload_dev(void *&p, const void *h, size_t sz) {
+        alloc_dev(p, sz);
+        if (g_cann.aclrtMemcpy(p, sz, h, sz, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+            std::fprintf(stderr, "H3 decoder upload failed (%zu bytes)\n", sz);
+            std::exit(1);
+        }
+    }
     static void upload_f16_vec(void *&p, const std::vector<float> &v) {
         std::vector<uint16_t> h(v.size()); for (size_t i = 0; i < v.size(); ++i) h[i] = f32_to_f16(v[i]);
         upload_dev(p, h.data(), h.size() * 2);
@@ -553,16 +592,20 @@ private:
     static void run_mm_f16_bias(aclrtStream st, void *&ws, size_t &wsc, void *a, void *b, void *bias, void *o, int64_t M, int64_t K, int64_t N) {
         aclTensor *ta = mk2(a, M, K, ACL_FLOAT16), *tb = mk2(b, K, N, ACL_FLOAT16), *tc = mk2(o, M, N, ACL_FLOAT16);
         uint64_t w = 0; aclOpExecutor *ex = nullptr;
-        g_cann.aclnnMmGetWorkspaceSize(ta, tb, tc, 0, &w, &ex);
-        qwen_cann::ensure_workspace(ws, wsc, w);
-        g_cann.aclnnMm(w > 0 ? ws : nullptr, w, ex, st);
+        if (!ta || !tb || !tc || g_cann.aclnnMmGetWorkspaceSize(ta, tb, tc, 0, &w, &ex) != 0 ||
+            !qwen_cann::ensure_workspace(ws, wsc, w) || g_cann.aclnnMm(w ? ws : nullptr, w, ex, st) != 0) {
+            std::fprintf(stderr, "H3 decoder matrix multiply failed\n");
+            std::exit(1);
+        }
         if (bias) {
             aclTensor *tbi = mk2(bias, 1, N, ACL_FLOAT16);
             float one = 1.0f; aclScalar *sc = g_cann.aclCreateScalar(&one, ACL_FLOAT);
             uint64_t wa = 0; aclOpExecutor *exa = nullptr;
-            g_cann.aclnnAddGetWorkspaceSize(tc, tbi, sc, tc, &wa, &exa);
-            qwen_cann::ensure_workspace(ws, wsc, wa);
-            g_cann.aclnnAdd(wa > 0 ? ws : nullptr, wa, exa, st);
+            if (!tbi || !sc || g_cann.aclnnAddGetWorkspaceSize(tc, tbi, sc, tc, &wa, &exa) != 0 ||
+                !qwen_cann::ensure_workspace(ws, wsc, wa) || g_cann.aclnnAdd(wa ? ws : nullptr, wa, exa, st) != 0) {
+                std::fprintf(stderr, "H3 decoder bias addition failed\n");
+                std::exit(1);
+            }
             g_cann.aclDestroyScalar(sc); g_cann.aclDestroyTensor(tbi);
         }
         g_cann.aclDestroyTensor(ta); g_cann.aclDestroyTensor(tb); g_cann.aclDestroyTensor(tc);
