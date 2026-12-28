@@ -1418,3 +1418,84 @@ extern "C" __global__ __aicore__ void bf16_pack_nz(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix_fp8::pack_words<1024>(src, dst, rows, cols);
 }
+
+// Columns can run independently. Preserve route order, the FP32 sum, and
+// the intervening FP16 rounding before adding the shared expert.
+template <int Width>
+__aicore__ inline void combine_add(GM_ADDR routed, GM_ADDR index, GM_ADDR prob, GM_ADDR shared,
+                                   GM_ADDR output, int rows) {
+    constexpr int H = 6144, K = 8, Tiles = H / Width;
+    static_assert(H % Width == 0 && Width % 128 == 0);
+    if (rows <= 0 || rows > 256)
+        return;
+    int lane = GetBlockIdx(), grid = GetBlockNum();
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> ib, pb, fb, data_buf, sh_buf, x_buf, sum_buf;
+    pipe.InitBuffer(ib, 32);
+    pipe.InitBuffer(pb, 32);
+    pipe.InitBuffer(fb, 32);
+    pipe.InitBuffer(data_buf, K * Width * 2);
+    pipe.InitBuffer(sh_buf, Width * 2);
+    pipe.InitBuffer(x_buf, Width * 4);
+    pipe.InitBuffer(sum_buf, Width * 4);
+    auto ids = ib.Get<int32_t>();
+    auto p = pb.Get<half>();
+    auto weights = fb.Get<float>();
+    auto data = data_buf.Get<half>();
+    auto residual = sh_buf.Get<half>();
+    auto x = x_buf.Get<float>();
+    auto sum = sum_buf.Get<float>();
+    GlobalTensor<half> src, probs, sh, dst;
+    GlobalTensor<int32_t> route;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(routed));
+    sh.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(shared));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(output));
+    probs.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(prob));
+    route.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(index));
+    for (int task = lane; task < rows * Tiles; task += grid) {
+        int row = task / Tiles, col = (task % Tiles) * Width;
+        DataCopy(ids, route[row * K], K);
+        DataCopyPad(p, probs[row * K], DataCopyExtParams{1, K * 2, 0, 0, 0},
+                    DataCopyPadExtParams<half>{false, 0, 0, 0});
+        DataCopy(residual, sh[row * H + col], Width);
+        PipeBarrier<PIPE_ALL>();
+        Cast(weights, p, RoundMode::CAST_NONE, K);
+        Duplicate(sum, 0.0f, Width);
+        uint32_t mask = 0;
+#pragma unroll
+        for (int j = 0; j < K; j++) {
+            const int idx = ids.GetValue(j);
+            if (idx >= 0 && idx < rows * K) {
+                DataCopy(data[j * Width], src[idx * H + col], Width);
+                mask |= 1u << j;
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+#pragma unroll
+        for (int j = 0; j < K; j++) {
+            if (mask & (1u << j)) {
+                Cast(x, data[j * Width], RoundMode::CAST_NONE, Width);
+                PipeBarrier<PIPE_V>();
+                Axpy(sum, x, weights.GetValue(j), Width);
+                PipeBarrier<PIPE_V>();
+            }
+        }
+        Cast(data, sum, RoundMode::CAST_RINT, Width);
+        PipeBarrier<PIPE_V>();
+        Add(data, data, residual, Width);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dst[row * H + col], data, Width);
+        if (task + grid < rows * Tiles)
+            PipeBarrier<PIPE_ALL>();
+    }
+}
+
+extern "C" __global__ __aicore__ void glm53_restore_add(GM_ADDR routed, GM_ADDR index, GM_ADDR prob,
+                                                        GM_ADDR shared, GM_ADDR output, int64_t rows,
+                                                        int64_t width) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (width == 3072)
+        combine_add<3072>(routed, index, prob, shared, output, rows);
+    else if (width == 6144)
+        combine_add<6144>(routed, index, prob, shared, output, rows);
+}

@@ -953,3 +953,56 @@ pub fn glm53_fill_dense_sparse_indices(
         )
     }
 }
+
+/// Perf/EP8 can consume the shared projection before the reduction. Keep
+/// the FP16 round between restoring the routed rows and adding the shared row.
+pub(crate) fn try_restore_add(
+    ctx: &mut DeviceCtx,
+    routed: &Tensor,
+    row_id: &Tensor,
+    weights: &Tensor,
+    shared: &Tensor,
+    out: &mut Tensor,
+) -> Result<bool> {
+    let &[rows, 6144] = out.shape.as_slice() else {
+        return Ok(false);
+    };
+    if !ctx.enable_restore_add || ctx.mixed_w4.is_none() || !(1..=256).contains(&rows) {
+        return Ok(false);
+    }
+    let id = ctx.device_id;
+    if !super::aicore::valid(id, routed, DType::F16, &[rows * 8, 6144])
+        || !super::aicore::valid(id, row_id, DType::I32, &[rows * 8])
+        || !super::aicore::valid(id, weights, DType::F16, &[rows, 8])
+        || !super::aicore::valid(id, shared, DType::F16, &[rows, 6144])
+        || !super::aicore::valid(id, out, DType::F16, &[rows, 6144])
+    {
+        return Ok(false);
+    }
+    let width = if rows <= 8 { 3072 } else { 6144 };
+    let blocks = (rows * (6144 / width)).min(48) as u32;
+    let mut args = [
+        routed.buf.ptr as u64,
+        row_id.buf.ptr as u64,
+        weights.buf.ptr as u64,
+        shared.buf.ptr as u64,
+        out.buf.ptr as u64,
+        rows as u64,
+        width as u64,
+    ];
+    ctx.join_aux()?;
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_restore_add,
+            blocks,
+            ctx.stream,
+            &mut args,
+            "glm53_restore_add",
+        )?;
+    }
+    if id == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("GLM restore and add launched on 910B2 (rows={rows})"));
+    }
+    Ok(true)
+}

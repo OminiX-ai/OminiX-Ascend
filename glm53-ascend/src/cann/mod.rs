@@ -199,6 +199,7 @@ pub struct CustomAivKernels {
     pub fn_q_rope_concat: AclrtFuncHandle,
     pub fn_qli_k_norm_rope_scatter: AclrtFuncHandle,
     pub fn_qli_q_prep: AclrtFuncHandle,
+    pub fn_restore_add: AclrtFuncHandle,
     pub fn_routed_swiglu: AclrtFuncHandle,
     pub fn_swiglu: AclrtFuncHandle,
     pub fn_expand_small_f16: AclrtFuncHandle,
@@ -258,6 +259,7 @@ impl CustomAivKernels {
             fn_q_rope_concat: get_fn("glm53_fused_q_rope_concat")?,
             fn_qli_k_norm_rope_scatter: get_fn("glm53_fused_qli_k_norm_rope_scatter")?,
             fn_qli_q_prep: get_fn("glm53_fused_qli_q_prep")?,
+            fn_restore_add: get_fn("glm53_restore_add")?,
             fn_routed_swiglu: get_fn("glm53_routed_swiglu_f16")?,
             fn_swiglu: get_fn("glm53_fused_swiglu")?,
             fn_expand_small_f16: get_fn("glm53_expand_small_f16")?,
@@ -307,6 +309,7 @@ pub struct DeviceCtx {
     pub eager_pinned_off: usize,
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
+    enable_restore_add: bool,
     mixed_w4: Option<w4a16::Kernel>,
     heads: Option<aicore::Kernel>,
     /// Shared unified Ascend C AIV kernels from `ominix-aiv-kernels`.
@@ -380,6 +383,7 @@ impl DeviceCtx {
             eager_pinned_off: 0,
             custom_aiv,
             heads: heads::load(device_id),
+            enable_restore_add: std::env::var_os("OMINIX_RESTORE_DISABLE").is_none(),
             mixed_w4: w4a16::Kernel::load(DType::F16, device_id),
             shared_aiv,
         })

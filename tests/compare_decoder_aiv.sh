@@ -81,3 +81,5 @@ python3 -u "$here/compare_partial_rope_aiv.py" "$out/candidate/dsv41_aiv_kernels
     --device "$device" --trials "$trials" --extended | tee "$out/partial_rope.csv"
 python3 -u "$here/compare_compressor_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
     --device "$device" --trials "$trials" | tee "$out/compressed_write.csv"
+python3 -u "$here/compare_glm_restore_add.py" "$out/candidate/glm53_aiv_kernels.elf" \
+    --device "$device" --trials "$trials" | tee "$out/glm_restore_add.csv"

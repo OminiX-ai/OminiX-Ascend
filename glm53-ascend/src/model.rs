@@ -1002,7 +1002,7 @@ fn run_layer_ffn_and_exit(
                         }
                     }
 
-                    // 3. Native FP16 Group-128 W4A16 GMM1 -> SwiGLU(F16) -> GMM2 -> Unpermute(F16)
+                    // 3. Group-128 W4A16 experts and ordered FP16 restoration.
                     let t_g1 = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
                     ops::routed_w4a16(
@@ -1051,9 +1051,13 @@ fn run_layer_ffn_and_exit(
 
                     let t_cm = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     ffn_out = x_ffn;
-                    ops::moe_token_unpermute(ctx, &gmm2_out, &exp_row_idx, Some(&masked_w), &mut ffn_out)?;
-                    ctx.join_aux()?;
-                    ops::inplace_add(ctx, &mut ffn_out, &sh_partial, 1.0)?;
+                    if !ops::try_restore_add(
+                        ctx, &gmm2_out, &exp_row_idx, &masked_w, &sh_partial, &mut ffn_out,
+                    )? {
+                        ops::moe_token_unpermute(ctx, &gmm2_out, &exp_row_idx, Some(&masked_w), &mut ffn_out)?;
+                        ctx.join_aux()?;
+                        ops::inplace_add(ctx, &mut ffn_out, &sh_partial, 1.0)?;
+                    }
                     ep_comm.all_reduce_sum(ffn_out.buf.ptr, ffn_out.buf.ptr, (t * h) as u64, DType::F16, ctx.stream)?;
                     if let (Some(ts), Some(p)) = (t_cm, prof.as_deref_mut()) {
                         ctx.sync()?;
