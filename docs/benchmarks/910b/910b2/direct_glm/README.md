@@ -46,3 +46,43 @@ The decoder suite also compiles an isolated image and runs the test.
 python3 tests/compare_glm_restore_add.py "$OUT_DIR/glm53_aiv_kernels.elf" \
   --device 6 --trials 13 --repeat 128
 ```
+
+## One-token routing
+
+One token selects eight distinct experts. When the selected ID lies in the
+local range, its destination is the number of lower local IDs selected.
+Two vector blocks compute the same top eight using the original FP32 score
+and tie rules. They copy alternating active rows. Block zero writes local
+probabilities, the compact destination indices and 64-bit expert counts.
+The remaining rows stay untouched. The next grouped product consumes only
+the rows described by those counts.
+
+The selector requires 256 total experts, 16 or 32 contiguous local experts,
+one 6,144-channel FP16 row and eight selections. All larger batches, the
+DP2 exchange and other layouts use the preceding implementation. Set
+`OMINIX_DISPATCH_ONE_DISABLE=1` before engine creation to disable this launch.
+
+The two-block schedule won all [384 checks](dispatch_release.csv) against
+the original two launches within the same ELF. Median speedups were 1.313×
+on 32 local experts and 1.305× on 16. The input set covers every local
+slice, tied scores, varying biases, large positive and negative logits,
+empty ranks, full local hits and random assignments. The test checks the
+mapping and counts against an independent sort, replays the captured graphs
+and checks a sentinel after the valid prefix. The 16-expert configuration
+has operator coverage only.
+
+A separate TP8 [per-invocation check](dispatch_check.csv) verified 133,664
+calls, including empty local slices, or 1,683,097,088 bytes of activations
+and metadata. No differences appeared. In the [off/on/on/off replay](dispatch_replay.csv)
+with the same 78-layer engine, the only two applicable shapes were batch one
+and query length one. At 17 tokens the median fell from 23.529 to 23.160 ms.
+At 512 tokens it fell from 25.576 to 25.305 ms. The seven unaffected shapes
+moved by less than 0.4% each. The four [direct generation cases](dispatch_generation.csv)
+used 17, 129, 1,025 and 2,102 input tokens. Their median decode times gave
+speedups of 1.010×, 1.017×, 1.014× and 1.007×. The same 91,165,096 output
+bytes matched in every process.
+
+```sh
+python3 tests/compare_glm_dispatch_one.py "$OUT_DIR/glm53_aiv_kernels.elf" \
+  --device 5 --trials 13 --repeat 96 --all --random 8
+```

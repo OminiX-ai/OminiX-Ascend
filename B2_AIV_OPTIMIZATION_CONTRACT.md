@@ -74,6 +74,8 @@ On 910B2, the GLM head products run directly in token-major output order on Cube
 
 On 910B2 the GLM direct expert path now restores routed rows and adds the shared projection in one vector kernel for up to 256 tokens. All 250 isolated cases and 285,864 comparisons in captured and eager execution matched the two native operations. The 78-layer TP8 replay gained a median 1.14% across nine decode shapes.
 
+The 910B2 GLM direct one-token path now combines top-eight selection and expansion for 32 or 16 local experts. All 384 operator cases and 133,664 individual EP8 calls matched. The two applicable TP8 replay shapes improved by 1.59% and 1.07%. Four greedy continuations improved by 0.67% to 1.72%.
+
 ## 4. Architecture target
 
 ```text
@@ -159,7 +161,7 @@ On 910B2 the GLM direct expert path now restores routed rows and adds the shared
    - [ ] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
    - [x] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
    - [x] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
-   - [ ] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
+   - [x] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
    - [ ] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
@@ -301,6 +303,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Preserve the intermediate FP16 round and wait for the auxiliary stream before reading the shared result. All nine TP8 decode shapes improved. First prefill calls were mixed, with a median ratio of 0.989×. Use OMINIX_RESTORE_DISABLE to run the two original calls.
 
+- 2026-12-28. Use a selected-ID mask and a population count for the compact one-token destination. The two-block schedule reduced the number of launches and left the unused suffix intact. A 16-expert slice was verified in isolation. The full model check used TP8 and 32 local experts.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -352,6 +356,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/w4a16/`, `ascend_kernels/expert_loader.rs`, the two engine adapters and `tests/compare_w4a16_mixed.{py,sh}` implement and check count-based W4A16 projections. `docs/benchmarks/910b/910b2/routed_w4/` contains per-rank and isolated measurements.
 - `ascend_kernels/{aicore.rs,build_aicore.rs,heads}`, the two engine build scripts and `tests/compare_head_bmm.{sh,py}`. See `docs/benchmarks/910b/910b2/projections/` for replay coverage, rejected W8 variants and switches.
 - `glm53-ascend/kernels/glm53_aiv_kernels.cpp`, its launchers, `tests/compare_glm_restore_add.py` and `docs/benchmarks/910b/910b2/direct_glm/` cover restoring expert rows and adding the shared branch.
+- `tests/compare_glm_dispatch_one.py` checks one-token selection and replication using the GLM vector image. The per-shape report and service-independent greedy timings are in `docs/benchmarks/910b/910b2/direct_glm/dispatch*.csv`.
 
 ## 11. Session boot checklist
 

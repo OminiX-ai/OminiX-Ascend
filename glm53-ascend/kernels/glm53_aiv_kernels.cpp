@@ -1499,3 +1499,80 @@ extern "C" __global__ __aicore__ void glm53_restore_add(GM_ADDR routed, GM_ADDR 
     else if (width == 6144)
         combine_add<6144>(routed, index, prob, shared, output, rows);
 }
+
+// A single token selects eight distinct global experts. Each selected
+// local expert therefore has exactly one row. Its compact row is the
+// number of selected local IDs smaller than its own ID.
+extern "C" __global__ __aicore__ void glm53_dispatch_one(GM_ADDR logits, GM_ADDR bias, GM_ADDR hidden,
+                                                         GM_ADDR expanded, GM_ADDR indices,
+                                                         GM_ADDR counts, GM_ADDR probabilities,
+                                                         int64_t first, int64_t local, uint64_t bits) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int H = 6144, E = 256, K = 8;
+    if (first < 0 || (local != 16 && local != 32) || first + local > E)
+        return;
+    TPipe pipe;
+    ominix_router::Router<ominix_router::GLM, E, 1> router;
+    router.init(pipe, logits, bias, E, 1ULL << 32);
+    TBuf<TPosition::VECCALC> id_buf, wt_buf, out_buf, count_buf, row_buf;
+    pipe.InitBuffer(id_buf, 32);
+    pipe.InitBuffer(wt_buf, 32);
+    pipe.InitBuffer(out_buf, 32);
+    pipe.InitBuffer(count_buf, 32 * 8);
+    pipe.InitBuffer(row_buf, H * 2);
+    auto ids = id_buf.Get<int32_t>();
+    auto weights = wt_buf.Get<float>();
+    auto masked = out_buf.Get<half>();
+    auto hist = count_buf.Get<int32_t>();
+    auto row = row_buf.Get<half>();
+    GlobalTensor<half> x, y, probs;
+    GlobalTensor<int32_t> group, row_id;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(hidden));
+    y.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(expanded));
+    probs.SetGlobalBuffer(reinterpret_cast<__gm__ half *>(probabilities));
+    group.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(counts));
+    row_id.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(indices));
+    union {
+        uint32_t u;
+        float f;
+    } scale;
+    scale.u = static_cast<uint32_t>(bits);
+    router.load(0, 1);
+    DataCopy(row, x, H);
+    Duplicate(hist, int32_t(0), 64);
+    router.compute(1);
+    router.topk(0, K, scale.f, ids, weights);
+    uint64_t present = 0;
+    int active = 0;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int index = ids.GetValue(j) - first;
+        if (index >= 0 && index < local) {
+            present |= uint64_t(1) << index;
+            hist.SetValue(index * 2, 1);
+            ++active;
+        } else {
+            weights.SetValue(j, 0.0f);
+        }
+    }
+    const int lane = GetBlockIdx();
+    const int blocks = GetBlockNum();
+    for (int i = lane; i < active; i += blocks)
+        DataCopy(y[i * H], row, H);
+    if (lane != 0)
+        return;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int index = ids.GetValue(j) - first;
+        int pos = -1;
+        if (index >= 0 && index < local)
+            pos = GetBitCount<1>(present & ((uint64_t(1) << index) - 1));
+        ids.SetValue(j, pos);
+    }
+    PipeBarrier<PIPE_ALL>();
+    Cast(masked, weights, RoundMode::CAST_RINT, K);
+    DataCopy(row_id, ids, K);
+    DataCopy(group, hist, local * 2);
+    PipeBarrier<PIPE_ALL>();
+    DataCopyPad(probs, masked, DataCopyExtParams{1, K * 2, 0, 0, 0});
+}

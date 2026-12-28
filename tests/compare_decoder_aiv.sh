@@ -83,3 +83,5 @@ python3 -u "$here/compare_compressor_aiv.py" "$out/candidate/dsv41_aiv_kernels.e
     --device "$device" --trials "$trials" | tee "$out/compressed_write.csv"
 python3 -u "$here/compare_glm_restore_add.py" "$out/candidate/glm53_aiv_kernels.elf" \
     --device "$device" --trials "$trials" | tee "$out/glm_restore_add.csv"
+python3 -u "$here/compare_glm_dispatch_one.py" "$out/candidate/glm53_aiv_kernels.elf" \
+    --device "$device" --trials "$trials" --all --random 8 | tee "$out/glm_dispatch_one.csv"

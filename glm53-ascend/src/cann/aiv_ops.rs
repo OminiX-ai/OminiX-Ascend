@@ -1006,3 +1006,65 @@ pub(crate) fn try_restore_add(
     }
     Ok(true)
 }
+
+/// Fuse K=8 selection and local expansion. For one token all selected
+/// experts are unique, so no prefix scan or full top-k ID output is needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_dispatch_one(
+    ctx: &DeviceCtx,
+    logits: &Tensor,
+    bias: &Tensor,
+    hidden: &Tensor,
+    expanded: &mut Tensor,
+    row_id: &mut Tensor,
+    counts: &mut Tensor,
+    masked: &mut Tensor,
+    first: i32,
+    scale: f32,
+) -> Result<bool> {
+    let &[local] = counts.shape.as_slice() else {
+        return Ok(false);
+    };
+    let id = ctx.device_id;
+    let first = i64::from(first);
+    if !ctx.enable_dispatch_one
+        || ctx.mixed_w4.is_none()
+        || !matches!(local, 16 | 32)
+        || !(0..=256 - local).contains(&first)
+        || !super::aicore::valid(id, logits, DType::F16, &[1, 256])
+        || !super::aicore::valid(id, bias, DType::F32, &[256])
+        || !super::aicore::valid(id, hidden, DType::F16, &[1, 6144])
+        || !super::aicore::valid(id, expanded, DType::F16, &[8, 6144])
+        || !super::aicore::valid(id, row_id, DType::I32, &[8])
+        || !super::aicore::valid(id, counts, DType::I64, &[local])
+        || !super::aicore::valid(id, masked, DType::F16, &[1, 8])
+    {
+        return Ok(false);
+    }
+    let mut args = [
+        logits.buf.ptr as u64,
+        bias.buf.ptr as u64,
+        hidden.buf.ptr as u64,
+        expanded.buf.ptr as u64,
+        row_id.buf.ptr as u64,
+        counts.buf.ptr as u64,
+        masked.buf.ptr as u64,
+        first as u64,
+        local as u64,
+        scale.to_bits() as u64,
+    ];
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_dispatch_one,
+            2,
+            ctx.stream,
+            &mut args,
+            "glm53_dispatch_one",
+        )?;
+    }
+    if id == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("GLM one-token expert dispatch launched on 910B2"));
+    }
+    Ok(true)
+}

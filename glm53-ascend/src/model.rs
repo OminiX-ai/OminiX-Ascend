@@ -957,33 +957,38 @@ fn run_layer_ffn_and_exit(
 
                     let mut topk_ids = ctx.arena_alloc(&[t, k_top], DType::I32)?;
                     let mut masked_w = ctx.arena_alloc(&[t, k_top], DType::F16)?;
-                    ops::glm53_fused_router_sigmoid(
-                        ctx,
-                        &router_logits,
-                        &moe.gate_bias_f32,
-                        &mut topk_ids,
-                        None,
-                        Some((&mut masked_w, first_exp, last_exp)),
-                        cfg.routed_scaling_factor as f32,
-                    )?;
-
-                    // 2. Native FP16 ZeroSync local routing (`MoeInitRoutingV3`, quant_mode=-1 keeps F16)
+                    // 2. Direct EP routing. Keep the arena layout identical on fallback.
                     let m_act = t * k_top;
                     let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
                     let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
                     let expert_scratch = ctx.arena_mark();
                     let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
-                    if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t) && e_local <= 64 && h == 6144 && k_top == 8 {
-                        ops::glm53_expand_small_f16(
-                            ctx, &x_ffn, Some(&topk_ids), &mut exp_x, &mut exp_row_idx,
-                            &mut group_list, &mut masked_w, first_exp,
+                    if t != 1 || !ops::try_dispatch_one(
+                        ctx, &router_logits, &moe.gate_bias_f32, &x_ffn, &mut exp_x, &mut exp_row_idx,
+                        &mut group_list, &mut masked_w, first_exp, cfg.routed_scaling_factor as f32,
+                    )? {
+                        ops::glm53_fused_router_sigmoid(
+                            ctx,
+                            &router_logits,
+                            &moe.gate_bias_f32,
+                            &mut topk_ids,
+                            None,
+                            Some((&mut masked_w, first_exp, last_exp)),
+                            cfg.routed_scaling_factor as f32,
                         )?;
-                    } else {
-                        ops::moe_init_routing_v3(
-                            ctx, &x_ffn, &topk_ids, None, m_act, e_total, 1, -1,
-                            [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx,
-                            &mut group_list, None,
-                        )?;
+
+                        if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t) && e_local <= 64 && h == 6144 && k_top == 8 {
+                            ops::glm53_expand_small_f16(
+                                ctx, &x_ffn, Some(&topk_ids), &mut exp_x, &mut exp_row_idx,
+                                &mut group_list, &mut masked_w, first_exp,
+                            )?;
+                        } else {
+                            ops::moe_init_routing_v3(
+                                ctx, &x_ffn, &topk_ids, None, m_act, e_total, 1, -1,
+                                [first_exp as i64, last_exp as i64], &mut exp_x, &mut exp_row_idx,
+                                &mut group_list, None,
+                            )?;
+                        }
                     }
                     if let (Some(ts), Some(p)) = (t_rt, prof.as_deref_mut()) {
                         ctx.sync()?;
