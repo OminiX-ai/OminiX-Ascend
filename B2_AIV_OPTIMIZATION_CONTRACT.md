@@ -110,6 +110,8 @@ The DeepSeek 910B2 image encoder uses fused QKV packing and rotation, FP32 softm
 
 Two mirrored rounds of greedy TP8 text generation reached 36.96 versus 28.61 tokens/s including prefill and on-demand capture. Replay accounted for 92.0% of the time saved. With up to five draft tokens at the HTTP layer, vision accounted for 82.5% of the first-content saving on 12 new images and 43.8% of the full saving through 65 tokens. For new 1920 × 1080 images those fractions were 93.1% and 70.4%. Both controls use the same text-only or vision-enabled binary within a comparison.
 
+For H3 AudioVAE, converting the 135 normalized FP32 tensors took 39.67 ms with up to eight workers, down from 436.91 ms. In the isolated runtime, load and synthesis improved in 20 of 20 pairs. Audio finished sooner in all 12 whole-video pairs. Wall time for the entire application improved in six of the twelve pairs.
+
 ## 4. Architecture target
 
 ```text
@@ -191,7 +193,7 @@ Two mirrored rounds of greedy TP8 text generation reached 36.96 versus 28.61 tok
    - [x] Test a bounded second-pass KV window on GLM-5.4 against the full text runner.
    - [x] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
    - [x] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
-   - [ ] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
+   - [x] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
    - [x] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
    - [x] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
    - [x] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
@@ -384,6 +386,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-28. Across two control, candidate, candidate, control runs, all 455 generated IDs matched per process. The first prompt took 3599.5 and 3194.4 ms. The first two steps together cost an additional 77.0 ms on the optimized path. The next 63 saved 482.1 ms.
 - 2026-12-28. The TP8 request comparison isolates the text and vision switches. It matched every response at the same input and cache state across eight launches for each draft setting, 784 requests in all. All 48 on-demand main-model graph captures began after the first content in their request.
 
+- 2026-12-28. On 910B2, read normalized H3 audio weights directly from the checkpoint mapping. Iterate over eight rows while retaining the FP64 accumulation order in each row. All 2,970 timed tensor comparisons matched. The 22 stereo comparisons covered 21,120,000 bytes including warmups. All 120 media files matched the reference at their respective sizes. Treat the speedup as a loading improvement. The two-second whole-process mean was slightly higher with this change alone.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -453,6 +457,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/routed_w4/bitmap/` contains the dispatcher tests, within-process and fresh-process comparisons, and a verifier for the adaptive schedule trials.
 - The vision kernels, host launches and lifetime boundaries are in `deepseek-v41-ascend/{kernels/vision_aiv.h,src/cann/vision_aiv.rs,src/vision/blocks.rs}`. Use `tests/compare_deepseek_vision.py`, `tests/compare_vision_attention.py` and the offline checks in `docs/benchmarks/910b/910b2/deepseek_vision`.
 - docs/benchmarks/910b/910b2/deepseek_tp8/recheck and deepseek_vision/requests.md record cumulative first-request costs, the four switch combinations and checks of all response identities.
+- minimax_h3/h3_audio_weights.h converts the decoder's FP32 weight-normalized convolutions. tests/compare_h3_audio_weights.py and docs/benchmarks/910b/910b2/media/audio.md document the checks, costs and concurrent branch behavior.
 
 ## 11. Session boot checklist
 

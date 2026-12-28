@@ -5,6 +5,7 @@
 // =============================================================================
 
 #include "h3_audio_vae.h"
+#include "h3_audio_weights.h"
 #include "h3_dec_runtime.h"
 #include "../qwen_common/qwen_cann_nz_ops.h"
 #include "../qwen_image21/safetensors_loader.h"
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,13 +25,7 @@ namespace h3 {
 class AudioVaeEngine {
 public:
     static inline uint16_t f32_to_f16(float f) {
-        uint32_t x; std::memcpy(&x, &f, 4);
-        uint32_t sign = (x >> 16) & 0x8000U;
-        int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFU) - 127 + 15;
-        uint32_t mant = x & 0x7FFFFFU;
-        if (exp <= 0) return static_cast<uint16_t>(sign);
-        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFU);
-        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+        return audio_weights::pack(f);
     }
     static inline float f16_to_f32(uint16_t h) {
         uint32_t sign = (static_cast<uint32_t>(h) & 0x8000U) << 16;
@@ -224,12 +220,26 @@ private:
         if (st.info(pfx + ".weight_g") && st.info(pfx + ".weight_v")) {
             const auto *tv = st.info(pfx + ".weight_v");
             d0 = tv->shape[0]; d1 = tv->shape[1]; k = tv->shape[2];
-            std::vector<float> g, v; load_vec(st, pfx + ".weight_g", g); load_vec(st, pfx + ".weight_v", v);
-            wf.resize(v.size()); size_t st0 = static_cast<size_t>(d1) * k;
-            for (int64_t i = 0; i < d0; ++i) {
-                double sq = 0; for (size_t j = 0; j < st0; ++j) { double x = v[i * st0 + j]; sq += x * x; }
-                float sc = g[i] / static_cast<float>(std::sqrt(sq) + 1e-12);
-                for (size_t j = 0; j < st0; ++j) wf[i * st0 + j] = v[i * st0 + j] * sc;
+            const auto *tg = st.info(pfx + ".weight_g");
+            const size_t width = static_cast<size_t>(d1) * k;
+            const size_t count = static_cast<size_t>(d0) * width;
+            if (tv->dtype == "F32" && tg->dtype == "F32" && d0 > 0 && d1 > 0 && k > 0 &&
+                tv->nbytes % sizeof(float) == 0 && tg->nbytes % sizeof(float) == 0 &&
+                width / static_cast<size_t>(d1) == static_cast<size_t>(k) &&
+                count / static_cast<size_t>(d0) == width && count == tv->nbytes / sizeof(float) &&
+                static_cast<size_t>(d0) == tg->nbytes / sizeof(float)) {
+                std::unique_ptr<uint16_t[]> packed(new uint16_t[count]);
+                audio_weights::normalize(st.raw_ptr(pfx + ".weight_v"), st.raw_ptr(pfx + ".weight_g"),
+                                         d0, width, packed.get());
+                upload(c.w, packed.get(), count * sizeof(uint16_t));
+            } else {
+                std::vector<float> g, v; load_vec(st, pfx + ".weight_g", g); load_vec(st, pfx + ".weight_v", v);
+                wf.resize(v.size()); size_t st0 = static_cast<size_t>(d1) * k;
+                for (int64_t i = 0; i < d0; ++i) {
+                    double sq = 0; for (size_t j = 0; j < st0; ++j) { double x = v[i * st0 + j]; sq += x * x; }
+                    float sc = g[i] / static_cast<float>(std::sqrt(sq) + 1e-12);
+                    for (size_t j = 0; j < st0; ++j) wf[i * st0 + j] = v[i * st0 + j] * sc;
+                }
             }
         } else {
             const auto *tw = st.info(pfx + ".weight");
@@ -237,8 +247,10 @@ private:
             load_vec(st, pfx + ".weight", wf);
         }
         c.ci = tr ? (int)d0 : (int)d1; c.co = tr ? (int)d1 : (int)d0; c.k = (int)k;
-        std::vector<uint16_t> wh(wf.size()); for (size_t i = 0; i < wf.size(); ++i) wh[i] = f32_to_f16(wf[i]);
-        upload(c.w, wh.data(), wh.size() * 2);
+        if (!wf.empty()) {
+            std::vector<uint16_t> wh(wf.size()); for (size_t i = 0; i < wf.size(); ++i) wh[i] = f32_to_f16(wf[i]);
+            upload(c.w, wh.data(), wh.size() * 2);
+        }
         if (st.info(pfx + ".bias")) {
             std::vector<float> bf; load_vec(st, pfx + ".bias", bf);
             std::vector<uint16_t> bh(bf.size()); for (size_t i = 0; i < bf.size(); ++i) bh[i] = f32_to_f16(bf[i]);
