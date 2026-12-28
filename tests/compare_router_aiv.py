@@ -42,12 +42,23 @@ def standalone(dev, libs, args, glm):
     funcs = [dev.function(b, symbol) for b in libs]
     dims = [(256, 8)] if glm else [(384, 6), (128, 3)]
     tails = [(1, 1), (13, 3), (31, 7), (53, 4), (381, 6), (511, 8)]
-    for experts, k in dims + [(96, 1), (112, 4), (192, 2), (512, 8)] + tails:
+    # The original 95c7817e0 truncates some expert counts on input.
+    # Direct comparisons require a reference with that DMA issue fixed.
+    direct = args.group in ('unaligned', 'widths')
+    if args.group == 'widths':
+        cases = [(n, min(n, 1 + n % 8)) for n in range(1, 513)]
+    elif args.group in ('unaligned', 'tail'):
+        cases = tails
+    else:
+        cases = dims + [(96, 1), (112, 4), (192, 2), (512, 8)] + tails
+    for experts, k in cases:
         lengths = (1, 4, 6, 24, 48, 49, 128, 256, 512, 2048) if (experts, k) in dims else (3, 97)
-        tail = (experts, k) in tails
-        if args.group == 'tail' and not tail:
-            continue
-        if tail:
+        tail = not direct and (experts, k) in tails
+        if args.group == 'widths':
+            lengths = (410,)
+        elif args.group == 'unaligned':
+            lengths = (3, 97, 384, 1536)
+        elif tail:
             lengths = (97,)
         for rows in lengths:
             for mode in (('random', 'ties', 'extreme') if rows in (3, 48, 97, 512) else ('random',)):
@@ -97,7 +108,10 @@ def standalone(dev, libs, args, glm):
                         label = f'{symbol},{rows},{experts},k{k}-f{flags}-{mode}'
                         if tail:
                             label += '-padded'
-                        measure(label, ops, reads, min(80, 16384 // rows), args.trials, validate)
+                        if direct:
+                            label += '-' + args.group
+                        launches = 2 if args.group == 'widths' else min(80, 16384 // rows)
+                        measure(label, ops, reads, launches, args.trials, validate)
 
 
 def pack(dev, libs, args, glm):
@@ -193,7 +207,10 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--group', choices=['all', 'ds', 'glm', 'standalone', 'pack', 'unpack', 'tail'], default='all')
+    parser.add_argument('--group', default='all',
+                        choices=['all', 'ds', 'glm', 'standalone', 'pack', 'unpack', 'tail',
+                                 'unaligned', 'widths'],
+                        help='unaligned and widths require a reference with correct input tails, e.g. 401851563')
     args = parser.parse_args()
     if args.trials < 1:
         parser.error('--trials must be positive')
@@ -205,9 +222,9 @@ def main():
             libs = [dev.load(root / (stem+'_aiv_kernels.elf')) for root in (args.baseline, args.candidate)]
             if args.group not in ('pack', 'unpack'):
                 standalone(dev, libs, args, group == 'glm')
-            if args.group not in ('standalone', 'unpack', 'tail'):
+            if args.group not in ('standalone', 'unpack', 'tail', 'unaligned', 'widths'):
                 pack(dev, libs, args, group == 'glm')
-            if args.group not in ('standalone', 'pack', 'tail'):
+            if args.group not in ('standalone', 'pack', 'tail', 'unaligned', 'widths'):
                 unpack(dev, libs, args, group == 'glm')
 
 

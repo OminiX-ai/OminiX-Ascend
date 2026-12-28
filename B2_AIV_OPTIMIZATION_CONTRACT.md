@@ -38,6 +38,8 @@ On B2, device-side expert conversion for DeepSeek, DSpark and GLM matched 692,10
 
 On eight B2s, all 52 GLM-5.4 text replays including speculative decoding matched the 13 eager references. Across five 128-token outputs the median decode rates were 14.64 tokens/s eager, 19.94 with warm graphs and 29.97 with warm graphs and three drafts. Short replies can still favor plain replay.
 
+Shorter expert sort merges matched all 3,296 selection, width and packet cases on B2. Above 255 rows the 19-trial paired ratios were 1.111× DeepSeek, 1.063× GLM and 1.125× Mistral on the mixed and fixed-width suites. Below that boundary the medians were within 1% of the prior vector router.
+
 ## 4. Architecture target
 
 ```text
@@ -100,7 +102,7 @@ On eight B2s, all 52 GLM-5.4 text replays including speculative decoding matched
    - [ ] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
    - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
    - [x] Check GLM-5.4 speculative decoding and text across the 128 and 2,048-token boundaries in the isolated pilot.
-   - [ ] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
+   - [x] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
    - [ ] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
    - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
    - [ ] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
@@ -204,6 +206,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Compare complete greedy token IDs and EOS behavior before timing. Keep the draft hit count separate from target bonuses, stopping tokens and emissions past the cap. Leave the text pilot isolated from the GLM-5.3 service because the cache layout, learned gate weights and loop count differ.
 
+- 2026-12-27. Use the leading eight or twelve lanes in the final merge and preserve source run order. Block-stride the input rows at irregular expert counts. Use a reference that already reads full input tails, and exclude the single-trial 512-width sweep and all unpack operations from speed claims.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -237,6 +241,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/http-and-glm54.md` covers the eight fresh server runs, chat checks and the initial GLM-5.4 loop pilot.
 - `ascend_kernels/expert_{loader.rs,pack.h}`, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/expert_weights.md` cover group-32 MXFP4 and group-128 INT4 conversion.
 - `docs/benchmarks/910b/910b2/{http-and-glm54.md,glm54_text.csv}` include the text boundary probes and speculative trials.
+- `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py` and `docs/benchmarks/910b/910b2/router.md` cover the shortened final merge and width tests.
 
 ## 11. Session boot checklist
 

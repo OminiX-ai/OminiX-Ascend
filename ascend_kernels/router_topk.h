@@ -11,6 +11,32 @@ enum Model { DeepSeek, GLM, Mistral };
 // 256/8 configurations used by the packed expert-parallel paths.
 constexpr int32_t SORT_BYTES = 2 * 512 * sizeof(float);
 
+// Sort 32-element runs, then one vector instruction merges every quartet.
+// At most k entries from a quartet can reach the final k. Keep the first
+// 8 (12 for Mistral) in the final merge, preserving the original run order.
+__aicore__ inline void rank128(LocalTensor<float> choice, LocalTensor<int32_t> source,
+                               LocalTensor<float> ranked, LocalTensor<float> work,
+                               int32_t experts, int32_t k) {
+    const uint16_t n = k <= 8 ? 8 : 12;
+    const uint16_t prefix[4] = {n, n, n, n};
+    const uint16_t group[4] = {32, 32, 32, 32};
+    if (experts == 128) {
+        Sort32(work, choice, source.ReinterpretCast<uint32_t>(), 4);
+        PipeBarrier<PIPE_V>();
+        MrgSortSrcList<float> runs(work, work[64], work[128], work[192]);
+        MrgSort(ranked, runs, MrgSort4Info(prefix, false, 15, 1));
+    } else {
+        const int32_t ng = experts / 128;
+        Sort32(ranked, choice, source.ReinterpretCast<uint32_t>(), ng * 4);
+        PipeBarrier<PIPE_V>();
+        MrgSortSrcList<float> runs(ranked, ranked[64], ranked[128], ranked[192]);
+        MrgSort(work, runs, MrgSort4Info(group, false, 15, ng));
+        PipeBarrier<PIPE_V>();
+        MrgSortSrcList<float> lists(work, work[256], work[ng >= 3 ? 512 : 0], work[ng == 4 ? 768 : 0]);
+        MrgSort(ranked, lists, MrgSort4Info(prefix, false, uint16_t((1 << ng) - 1), 1));
+    }
+}
+
 __aicore__ inline float select(LocalTensor<float> choice, LocalTensor<float> scores,
                                LocalTensor<int32_t> source, LocalTensor<float> ranked,
                                LocalTensor<float> work, LocalTensor<int32_t> ids,
@@ -18,7 +44,11 @@ __aicore__ inline float select(LocalTensor<float> choice, LocalTensor<float> sco
     auto index = ranked.ReinterpretCast<uint32_t>();
     const bool sort = (experts & 31) == 0 && k >= 3 && k <= experts;
     if (sort) {
-        Sort<float, true>(ranked, choice, source.ReinterpretCast<uint32_t>(), work, experts / 32);
+        if ((experts & 127) == 0) {
+            rank128(choice, source, ranked, work, experts, k);
+        } else {
+            Sort<float, true>(ranked, choice, source.ReinterpretCast<uint32_t>(), work, experts / 32);
+        }
         PipeBarrier<PIPE_ALL>();
     }
     // Rank by biased choice, then normalize the original unbiased scores.
@@ -125,12 +155,13 @@ struct Router {
     TBuf<TPosition::VECCALC> iota_buf, ranked, work;
     GlobalTensor<uint16_t> logits16;
     GlobalTensor<float> logits32;
-    int32_t experts;
+    int32_t experts, columns;
     bool half_in;
 
     __aicore__ inline void init(TPipe& pipe, GM_ADDR logits, GM_ADDR bias,
                                 int32_t cols, uint64_t flags) {
-        experts = cols;
+        columns = cols;
+        experts = (cols + 31) & ~31;
         half_in = Kind == GLM && ((flags >> 32) & 1u);
         pipe.InitBuffer(raw_buf, Rows * MaxE * 2);
         pipe.InitBuffer(x_buf, Rows * MaxE * 4);
@@ -148,20 +179,36 @@ struct Router {
         GlobalTensor<float> src_bias;
         src_bias.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bias));
         CreateVecIndex(iota_buf.Get<int32_t>(), int32_t(0), experts);
-        DataCopyExtParams bytes{1, static_cast<uint32_t>(experts * 4), 0, 0, 0};
-        DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+        // Sort consumes whole groups of 32. Put zero logits and negative
+        // infinity bias in padding, so a real candidate wins every finite tie.
+        // DataCopyPad can fill only the tail of the final DMA block. Zero
+        // the intervening blocks once, since both input buffers are read-only.
+        if (columns != experts) {
+            Duplicate(bias_buf.Get<float>(), -__builtin_inff(), experts);
+            if (Kind == DeepSeek || half_in) {
+                Duplicate(raw_buf.Get<uint16_t>(), uint16_t(0), Rows * experts);
+            } else {
+                Duplicate(x_buf.Get<float>(), 0.f, Rows * experts);
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+        DataCopyExtParams bytes{1, static_cast<uint32_t>(columns * 4), 0, 0, 0};
+        DataCopyPadExtParams<float> pad{true, 0, uint8_t((-columns) & 7), -__builtin_inff()};
         DataCopyPad(bias_buf.Get<float>(), src_bias, bytes, pad);
     }
 
     __aicore__ inline void load(int32_t pos, int32_t n) {
-        const int64_t offset = static_cast<int64_t>(pos) * experts;
+        const int64_t offset = static_cast<int64_t>(pos) * columns;
+        const bool packed = columns == experts;
+        const int32_t len = packed ? n * columns : columns;
+        const uint16_t blocks = packed ? 1 : uint16_t(n);
         if (Kind == DeepSeek || half_in) {
-            DataCopyExtParams bytes{1, static_cast<uint32_t>(n * experts * 2), 0, 0, 0};
-            DataCopyPadExtParams<uint16_t> pad{false, 0, 0, 0};
+            DataCopyExtParams bytes{blocks, uint32_t(len*2), 0, uint32_t((experts-columns) / 16), 0};
+            DataCopyPadExtParams<uint16_t> pad{true, 0, uint8_t((-columns) & 15), 0};
             DataCopyPad(raw_buf.Get<uint16_t>(), logits16[offset], bytes, pad);
         } else {
-            DataCopyExtParams bytes{1, static_cast<uint32_t>(n * experts * 4), 0, 0, 0};
-            DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            DataCopyExtParams bytes{blocks, uint32_t(len*4), 0, uint32_t((experts-columns) / 8), 0};
+            DataCopyPadExtParams<float> pad{true, 0, uint8_t((-columns) & 7), 0.f};
             DataCopyPad(x_buf.Get<float>(), logits32[offset], bytes, pad);
         }
     }
@@ -225,7 +272,6 @@ __aicore__ inline void route(GM_ADDR logits, GM_ADDR bias, GM_ADDR ids, GM_ADDR 
     if (range.start == range.end) return;
     const bool half_out = Kind == GLM && ((scale_bits >> 33) & 1u);
     const bool mask = Kind == GLM && masked != nullptr;
-    const bool aligned = (experts % 8 == 0);
     union { uint32_t u; float f; } scale;
     scale.u = static_cast<uint32_t>(scale_bits);
 
@@ -249,8 +295,7 @@ __aicore__ inline void route(GM_ADDR logits, GM_ADDR bias, GM_ADDR ids, GM_ADDR 
     if (weights) dst_w.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(weights));
     if (mask) dst_m.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(masked));
 
-    // When E is unaligned, copy one complete row including its tail.
-    const int32_t tile = aligned ? Rows : 1;
+    constexpr int32_t tile = Rows;
     for (int32_t pos = range.start; pos < range.end; pos += tile) {
         const int32_t n = range.end - pos < tile ? range.end - pos : tile;
         router.load(pos, n);
