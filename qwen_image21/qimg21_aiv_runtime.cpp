@@ -33,25 +33,30 @@ inline uint32_t choose_blocks(int32_t work, uint32_t max_b = 48U) {
 } // namespace
 
 Qimg21AivRuntime &Qimg21AivRuntime::for_device(int dev_id) {
-    static Qimg21AivRuntime insts[8];
-    int idx = (dev_id >= 0 && dev_id < 8) ? dev_id : 0;
-    return insts[idx];
+    static Qimg21AivRuntime insts[kDevices];
+    static Qimg21AivRuntime invalid;
+    return (dev_id >= 0 && dev_id < kDevices) ? insts[dev_id] : invalid;
 }
 
 Qimg21AivRuntime &Qimg21AivRuntime::instance() {
-    int32_t dev = 0;
-    aclrtGetDevice(&dev);
-    return for_device(dev);
+    int32_t dev = -1;
+    return for_device(aclrtGetDevice(&dev) == ACL_SUCCESS ? dev : -1);
 }
 
 bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
+    if (dev_id == -1 && aclrtGetDevice(&dev_id) != ACL_SUCCESS) return false;
+    if (dev_id < 0 || dev_id >= kDevices || this != &for_device(dev_id)) return false;
+    std::lock_guard<std::mutex> lock(load_mu_);
     if (ready_) return true;
-    if (attempted_) return false;
-    attempted_ = true;
-    if (dev_id >= 0 && g_cann.aclrtSetDevice) g_cann.aclrtSetDevice(dev_id);
-    if (!cp_cann_load_symbols() || (!g_cann.aclrtBinaryLoadFromData || !g_cann.aclrtBinaryGetFunction || !g_cann.aclrtLaunchKernelWithHostArgs)) {
+    if (!cp_cann_load_symbols() || !g_cann.has_custom_aiv()) {
         fprintf(stderr, "[qimg21_aiv] CANN 9.3 AIV kernel launch APIs unavailable\n");
         return false;
+    }
+
+    // Fail before loading a device-bound image into the wrong slot.
+    int32_t current = -1;
+    if (aclrtGetDevice(&current) != ACL_SUCCESS || current != dev_id) {
+        if (!g_cann.aclrtSetDevice || g_cann.aclrtSetDevice(dev_id) != ACL_SUCCESS) return false;
     }
 
     BinaryLoadOptionCompat opt{};
@@ -88,10 +93,11 @@ bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
         !load("qimg21_ulysses_unpack_qkv_i8", fn_ul_qkv_unpack_) ||
         !load("qimg21_ulysses_pack_out_i8", fn_ul_out_pack_) ||
         !load("qimg21_ulysses_unpack_out_i8_q8", fn_ul_out_unpack_)) {
+        g_cann.aclrtBinaryUnLoad(bin_);
+        bin_ = nullptr;
         return false;
     }
 
-    ready_ = true;
 #ifdef OMINIX_HAS_SHARED_AIV
     shared_aiv_ = ominix_aiv_get_device_handle(dev_id, nullptr);
     fprintf(stderr, "[qimg21_aiv] Loaded 13 model AIV kernels (%zu B) + shared ominix-aiv-kernels (%s)\n",
@@ -99,6 +105,8 @@ bool Qimg21AivRuntime::ensure_loaded(int dev_id) {
 #else
     fprintf(stderr, "[qimg21_aiv] Loaded 13 dav-c220-vec AIV kernels (%zu bytes ELF)\n", QIMG21_AIV_ELF_LEN);
 #endif
+    // Publish only after every private and optional shared handle is set.
+    ready_ = true;
     return true;
 }
 

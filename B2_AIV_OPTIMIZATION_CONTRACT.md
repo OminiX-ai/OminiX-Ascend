@@ -98,6 +98,8 @@ The fixed 6,144-channel GLM add and normalization path is enabled for the two su
 
 DeepSeek, GLM and Mistral now use common startup cleanup for device resources and local worker threads. All 18 process checks completed on B2. Use shared AIV commit `7e60dd9` or later to release the shared image on symbol resolution failures.
 
+Qwen Image and MiniMax H3 now publish complete AIV handles independently per device. The shared C cache at `0be6943` also isolates current-device lookups. The median eight-device registration time fell from 6.372 to 3.502 ms across 16 B2 processes.
+
 ## 4. Architecture target
 
 ```text
@@ -357,6 +359,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Checked the pre-collective path, KV allocation, AIV lookups, workspace and scratch allocation on one eight-device 910B2 machine. Mistral confirmed eight unloads for each partial registration case. The unmodified synthetic Mistral test matched all 1,118,208 logits across the compared graph replays. In-flight HCCL failures and distributed recovery are outside this check.
 
+- 2026-12-28. Tested device selection, retry, partial symbol lookup and concurrent loaders with CPU mocks and separate B2 processes. All 128 device checks completed for Qwen Image, H3 and H3 decoder paths. Timings exclude weight loading and inference.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -420,6 +424,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/` contains separate operator, shape and token-level comparisons.
 - `docs/benchmarks/910b/910b2/glm_residual/` includes the operator counts and per-engine digests.
 - `ascend_kernels/worker_start.rs` and `ascend_kernels/device_init.rs` implement the shared cleanup. `docs/benchmarks/910b/910b2/startup/` records the process results.
+- `tests/test_media_loaders.sh` checks the private loaders. `docs/benchmarks/910b/910b2/startup/media.csv` records synchronized eight-device registration.
 
 ## 11. Session boot checklist
 

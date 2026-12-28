@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 
 namespace h3 {
 
@@ -19,23 +18,26 @@ inline uint64_t f32_bits(float v) {
 inline uint32_t choose_blocks(int32_t work, uint32_t max_b = 48U) {
     return (work <= 0) ? 1U : std::min(static_cast<uint32_t>(work), max_b);
 }
-std::mutex g_dec_mu;
 } // namespace
 
 H3DecRuntime &H3DecRuntime::for_device(int dev_id) {
-    static H3DecRuntime insts[16];
-    return insts[(dev_id >= 0 && dev_id < 16) ? dev_id : 0];
+    static H3DecRuntime insts[kDevices];
+    static H3DecRuntime invalid;
+    return (dev_id >= 0 && dev_id < kDevices) ? insts[dev_id] : invalid;
 }
 
 bool H3DecRuntime::ensure_loaded(int dev_id) {
-    std::lock_guard<std::mutex> lk(g_dec_mu);
+    if (dev_id < 0 || dev_id >= kDevices || this != &for_device(dev_id)) return false;
+    std::lock_guard<std::mutex> lock(load_mu_);
     if (ready_) return true;
-    if (attempted_) return false;
-    attempted_ = true;
-
-    if (!cp_cann_load_symbols() || !g_cann.aclrtBinaryLoadFromData ||
-        !g_cann.aclrtBinaryGetFunction || !g_cann.aclrtLaunchKernelWithHostArgs) {
+    if (!cp_cann_load_symbols() || !g_cann.has_custom_aiv()) {
         return false;
+    }
+
+    // Fail before loading a device-bound image into the wrong slot.
+    int32_t current = -1;
+    if (aclrtGetDevice(&current) != ACL_SUCCESS || current != dev_id) {
+        if (!g_cann.aclrtSetDevice || g_cann.aclrtSetDevice(dev_id) != ACL_SUCCESS) return false;
     }
 
     BinaryLoadOptionCompat opt{};
@@ -68,10 +70,13 @@ bool H3DecRuntime::ensure_loaded(int dev_id) {
         !load("h3_audio_snakebeta_f16", fn_audio_snake_) ||
         !load("h3_audio_edge_pad_f16", fn_audio_pad_) ||
         !load("h3_audio_act1d_f16", fn_audio_act1d_)) {
+        g_cann.aclrtBinaryUnLoad(bin_);
+        bin_ = nullptr;
         return false;
     }
-    ready_ = true;
     if (dev_id == 0) fprintf(stderr, "[h3_dec] Loaded 15 text, weight and decoder AIV kernels (%zu bytes ELF)\n", H3_DEC_ELF_LEN);
+    // Publish only after every private and optional shared handle is set.
+    ready_ = true;
     return true;
 }
 

@@ -1,6 +1,8 @@
 #pragma once
 #include <acl/acl.h>
 #include <cstdint>
+#include <atomic>
+#include <mutex>
 
 namespace h3 {
 
@@ -83,8 +85,9 @@ public:
 
 private:
     H3DecRuntime() = default;
-    bool ready_ = false;
-    bool attempted_ = false;
+    static constexpr int kDevices = 16;
+    std::mutex load_mu_;
+    std::atomic<bool> ready_{false};
     aclrtBinHandle  bin_ = nullptr;
     aclrtFuncHandle fn_dwd_norm_ = nullptr;
     aclrtFuncHandle fn_dwd_qkv_ = nullptr;

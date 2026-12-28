@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 
 namespace h3 {
 
@@ -31,25 +30,27 @@ inline uint32_t choose_blocks(int32_t work, uint32_t max_b = 48U) {
     if (work <= 0) return 1U;
     return std::min(static_cast<uint32_t>(work), max_b);
 }
-std::mutex g_load_mu;
 } // namespace
 
 H3AivRuntime &H3AivRuntime::for_device(int dev_id) {
-    static H3AivRuntime insts[16];
-    int idx = (dev_id >= 0 && dev_id < 16) ? dev_id : 0;
-    return insts[idx];
+    static H3AivRuntime insts[kDevices];
+    static H3AivRuntime invalid;
+    return (dev_id >= 0 && dev_id < kDevices) ? insts[dev_id] : invalid;
 }
 
 bool H3AivRuntime::ensure_loaded(int dev_id) {
-    std::lock_guard<std::mutex> lk(g_load_mu);
+    if (dev_id < 0 || dev_id >= kDevices || this != &for_device(dev_id)) return false;
+    std::lock_guard<std::mutex> lock(load_mu_);
     if (ready_) return true;
-    if (attempted_) return false;
-    attempted_ = true;
-
-    if (!cp_cann_load_symbols() || !g_cann.aclrtBinaryLoadFromData ||
-        !g_cann.aclrtBinaryGetFunction || !g_cann.aclrtLaunchKernelWithHostArgs) {
+    if (!cp_cann_load_symbols() || !g_cann.has_custom_aiv()) {
         fprintf(stderr, "[h3_aiv dev=%d] CANN 9.3 AIV launch APIs unavailable\n", dev_id);
         return false;
+    }
+
+    // Fail before loading a device-bound image into the wrong slot.
+    int32_t current = -1;
+    if (aclrtGetDevice(&current) != ACL_SUCCESS || current != dev_id) {
+        if (!g_cann.aclrtSetDevice || g_cann.aclrtSetDevice(dev_id) != ACL_SUCCESS) return false;
     }
 
     BinaryLoadOptionCompat opt{};
@@ -94,10 +95,11 @@ bool H3AivRuntime::ensure_loaded(int dev_id) {
         !load("h3_sol_slice_bnsd_f16", fn_sol_slice_) ||
         !load("h3_sol_merge_two_lse_f16", fn_sol_merge_two_) ||
         !load("h3_euler_step_f32", fn_euler_)) {
+        g_cann.aclrtBinaryUnLoad(bin_);
+        bin_ = nullptr;
         return false;
     }
 
-    ready_ = true;
 #ifdef OMINIX_HAS_SHARED_AIV
     shared_aiv_ = ominix_aiv_get_device_handle(dev_id, nullptr);
     if (dev_id == 0) {
@@ -109,6 +111,8 @@ bool H3AivRuntime::ensure_loaded(int dev_id) {
         fprintf(stderr, "[h3_aiv] Loaded 22 dav-c220-vec AIV kernels (%zu bytes ELF)\n", H3_AIV_ELF_LEN);
     }
 #endif
+    // Publish only after every private and optional shared handle is set.
+    ready_ = true;
     return true;
 }
 

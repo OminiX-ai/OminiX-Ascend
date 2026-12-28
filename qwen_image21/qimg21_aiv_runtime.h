@@ -1,6 +1,8 @@
 #pragma once
 #include <acl/acl.h>
 #include <cstdint>
+#include <atomic>
+#include <mutex>
 
 namespace qimg21 {
 
@@ -95,8 +97,9 @@ public:
 
 private:
     Qimg21AivRuntime() = default;
-    bool ready_ = false;
-    bool attempted_ = false;
+    static constexpr int kDevices = 8;
+    std::mutex load_mu_;
+    std::atomic<bool> ready_{false};
     void *shared_aiv_ = nullptr;
     aclrtBinHandle bin_ = nullptr;
     aclrtFuncHandle fn_weights_ = nullptr;
