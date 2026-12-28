@@ -1,0 +1,3 @@
+comparison,order,shapes,wins,median,geometric_mean,min,max,base_ready_s,new_ready_s,ready_speedup
+tp8,dp2030 dp2031 dp2032 dp2033,19,19,1.451029,1.459305,1.360292,1.599715,32.135,31.57,1.017897
+dp2,dt2030 dt2031 dt2032 dt2033,19,19,1.538662,1.534918,1.405349,1.665254,28.55,29.885,0.955329

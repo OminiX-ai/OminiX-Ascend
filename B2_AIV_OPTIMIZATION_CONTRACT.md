@@ -92,6 +92,8 @@ Selecting only the short GLM W8A8 attention projections kept all eight 91,165,09
 
 The GLM query experiment matched 187,038,720 operator output bytes. Combining the query projection and rotary suffix was faster in one of 144 microbenchmarks and four of 18 decode comparisons. The separate kernels remain enabled.
 
+Testing on B2 with text-only DeepSeek showed a 1.403× replay gain over native grouped matmul when all W4-related paths were enabled. Two optional AIV paths for mHC and dispatch did not show stable incremental gains over W4 with replicated rows. They are opt-in. An independent vision test is measuring the image encoder.
+
 ## 4. Architecture target
 
 ```text
@@ -180,10 +182,12 @@ The GLM query experiment matched 187,038,720 operator output bytes. Combining th
    - [x] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
    - [x] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
    - [x] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
-   - [ ] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
+   - [x] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [ ] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
    - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
+   - [ ] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
+   - [ ] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -343,6 +347,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Test a single mixed query projection and rotation against the separate kernels. Retain the latter. One-row TP8 latency increased from 22.186 to 22.695 ms with the mixed path. Earlier scratch reuse did not consistently help.
 
+- 2026-12-28. DeepSeek column mHC and direct dispatch won all 608 and 576 isolated cases. W4 with replicated TP8 rows already captures most of the benefit. Enabling both extra paths changed 445 replay calls by a factor of 0.989. Column mHC alone reached 1.007 with inconsistent pair directions. The native-to-combined text comparison includes 445 replay, three capture and seven prefill calls, with no image inputs. A failed AIV name lookup now unloads that binary. A unit test checks each requested name against the linked vector ELF.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -403,6 +409,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/README.md` links measured inputs, limitations and instructions for recalculating paired results. `check_models.py` checks the media and Mistral evidence.
 - `docs/benchmarks/910b/910b2/projections/check_selections.py` checks shared controls and recomputes the selective projection ratios.
 - The query experiment is in `docs/benchmarks/910b/910b2/projections/query_*.csv`. The measurement package includes the isolated source transformation, build and validation checks.
+- `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/` contains separate operator, shape and token-level comparisons.
 
 ## 11. Session boot checklist
 

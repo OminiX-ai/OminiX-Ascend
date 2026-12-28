@@ -191,18 +191,14 @@ extern "C" __global__ __aicore__ void dsv41_fused_rms_norm_bf16_i8(
     g_yi8.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(y_i8_out), T * D);
     g_ysc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y_sc_out), T);
 
-    // Load & upcast gamma [5120] ONCE per AIV core!
-    DataCopy(u_gbf, g_gamma, D);
-    PipeBarrier<PIPE_ALL>();
-    Cast(u_gf, u_gbf, RoundMode::CAST_NONE, D);
-    PipeBarrier<PIPE_ALL>();
-
+    // Fetch gamma alongside the first row. The small decode path
+    // launches one block per row and may omit the INT8 outputs.
     DataCopyExtParams sc_out{1, 4, 0, 0, 0};
-
     for (int32_t r = blk_idx; r < T; r += blk_dim) {
+        if (r == blk_idx) DataCopy(u_gbf, g_gamma, D);
         DataCopy(u_xbf, g_x[r * D], D);
         PipeBarrier<PIPE_ALL>();
-
+        if (r == blk_idx) Cast(u_gf, u_gbf, RoundMode::CAST_NONE, D);
         Cast(u_xf, u_xbf, RoundMode::CAST_NONE, D);
         PipeBarrier<PIPE_V>();
 
@@ -223,6 +219,10 @@ extern "C" __global__ __aicore__ void dsv41_fused_rms_norm_bf16_i8(
         Cast(u_xbf, u_xf, RoundMode::CAST_RINT, D);
         PipeBarrier<PIPE_ALL>();
         DataCopy(g_ybf[r * D], u_xbf, D);
+        if (!y_i8_out) {
+            PipeBarrier<PIPE_ALL>();
+            continue;
+        }
 
         // 3. Bit-exact DynamicQuant(INT8) on the BF16-rounded values (matches `aclnnRmsNorm -> aclnnDynamicQuant`!)
         //    Rounds in FP32 -> INT32 (CAST_RINT) before FP16 -> INT8 so zero FP16 truncation error!
@@ -1887,4 +1887,197 @@ extern "C" __global__ __aicore__ void dsv41_store_compressed(
     GM_ADDR cache, GM_ADDR keys, GM_ADDR scales, int64_t rows, int64_t capacity) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     dsv41_compressor::store(latent, index, cos, sin, slots, cache, keys, scales, rows, capacity);
+}
+
+// The hidden update has no reduction along the channel dimension. Keep
+// each run of 64 FP32 elements intact. A second single-row kernel does
+// the original RMSNorm and optional INT8 quantization in channel order.
+template <int Lanes>
+__aicore__ inline void collapse_columns(GM_ADDR hidden, GM_ADDR residual, GM_ADDR output, GM_ADDR post,
+                                        GM_ADDR pre, GM_ADDR next, GM_ADDR mix, GM_ADDR shared, int t) {
+    constexpr int D = 5120, C = D / Lanes, H = 4;
+    static_assert(C % 64 == 0 && C <= 2560);
+    int index = GetBlockIdx();
+    if (index >= t * Lanes) return;
+    int row = index / Lanes;
+    int col = (index % Lanes) * C;
+    GlobalTensor<bfloat16_t> x, y, f, g, z;
+    GlobalTensor<float> R, P, Q;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(hidden));
+    y.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(next));
+    f.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(output));
+    g.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(mix));
+    R.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(residual));
+    P.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(post));
+    Q.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(pre));
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> xb, fb, zb, xf, ff, a, b, rb, pb, qb;
+    pipe.InitBuffer(xb, H * C * 2);
+    pipe.InitBuffer(fb, C * 2);
+    pipe.InitBuffer(zb, C * 2);
+    pipe.InitBuffer(xf, H * C * 4);
+    pipe.InitBuffer(ff, C * 4);
+    pipe.InitBuffer(a, H * C * 4);
+    pipe.InitBuffer(b, H * C * 4);
+    pipe.InitBuffer(rb, 64);
+    pipe.InitBuffer(pb, 32);
+    pipe.InitBuffer(qb, 32);
+    auto ub = xb.Get<bfloat16_t>(), ob = fb.Get<bfloat16_t>(), sb = zb.Get<bfloat16_t>();
+    auto src = xf.Get<float>(), tmp = ff.Get<float>(), posts = a.Get<float>(),
+         products = b.Get<float>();
+    auto hr = rb.Get<float>(), hp = pb.Get<float>(), pm = qb.Get<float>();
+    DataCopyExtParams vec4{1, 16, 0, 0, 0};
+    DataCopyPadExtParams<float> pad{false, 0, 0, 0.f};
+    DataCopy(hr, R[row * 16], 16);
+    DataCopyPad(hp, P[row * 4], vec4, pad);
+    DataCopyPad(pm, Q[row * 4], vec4, pad);
+    DataCopy(ob, f[row * D + col], C);
+    if (shared != nullptr) {
+        z.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(shared));
+        DataCopy(sb, z[row * D + col], C);
+    }
+    constexpr int gap = (D - C) / 16;
+    DataCopy(ub, x[row * D * H + col], DataCopyParams{H, C / 16, gap, 0});
+    PipeBarrier<PIPE_ALL>();
+    Cast(tmp, ob, RoundMode::CAST_NONE, C);
+    Cast(src, ub, RoundMode::CAST_NONE, H * C);
+    if (shared != nullptr) {
+        Cast(products, sb, RoundMode::CAST_NONE, C);
+        PipeBarrier<PIPE_V>();
+        // Match the standalone BF16 add before mixing residuals.
+        Add(tmp, tmp, products, C);
+        PipeBarrier<PIPE_V>();
+        Cast(ob, tmp, RoundMode::CAST_RINT, C);
+        PipeBarrier<PIPE_V>();
+        Cast(tmp, ob, RoundMode::CAST_NONE, C);
+    }
+    PipeBarrier<PIPE_V>();
+#pragma unroll
+    for (int h = 0; h < H; h++)
+        Muls(posts[h * C], tmp, hp.GetValue(h), C);
+    PipeBarrier<PIPE_V>();
+#pragma unroll
+    for (int j = 0; j < H; j++) {
+#pragma unroll
+        for (int h = 0; h < H; h++)
+            Muls(products[h * C], src[j * C], hr.GetValue(j * H + h), C);
+        PipeBarrier<PIPE_V>();
+        Add(posts, posts, products, H * C);
+        PipeBarrier<PIPE_V>();
+    }
+    Cast(ub, posts, RoundMode::CAST_RINT, H * C);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(y[row * D * H + col], ub, DataCopyParams{H, C / 16, 0, gap});
+    Cast(posts, ub, RoundMode::CAST_NONE, H * C);
+    PipeBarrier<PIPE_V>();
+    Muls(tmp, posts, pm.GetValue(0), C);
+#pragma unroll
+    for (int h = 1; h < H; h++) {
+        PipeBarrier<PIPE_V>();
+        Axpy(tmp, posts[h * C], pm.GetValue(h), C);
+    }
+    PipeBarrier<PIPE_V>();
+    Cast(ob, tmp, RoundMode::CAST_RINT, C);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(g[row * D + col], ob, C);
+}
+
+extern "C" __global__ __aicore__ void dsv41_post_columns(GM_ADDR x, GM_ADDR r, GM_ADDR out,
+                                                         GM_ADDR post, GM_ADDR pre, GM_ADDR next,
+                                                         GM_ADDR mix, GM_ADDR shared, int64_t rows,
+                                                         int64_t lanes) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    if (rows <= 0 || rows > 24 || rows * lanes != GetBlockNum()) return;
+    if (lanes == 2)
+        collapse_columns<2>(x, r, out, post, pre, next, mix, shared, rows);
+    else if (lanes == 4)
+        collapse_columns<4>(x, r, out, post, pre, next, mix, shared, rows);
+    else if (lanes == 8)
+        collapse_columns<8>(x, r, out, post, pre, next, mix, shared, rows);
+}
+
+// A single token selects six distinct global experts. Each selected
+// local expert therefore has exactly one row. Its compact row is the
+// number of selected local IDs smaller than its own ID.
+extern "C" __global__ __aicore__ void dsv41_dispatch_one(GM_ADDR logits, GM_ADDR bias, GM_ADDR hidden,
+                                                         GM_ADDR expanded, GM_ADDR indices,
+                                                         GM_ADDR counts, GM_ADDR probabilities,
+                                                         int64_t first, int64_t local, uint64_t bits) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int H = 5120, E = 384, K = 6;
+    if (first < 0 || local != 48 || first + local > E) return;
+    TPipe pipe;
+    ominix_router::Router<ominix_router::DeepSeek, E, 1> router;
+    router.init(pipe, logits, bias, E, bits);
+    TBuf<TPosition::VECCALC> id_buf, wt_buf, out_buf, count_buf, row_buf;
+    pipe.InitBuffer(id_buf, 32);
+    pipe.InitBuffer(wt_buf, 32);
+    pipe.InitBuffer(out_buf, 32);
+    pipe.InitBuffer(count_buf, 48 * 8);
+    pipe.InitBuffer(row_buf, H * 2);
+    auto ids = id_buf.Get<int32_t>();
+    auto weights = wt_buf.Get<float>();
+    auto masked = out_buf.Get<uint16_t>();
+    auto hist = count_buf.Get<int32_t>();
+    auto row = row_buf.Get<uint16_t>();
+    GlobalTensor<uint16_t> x, y, probs;
+    GlobalTensor<int32_t> group, row_id;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(hidden));
+    y.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(expanded));
+    probs.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(probabilities));
+    group.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(counts));
+    row_id.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(indices));
+    union {
+        uint32_t u;
+        float f;
+    } scale;
+    scale.u = static_cast<uint32_t>(bits);
+    router.load(0, 1);
+    DataCopy(row, x, H);
+    Duplicate(hist, int32_t(0), 96);
+    router.compute(1);
+    auto ranks = router.ranked.Get<float>();
+    auto scores = router.score_buf.Get<float>();
+    ominix_router::rank128(router.choice_buf.Get<float>(), router.iota_buf.Get<int32_t>(), ranks,
+                           router.work.Get<float>(), E, K);
+    PipeBarrier<PIPE_ALL>();
+    uint64_t present = 0;
+    int active = 0;
+    int local_id[K];
+    float selected[K];
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int id = router.ranked.Get<int32_t>().GetValue(2 * j + 1);
+        const int expert = (id >= 0 && id < E) ? id : 0;
+        const int index = expert - first;
+        local_id[j] = index;
+        selected[j] = scores.GetValue(expert);
+        sum += selected[j];
+        if (index >= 0 && index < local) {
+            present |= uint64_t(1) << index;
+            hist.SetValue(index * 2, 1);
+            ++active;
+        }
+    }
+    const int lane = GetBlockIdx();
+    const int blocks = GetBlockNum();
+    for (int i = lane; i < active; i += blocks)
+        DataCopy(y[i * H], row, H);
+    if (lane != 0) return;
+    float inv = sum > 0.f ? scale.f / sum : 0.f;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int index = local_id[j];
+        int pos = -1;
+        if (index >= 0 && index < local) pos = GetBitCount<1>(present & ((uint64_t(1) << index) - 1));
+        ids.SetValue(j, pos);
+        weights.SetValue(j, pos >= 0 ? selected[j] * inv : 0.0f);
+    }
+    PipeBarrier<PIPE_ALL>();
+    Cast(out_buf.Get<bfloat16_t>(), weights, RoundMode::CAST_RINT, K);
+    DataCopyPad(row_id, ids, DataCopyExtParams{1, K * 4, 0, 0, 0});
+    DataCopy(group, hist, local * 2);
+    PipeBarrier<PIPE_ALL>();
+    DataCopyPad(probs, masked, DataCopyExtParams{1, K * 2, 0, 0, 0});
 }

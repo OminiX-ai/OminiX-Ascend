@@ -215,6 +215,8 @@ pub struct CustomAivKernels {
     pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
     pub fn_mhc_collapse_norm: AclrtFuncHandle,
     pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
+    pub fn_dispatch_one: AclrtFuncHandle,
+    pub fn_post_columns: AclrtFuncHandle,
     pub fn_pack_live_bf16_384: AclrtFuncHandle,
     pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
     pub fn_unpack_mask_bf16_384: AclrtFuncHandle,
@@ -255,6 +257,18 @@ impl CustomAivKernels {
             Ok(fh)
         };
 
+        let kernels = Self::resolve(bin_handle, get_fn);
+        if kernels.is_err() {
+            // A partial table will never reach DeviceCtx::drop.
+            let _ = unsafe { aclrtBinaryUnLoad(bin_handle) };
+        }
+        kernels
+    }
+
+    fn resolve(
+        bin_handle: AclrtBinHandle,
+        get_fn: impl Fn(&str) -> Result<AclrtFuncHandle>,
+    ) -> Result<Self> {
         Ok(Self {
             bin_handle,
             fn_router: get_fn("dsv41_fused_router")?,
@@ -285,6 +299,8 @@ impl CustomAivKernels {
             fn_kv_norm_rope_scatter: get_fn("dsv41_fused_kv_norm_rope_scatter")?,
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
+            fn_dispatch_one: get_fn("dsv41_dispatch_one")?,
+            fn_post_columns: get_fn("dsv41_post_columns")?,
             fn_pack_live_bf16_384: get_fn("dsv41_pack_live_bf16_384")?,
             fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
             fn_unpack_route_small_bf16: get_fn("dsv41_unpack_route_small_bf16")?,
@@ -292,6 +308,20 @@ impl CustomAivKernels {
             fn_unpack_mask_bf16_384: get_fn("dsv41_fused_unpack_mask_bf16_384")?,
         })
     }
+}
+
+// Exercise the complete lookup list without initializing CANN or a device.
+// The installed CANN linker emits NUL-delimited kernel symbol names.
+#[test]
+fn aiv_lookup_names_are_in_the_linked_image() {
+    let names: std::collections::HashSet<_> = DSV41_AIV_KERNELS_ELF
+        .split(|&byte| byte == 0)
+        .collect();
+    CustomAivKernels::resolve(ptr::null_mut(), |name| {
+        anyhow::ensure!(names.contains(name.as_bytes()), "missing AIV symbol {name}");
+        Ok(ptr::null_mut())
+    })
+    .unwrap();
 }
 
 pub struct DeviceCtx {
@@ -324,6 +354,8 @@ pub struct DeviceCtx {
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
     mixed_w4: Option<w4a16::Kernel>,
+    enable_dispatch_one: bool,
+    enable_columns: bool,
     /// Shared unified Ascend C AIV kernels from `ominix-aiv-kernels`.
     pub shared_aiv: ominix_aiv::AivKernels,
 }
@@ -391,6 +423,10 @@ impl DeviceCtx {
             eager_pinned_off: 0,
             custom_aiv,
             mixed_w4: w4a16::Kernel::load(DType::BF16, device_id),
+            enable_dispatch_one: std::env::var("DSV41_DISPATCH_ONE").as_deref() == Ok("1")
+                && std::env::var_os("DSV41_DISPATCH_ONE_DISABLE").is_none(),
+            enable_columns: std::env::var("DSV41_COLUMNS").as_deref() == Ok("1")
+                && std::env::var_os("DSV41_COLUMNS_DISABLE").is_none(),
             shared_aiv,
         })
     }
@@ -5612,6 +5648,216 @@ pub mod ops {
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_mhc_collapse_norm)",
         )
+    }
+
+    /// Kernel argument lists below consist solely of 64-bit words. All
+    /// layout checks precede the first launch, whose writes may alias the
+    /// next kernel's input. Propagate runtime errors without retrying.
+    unsafe fn launch_words(
+        ctx: &DeviceCtx,
+        handle: AclrtFuncHandle,
+        blocks: u32,
+        args: &mut [u64],
+        name: &str,
+    ) -> Result<()> {
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    handle,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    args.as_mut_ptr().cast(),
+                    std::mem::size_of_val(args),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            name,
+        )
+    }
+
+    fn post_lanes(rows: i64, shared: bool) -> Option<i64> {
+        match rows {
+            1 => Some(8),
+            2..=5 => Some(4),
+            6..=8 => Some(2),
+            9..=24 if shared => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Decode at small T. Each AIV handles a contiguous range of channels
+    /// across all four residual streams. The second launch reuses the norm
+    /// output as its input, preserving the original order of both reductions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_post(
+        ctx: &mut DeviceCtx,
+        hidden: &Tensor,
+        residual: &Tensor,
+        output: &mut Tensor,
+        shared: Option<&Tensor>,
+        post: &Tensor,
+        pre: &Tensor,
+        gamma: &Tensor,
+        next: &mut Tensor,
+        norm: &mut Tensor,
+        quant: Option<(&mut Tensor, &mut Tensor)>,
+        eps: f32,
+    ) -> Result<()> {
+        let rows = hidden.shape[0];
+        let dev = ctx.device_id;
+        let bf = |x: &Tensor, shape: &[i64]| super::aicore::valid(dev, x, DType::BF16, shape);
+        let fp = |x: &Tensor, shape: &[i64]| super::aicore::valid(dev, x, DType::F32, shape);
+        let lanes = post_lanes(rows, shared.is_some()).filter(|_| {
+            ctx.enable_columns
+                && ctx.mixed_w4.is_some()
+                && bf(hidden, &[rows, 4, 5120])
+                && (fp(residual, &[rows, 16]) || fp(residual, &[rows, 4, 4]))
+                && bf(output, &[rows, 5120])
+                && shared.is_none_or(|x| bf(x, &[rows, 5120]))
+                && fp(post, &[rows, 4])
+                && fp(pre, &[rows, 4])
+                && bf(gamma, &[5120])
+                && bf(next, &[rows, 4, 5120])
+                && bf(norm, &[rows, 5120])
+                && quant.as_ref().is_none_or(|(x, sc)| {
+                    super::aicore::valid(dev, x, DType::I8, &[rows, 5120]) && fp(sc, &[rows])
+                })
+        });
+        let Some(lanes) = lanes else {
+            if let Some(extra) = shared {
+                inplace_add(ctx, output, extra, 1.0)?;
+            }
+            return dsv41_fused_mhc_post_collapse_norm(
+                ctx, hidden, residual, output, post, pre, gamma, next, norm, quant, eps,
+            );
+        };
+        let (i8_out, scale) = quant.map_or((0, 0), |(x, sc)| (x.buf.ptr as u64, sc.buf.ptr as u64));
+        let mut args = [
+            hidden.buf.ptr as u64,
+            residual.buf.ptr as u64,
+            output.buf.ptr as u64,
+            post.buf.ptr as u64,
+            pre.buf.ptr as u64,
+            next.buf.ptr as u64,
+            norm.buf.ptr as u64,
+            shared.map_or(0, |x| x.buf.ptr as u64),
+            rows as u64,
+            lanes as u64,
+        ];
+        let mut finish = [
+            norm.buf.ptr as u64,
+            gamma.buf.ptr as u64,
+            norm.buf.ptr as u64,
+            i8_out,
+            scale,
+            rows as u64,
+            eps.to_bits() as u64,
+        ];
+        unsafe {
+            launch_words(
+                ctx,
+                ctx.custom_aiv.fn_post_columns,
+                (rows * lanes) as u32,
+                &mut args,
+                "dsv41_post_columns",
+            )?;
+            launch_words(
+                ctx,
+                ctx.custom_aiv.fn_rms_norm_bf16_i8,
+                rows as u32,
+                &mut finish,
+                "dsv41_fused_rms_norm_bf16_i8",
+            )?;
+        }
+        if dev == 0 {
+            static ATTN: std::sync::Once = std::sync::Once::new();
+            static FFN: std::sync::Once = std::sync::Once::new();
+            let once = if shared.is_some() { &FFN } else { &ATTN };
+            once.call_once(|| {
+                tracing::info!(
+                    "DeepSeek column mHC launched on 910B2, rows={rows}, lanes={lanes}, shared={}",
+                    shared.is_some()
+                )
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_post_lanes_fit_910b2() {
+        assert_eq!(post_lanes(0, true), None);
+        for (shared, limit) in [(false, 8), (true, 24)] {
+            for rows in 1..=limit {
+                let n = post_lanes(rows, shared).unwrap();
+                assert!(matches!(n, 2 | 4 | 8));
+                assert_eq!(5120 % (64 * n), 0);
+                assert!(n * rows <= 48);
+            }
+            assert_eq!(post_lanes(limit + 1, shared), None);
+        }
+    }
+
+    /// Fuse K=6 selection and local expansion. For one token all selected
+    /// experts are unique, so no prefix scan or full top-k ID output is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_dispatch_one(
+        ctx: &DeviceCtx,
+        logits: &Tensor,
+        bias: &Tensor,
+        hidden: &Tensor,
+        expanded: &mut Tensor,
+        row_id: &mut Tensor,
+        counts: &mut Tensor,
+        masked: &mut Tensor,
+        first: i64,
+        scale: f32,
+    ) -> Result<bool> {
+        let &[local] = counts.shape.as_slice() else {
+            return Ok(false);
+        };
+        let id = ctx.device_id;
+        if !ctx.enable_dispatch_one
+            || ctx.mixed_w4.is_none()
+            || local != 48
+            || !(0..=384 - local).contains(&first)
+            || !super::aicore::valid(id, logits, DType::BF16, &[1, 384])
+            || !super::aicore::valid(id, bias, DType::F32, &[384])
+            || !super::aicore::valid(id, hidden, DType::BF16, &[1, 5120])
+            || !super::aicore::valid(id, expanded, DType::BF16, &[6, 5120])
+            || !super::aicore::valid(id, row_id, DType::I32, &[6])
+            || !super::aicore::valid(id, counts, DType::I64, &[local])
+            || !super::aicore::valid(id, masked, DType::BF16, &[1, 6])
+        {
+            return Ok(false);
+        }
+        let mut args = [
+            logits.buf.ptr as u64,
+            bias.buf.ptr as u64,
+            hidden.buf.ptr as u64,
+            expanded.buf.ptr as u64,
+            row_id.buf.ptr as u64,
+            counts.buf.ptr as u64,
+            masked.buf.ptr as u64,
+            first as u64,
+            local as u64,
+            scale.to_bits() as u64,
+        ];
+        unsafe {
+            launch_words(
+                ctx,
+                ctx.custom_aiv.fn_dispatch_one,
+                2,
+                &mut args,
+                "dsv41_dispatch_one",
+            )?;
+        }
+        if id == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("DeepSeek one-token expert dispatch launched on 910B2"));
+        }
+        Ok(true)
     }
 
     /// Custom Ascend C single-pass `mhc_post + mhc_collapse + rms_norm (+ optional dynamic_quant I8)`.

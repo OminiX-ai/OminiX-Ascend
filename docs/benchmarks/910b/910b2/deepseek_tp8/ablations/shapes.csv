@@ -1,0 +1,3 @@
+comparison,order,shapes,wins,median,geometric_mean,min,max,base_ready_s,new_ready_s,ready_speedup
+tp8,dp2020 dp2021 dp2022 dp2023,19,8,0.984333,0.988319,0.828592,1.096618,31.04,32.175,0.964724
+dp2,dt2020 dt2021 dt2022 dt2023,19,5,0.991297,0.984443,0.869971,1.091063,30.825,29.825,1.033529

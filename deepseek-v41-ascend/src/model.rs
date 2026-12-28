@@ -3982,20 +3982,31 @@ impl ExpertScratch {
     }
 }
 
+enum W4Route<'a> {
+    Packed(&'a Tensor),
+    // Only one replicated row. No inter-rank packet is necessary.
+    Single {
+        logits: &'a Tensor,
+        bias: &'a Tensor,
+        hidden: &'a Tensor,
+        scale: f32,
+    },
+}
+
 /// Local W4A16 expert phase shared by ordinary and two-batch overlap
 /// execution. The caller owns any padded suffix required by HCCL.
 #[allow(clippy::too_many_arguments)]
 fn run_w4a16_experts(
     ctx: &mut DeviceCtx,
     w4a16: &crate::weights::W4A16GroupExperts,
-    pack_ep: &Tensor,
+    route: W4Route<'_>,
     routed_rows: &mut Tensor,
     k: i64,
     n_experts: i64,
     first_exp: i64,
     last_exp: i64,
 ) -> Result<()> {
-    let t_ep = pack_ep.shape[0];
+    let t_ep = routed_rows.shape[0];
     let h = routed_rows.shape[1];
     let n_local_experts = last_exp - first_exp;
     let num_pairs = t_ep * k;
@@ -4005,17 +4016,38 @@ fn run_w4a16_experts(
     let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
     let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
     if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t_ep) && n_local_experts <= 64 && h == 5120 && k == 6 {
-        ops::dsv41_unpack_route_small_bf16(
-            ctx,
-            pack_ep,
-            &mut expanded_x_bf16,
-            &mut expanded_row_idx,
-            &mut expert_tokens,
-            &mut masked_w_bf16,
-            first_exp,
-            last_exp,
-        )?;
+        let mut fallback;
+        let packed = match route {
+            W4Route::Packed(p) => Some(p),
+            W4Route::Single { logits, bias, hidden, scale } => {
+                if ops::try_dispatch_one(
+                    ctx, logits, bias, hidden, &mut expanded_x_bf16, &mut expanded_row_idx,
+                    &mut expert_tokens, &mut masked_w_bf16, first_exp, scale,
+                )? {
+                    None
+                } else {
+                    fallback = ctx.arena_alloc(&[1, 10304], DType::I8)?;
+                    ops::pack_router_bf16_counted(ctx, logits, bias, hidden, &mut fallback, scale, None)?;
+                    Some(&fallback)
+                }
+            }
+        };
+        if let Some(pack_ep) = packed {
+            ops::dsv41_unpack_route_small_bf16(
+                ctx,
+                pack_ep,
+                &mut expanded_x_bf16,
+                &mut expanded_row_idx,
+                &mut expert_tokens,
+                &mut masked_w_bf16,
+                first_exp,
+                last_exp,
+            )?;
+        }
     } else {
+        let W4Route::Packed(pack_ep) = route else {
+            anyhow::bail!("single-token routing requires a small W4A16 expert bank");
+        };
         let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
         let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
         ops::dsv41_fused_unpack_mask_bf16_384(
@@ -4098,7 +4130,7 @@ fn run_moe_ep_zerosync<F>(
     routed_scaling_factor: f32,
     ffn_out_sp: &mut Tensor, // [t_local, H] BF16
     mut aux_tail: F,
-) -> Result<()>
+) -> Result<Tensor>
 where
     F: FnMut(&mut DeviceCtx) -> Result<()>,
 {
@@ -4250,36 +4282,6 @@ where
             )?;
         }
         RoutedExpertsWeights::W4A16Group32(w4a16) => {
-            let pack_bytes = 10304i64; // 64B-aligned: 10240 (x_bf16) + 24 (topk_ids) + 24 (norm_w) + 16 pad
-            let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
-            ops::pack_router_bf16_counted(
-                ctx,
-                &logits_bf16,
-                &layer.gate_bias,
-                x_norm_sp,
-                &mut pack_sp,
-                routed_scaling_factor,
-                local_count.filter(|_| {
-                    t_ep <= ops::MAX_EXPERT_EXPANSION_ROWS && n_local_experts <= 64 && h == 5120 && k == 6
-                }),
-            )?;
-
-            // The gate and its inputs are identical on all eight ranks.
-            // Each worker can dispatch locally to its own expert shard.
-            let pack_ep = if replicated {
-                pack_sp
-            } else {
-                let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
-                ep_comm.all_gather(
-                    pack_sp.buf.ptr,
-                    pack_ep.buf.ptr,
-                    (t_local * pack_bytes) as u64,
-                    DType::I8,
-                    ctx.stream,
-                )?;
-                pack_ep
-            };
-
             // With one sequence-parallel row per rank, skip trailing TP
             // padding when the EP all-gather is the same contiguous group.
             // HCCL still sends and receives the original number of rows.
@@ -4288,13 +4290,56 @@ where
                 Some(n) if t_local == 1 && n > 0 && n < gathered => n,
                 _ => gathered,
             };
+            let packets;
+            let route = if replicated && t_local == 1 && local_count.is_none()
+                && n_local_experts == 48 && h == 5120 && k == 6
+            {
+                W4Route::Single {
+                    logits: &logits_bf16,
+                    bias: &layer.gate_bias,
+                    hidden: x_norm_sp,
+                    scale: routed_scaling_factor,
+                }
+            } else {
+                let pack_bytes = 10304i64; // 64B-aligned: 10240 (x_bf16) + 24 (topk_ids) + 24 (norm_w) + 16 pad
+                let mut pack_sp = ctx.arena_alloc(&[t_local, pack_bytes], DType::I8)?;
+                ops::pack_router_bf16_counted(
+                    ctx,
+                    &logits_bf16,
+                    &layer.gate_bias,
+                    x_norm_sp,
+                    &mut pack_sp,
+                    routed_scaling_factor,
+                    local_count.filter(|_| {
+                        gathered <= ops::MAX_EXPERT_EXPANSION_ROWS && n_local_experts <= 64 && h == 5120 && k == 6
+                    }),
+                )?;
+
+                // The gate and its inputs are identical on all eight ranks.
+                // Each worker can dispatch locally to its own expert shard.
+                let full = if replicated {
+                    pack_sp
+                } else {
+                    let pack_ep = ctx.arena_alloc(&[gathered, pack_bytes], DType::I8)?;
+                    ep_comm.all_gather(
+                        pack_sp.buf.ptr,
+                        pack_ep.buf.ptr,
+                        (t_local * pack_bytes) as u64,
+                        DType::I8,
+                        ctx.stream,
+                    )?;
+                    pack_ep
+                };
+                packets = full.slice_dim0(0, t_ep);
+                W4Route::Packed(&packets)
+            };
             if t_ep < gathered {
                 ops::zero_tensor(ctx, &mut routed_ep.slice_dim0(t_ep, gathered - t_ep))?;
             }
             run_w4a16_experts(
                 ctx,
                 w4a16,
-                &pack_ep.slice_dim0(0, t_ep),
+                route,
                 &mut routed_ep.slice_dim0(0, t_ep),
                 k,
                 n_experts,
@@ -4316,8 +4361,9 @@ where
         )?;
     }
     ctx.join_aux()?;
-    ops::inplace_add(ctx, ffn_out_sp, &shared_out_sp, 1.0)?;
-    Ok(())
+    // The caller consumes the shared contribution before the next
+    // arena reset. A short decode can combine it with the FFN post.
+    Ok(shared_out_sp)
 }
 
 /// Persistent buffers below `loop_mark` for `AlltoAllV` fallback (only used when `t_ep > ZEROSYNC_MOE_MAX_T_EP`).
@@ -4719,7 +4765,7 @@ fn run_decode_graph_body(
     if !replicated {
         ops::zero_tensor(ctx, &mut o_b_pad)?;
     }
-    let o_b_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
+    let mut o_b_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut ffn_out_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
 
     let mut q_a = ctx.arena_alloc(&[bc, tc.q_lora_rank as i64], DType::BF16)?;
@@ -5187,14 +5233,14 @@ fn run_decode_graph_body(
             )?;
         }
 
-        // 2i+2j. Join Attention `mhc_pre_sinkhorn_v2` on `aux_stream`, then run SINGLE-PASS fused
-        //        `mhc_post(attn) + collapse(next_pre) + ffn_rms_norm + dynamic_quant(I8)`!
+        // 2i+2j. Join attention and update the mHC streams, FFN norm and INT8 inputs.
         ctx.join_aux()?;
-        ops::dsv41_fused_mhc_post_collapse_norm(
+        ops::decode_post(
             ctx,
             &hidden_sp,
             &h_res_sp,
-            &o_b_sp,
+            &mut o_b_sp,
+            None,
             &h_post_sp,
             &next_pre_sp,
             &layer.ffn_norm,
@@ -5209,7 +5255,7 @@ fn run_decode_graph_body(
         // Attention has joined. MoE inputs and the residuals precede loop_mark.
         ctx.arena_reset_to(loop_mark);
         // 2k. Zero-Sync EP MoE (with FFN `mhc_pre_sinkhorn_v2` overlapped on `aux_stream` right after `shared_experts`!)
-        run_moe_ep_zerosync(
+        let shared = run_moe_ep_zerosync(
             ctx,
             &x_norm_sp,
             &x_i8_sp,
@@ -5250,15 +5296,17 @@ fn run_decode_graph_body(
         // 2l. Fused FFN `mhc_post + next-layer attn collapse + next attn_norm` (or final `weights.norm` on L39!)
         if layer_idx + 1 < weights.layers.len() {
             if weights.layers[layer_idx + 1].role.engram_slot.is_some() {
+                ops::inplace_add(ctx, &mut ffn_out_sp, &shared, 1.0)?;
                 let h_res_3d = h_res_sp.borrowed_view(&[tl, hc, hc]);
                 ops::mhc_post(ctx, &hidden_sp, &h_res_3d, &ffn_out_sp, &h_post_sp, &mut hidden_next_sp)?;
                 x_norm_ready = false;
             } else {
-                ops::dsv41_fused_mhc_post_collapse_norm(
+                ops::decode_post(
                     ctx,
                     &hidden_sp,
                     &h_res_sp,
-                    &ffn_out_sp,
+                    &mut ffn_out_sp,
+                    Some(&shared),
                     &h_post_sp,
                     &next_pre_sp,
                     &weights.layers[layer_idx + 1].attn_norm,
@@ -5270,11 +5318,12 @@ fn run_decode_graph_body(
                 x_norm_ready = true;
             }
         } else {
-            ops::dsv41_fused_mhc_post_collapse_norm(
+            ops::decode_post(
                 ctx,
                 &hidden_sp,
                 &h_res_sp,
-                &ffn_out_sp,
+                &mut ffn_out_sp,
+                Some(&shared),
                 &h_post_sp,
                 &next_pre_sp,
                 &weights.norm,
@@ -6231,7 +6280,7 @@ fn tbo_mb_moe_compute(
             run_w4a16_experts(
                 ctx,
                 w4a16,
-                pack_ep,
+                W4Route::Packed(pack_ep),
                 routed_ep,
                 k,
                 n_experts,
@@ -8135,7 +8184,7 @@ fn run_rank_step_eager(
             )
         };
         if use_zerosync_moe {
-            run_moe_ep_zerosync(
+            let shared = run_moe_ep_zerosync(
                 ctx,
                 &x_norm_sp,
                 &x_i8_sp,
@@ -8152,6 +8201,7 @@ fn run_rank_step_eager(
                 pre_ffn,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_zerosync"))?;
+            ops::inplace_add(ctx, &mut ffn_out_sp, &shared, 1.0)?;
         } else {
             run_moe_ep_alltoallv(
                 ctx,
