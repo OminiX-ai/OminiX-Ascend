@@ -1,4 +1,5 @@
 pub mod ffi;
+pub(crate) mod vision_aiv;
 #[path = "../../../ascend_kernels/aicore.rs"]
 mod aicore;
 #[path = "../../../ascend_kernels/device_init.rs"]
@@ -218,6 +219,11 @@ pub struct CustomAivKernels {
     pub fn_mhc_collapse_norm: AclrtFuncHandle,
     pub fn_mhc_post_collapse_norm: AclrtFuncHandle,
     pub fn_dispatch_one: AclrtFuncHandle,
+    pub fn_vision_merge: AclrtFuncHandle,
+    pub fn_vision_qkv: AclrtFuncHandle,
+    pub fn_vision_softmax: AclrtFuncHandle,
+    pub fn_vision_ffn: AclrtFuncHandle,
+    pub fn_vision_down: AclrtFuncHandle,
     pub fn_post_columns: AclrtFuncHandle,
     pub fn_pack_live_bf16_384: AclrtFuncHandle,
     pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
@@ -302,6 +308,11 @@ impl CustomAivKernels {
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
             fn_dispatch_one: get_fn("dsv41_dispatch_one")?,
+            fn_vision_merge: get_fn("dsv41_vision_merge")?,
+            fn_vision_qkv: get_fn("dsv41_vision_qkv")?,
+            fn_vision_softmax: get_fn("dsv41_vision_softmax")?,
+            fn_vision_ffn: get_fn("dsv41_vision_ffn")?,
+            fn_vision_down: get_fn("dsv41_vision_down")?,
             fn_post_columns: get_fn("dsv41_post_columns")?,
             fn_pack_live_bf16_384: get_fn("dsv41_pack_live_bf16_384")?,
             fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
@@ -5628,7 +5639,7 @@ pub mod ops {
     /// Kernel argument lists below consist solely of 64-bit words. All
     /// layout checks precede the first launch, whose writes may alias the
     /// next kernel's input. Propagate runtime errors without retrying.
-    unsafe fn launch_words(
+    pub(super) unsafe fn launch_words(
         ctx: &DeviceCtx,
         handle: AclrtFuncHandle,
         blocks: u32,

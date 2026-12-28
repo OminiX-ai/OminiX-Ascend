@@ -1,6 +1,6 @@
-//! DeepSeek-V4.1 native multimodal vision encoder (`deepseek_v41_vision`) for Huawei Ascend 910B1.
+//! DeepSeek-V4.1 native multimodal vision encoder (`deepseek_v41_vision`) for Huawei Ascend 910B.
 //!
-//! Pure-Rust + direct CANN 9.3 ACLNN implementation matching `OminiX-DS4F-MLX` and
+//! Pure-Rust + CANN 9.3 ACLNN and 910B2 AIV implementation matching `OminiX-DS4F-MLX` and
 //! `deepseek-ai/DeepSeek-V4.1-Flash` (`inference/image_processor.py` & `inference/vision.py`):
 //!
 //! 1. Pure-Rust image decoding & preprocessing (`image` crate, zero Python / zero system C deps):
@@ -8,7 +8,7 @@
 //!    - Smart resize (`min_pixels=295936`, `patch_size=14`, `downsample_ratio=3`, `max_image_tokens=1024`),
 //!      centered gray `(127, 127, 127)` letterbox pad (`PIL.ImageOps.pad`), normalization
 //!      `mean=[0.5, 0.5, 0.5]`, `std=[0.5, 0.5, 0.5]`, and CHW `[3, 14, 14]` patch flattening (`588` dims).
-//! 2. 32-layer Vision Transformer (`ViT`) executed on Ascend 910B1 NPU (Device 0):
+//! 2. 32-layer Vision Transformer (`ViT`) executed on Ascend 910B NPU (Device 0):
 //!    - `vision.patch_embed.proj` (`[1024, 588]` + bias)
 //!    - 2D axial RoPE (`theta=10000`, `rope_dim = head_dim / 2 = 32`: 16 height + 16 width frequencies)
 //!    - `blocks.0..31`: `RMSNorm(1e-6)` -> fused `wqkv` (`[3072, 1024]` + bias) -> full bidirectional tiled SDPA
@@ -23,10 +23,13 @@
 //!    - Sentinel token layout: `[image_start] + ([patch x n_llm_w] + [image_newline]) x n_llm_h + [image_end]`
 //!      producing `[n_llm_h * (n_llm_w + 1) + 2, 5120]` BF16 embeddings aligned 1:1 with `image_token_id = 129264`.
 
+mod blocks;
+
 use crate::cann::ffi::ACL_FORMAT_ND;
 use crate::cann::{ops, DType, DeviceCtx, Tensor};
 use anyhow::{anyhow, bail, Context, Result};
 use half::bf16;
+use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -495,6 +498,28 @@ fn bicubic_weight(x: f64) -> f64 {
     }
 }
 
+fn parallel_preprocess() -> bool {
+    std::env::var_os("DSV41_VISION_CPU_SERIAL").is_none() && rayon::current_num_threads() > 1
+}
+
+fn image_rows<T: Send>(
+    data: &mut [T],
+    stride: usize,
+    min_rows: usize,
+    apply: impl Fn(usize, &mut [T]) + Send + Sync,
+) {
+    if !parallel_preprocess() || data.len() / stride < 2 * min_rows {
+        for (index, row) in data.chunks_mut(stride).enumerate() {
+            apply(index, row);
+        }
+    } else {
+        data.par_chunks_mut(stride)
+            .with_min_len(min_rows)
+            .enumerate()
+            .for_each(|(index, row)| apply(index, row));
+    }
+}
+
 pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
     if src.width == dst_w && src.height == dst_h {
         return src.clone();
@@ -527,9 +552,10 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
         }
         x_taps.push((dx, ws));
     }
-    for y in 0..src.height {
+    // Keep tap accumulation serial within a pixel. Disjoint rows
+    // can reuse the engine's Rayon pool without a reduction or a lock.
+    image_rows(&mut tmp, (dst_w * 3).max(1), 16, |y, line| {
         let src_row = y * src.width * 3;
-        let dst_row = y * dst_w * 3;
         for (dx, ws) in &x_taps {
             let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
             for &(sx, w) in ws {
@@ -538,18 +564,18 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
                 g += (src.pixels[p + 1] as f64) * w;
                 b += (src.pixels[p + 2] as f64) * w;
             }
-            let o = dst_row + dx * 3;
-            tmp[o] = r as f32;
-            tmp[o + 1] = g as f32;
-            tmp[o + 2] = b as f32;
+            let o = dx * 3;
+            line[o] = r as f32;
+            line[o + 1] = g as f32;
+            line[o + 2] = b as f32;
         }
-    }
+    });
 
     let mut pixels = vec![0u8; dst_w * dst_h * 3];
     let y_scale = (src.height as f64) / (dst_h as f64);
     let y_support = 2.0 * y_scale.max(1.0);
     let y_inv_filter = 1.0 / y_scale.max(1.0);
-    for dy in 0..dst_h {
+    image_rows(&mut pixels, (dst_w * 3).max(1), 16, |dy, line| {
         let center = (dy as f64 + 0.5) * y_scale;
         let top = ((center - y_support).floor() as isize).max(0) as usize;
         let bottom = ((center + y_support).ceil() as isize).min(src.height as isize) as usize;
@@ -570,7 +596,6 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
             let sy = ((center.floor() as isize).clamp(0, src.height as isize - 1)) as usize;
             ws.push((sy, 1.0));
         }
-        let dst_row = dy * dst_w * 3;
         for dx in 0..dst_w {
             let (mut r, mut g, mut b) = (0.0f64, 0.0f64, 0.0f64);
             for &(sy, w) in &ws {
@@ -579,12 +604,12 @@ pub fn resize_bicubic(src: &RgbImage, dst_w: usize, dst_h: usize) -> RgbImage {
                 g += (tmp[p + 1] as f64) * w;
                 b += (tmp[p + 2] as f64) * w;
             }
-            let o = dst_row + dx * 3;
-            pixels[o] = r.round().clamp(0.0, 255.0) as u8;
-            pixels[o + 1] = g.round().clamp(0.0, 255.0) as u8;
-            pixels[o + 2] = b.round().clamp(0.0, 255.0) as u8;
+            let o = dx * 3;
+            line[o] = r.round().clamp(0.0, 255.0) as u8;
+            line[o + 1] = g.round().clamp(0.0, 255.0) as u8;
+            line[o + 2] = b.round().clamp(0.0, 255.0) as u8;
         }
-    }
+    });
     RgbImage { width: dst_w, height: dst_h, pixels }
 }
 
@@ -639,9 +664,9 @@ pub fn preprocess_rgb(
     let n_patches = plan.n_vit_h * plan.n_vit_w;
     let mut patches = vec![0.0f32; n_patches * patch_dim];
     const SCALE: f32 = 2.0 / 255.0;
-    for gy in 0..plan.n_vit_h {
+    image_rows(&mut patches, plan.n_vit_w * patch_dim, 2, |gy, row| {
         for gx in 0..plan.n_vit_w {
-            let patch_base = (gy * plan.n_vit_w + gx) * patch_dim;
+            let patch_base = gx * patch_dim;
             for py in 0..p {
                 let sy = gy * p + py;
                 let row_off = sy * canvas.width;
@@ -649,13 +674,13 @@ pub fn preprocess_rgb(
                     let sx = gx * p + px;
                     let rgb_off = (row_off + sx) * 3;
                     let spatial = py * p + px;
-                    patches[patch_base + spatial] = (canvas.pixels[rgb_off] as f32) * SCALE - 1.0;
-                    patches[patch_base + pp + spatial] = (canvas.pixels[rgb_off + 1] as f32) * SCALE - 1.0;
-                    patches[patch_base + 2 * pp + spatial] = (canvas.pixels[rgb_off + 2] as f32) * SCALE - 1.0;
+                    row[patch_base + spatial] = (canvas.pixels[rgb_off] as f32) * SCALE - 1.0;
+                    row[patch_base + pp + spatial] = (canvas.pixels[rgb_off + 1] as f32) * SCALE - 1.0;
+                    row[patch_base + 2 * pp + spatial] = (canvas.pixels[rgb_off + 2] as f32) * SCALE - 1.0;
                 }
             }
         }
-    }
+    });
     Ok(PreprocessedImage { patches, plan, sha256 })
 }
 
@@ -1159,7 +1184,7 @@ impl VisionEncoder {
         self.loaded_tensors
     }
 
-    /// Runs the full 32-layer ViT + 3x3 spatial downsample + GELU Aligner + sentinels on Ascend 910B1 NPU.
+    /// Runs the full 32-layer ViT + 3x3 spatial downsample + GELU Aligner + sentinels on Ascend 910B.
     /// Uses `ctx`'s eager arena with mark/reset so zero persistent HBM is leaked.
     pub fn encode(&self, ctx: &mut DeviceCtx, img: &PreprocessedImage) -> Result<VisionEmbeds> {
         ctx.set_current()?;
@@ -1178,12 +1203,8 @@ impl VisionEncoder {
         let n_usize = n_h * n_w;
         let n = n_usize as i64;
         let h = cfg.hidden_size as i64;
-        let n_heads = cfg.num_attention_heads as i64;
-        let head_dim = cfg.head_dim() as i64;
         let rope_dim = cfg.rope_dim() as i64; // 32
-        let inter = cfg.intermediate_size as i64;
         let patch_in = cfg.patch_in_dim() as i64;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
 
         anyhow::ensure!(
             img.patches.len() == n_usize * (patch_in as usize),
@@ -1194,11 +1215,12 @@ impl VisionEncoder {
         );
 
         // 1. Patch embedding on NPU: [N, 588] BF16 @ [588, 1024] + bias -> [N, 1024] BF16
-        let patches_bf16: Vec<u16> = img
-            .patches
-            .iter()
-            .map(|&v| bf16::from_f32(v).to_bits())
-            .collect();
+        let convert = |&v: &f32| bf16::from_f32(v).to_bits();
+        let patches_bf16: Vec<u16> = if parallel_preprocess() {
+            img.patches.par_iter().with_min_len(32 * 1024).map(convert).collect()
+        } else {
+            img.patches.iter().map(convert).collect()
+        };
         let patches_dev = ctx.arena_from_slice(&[n, patch_in], DType::BF16, &patches_bf16)?;
         let mut x = ctx.arena_alloc(&[n, h], DType::BF16)?;
         let mut x_tmp = ctx.arena_alloc(&[n, h], DType::BF16)?;
@@ -1209,6 +1231,90 @@ impl VisionEncoder {
         let (cos_h, sin_h) = vision_rope_cos_sin_host(n_h, n_w, rope_dim as usize, cfg.rope_theta);
         let cos_dev = ctx.arena_from_slice(&[n, 1, rope_dim], DType::F32, &cos_h)?;
         let sin_dev = ctx.arena_from_slice(&[n, 1, rope_dim], DType::F32, &sin_h)?;
+
+        let ds = cfg.downsample_ratio;
+        let (n_llm_h, n_llm_w) = (n_h.div_ceil(ds), n_w.div_ceil(ds));
+        anyhow::ensure!(
+            n_llm_h == img.plan.n_llm_h && n_llm_w == img.plan.n_llm_w,
+            "vision downsample grid mismatch: ({n_llm_h},{n_llm_w}) vs ({},{})",
+            img.plan.n_llm_h,
+            img.plan.n_llm_w
+        );
+        let n_llm = (n_llm_h * n_llm_w) as i64;
+        let align_in = cfg.aligner_in_dim() as i64;
+        let llm_h = cfg.llm_hidden_size as i64;
+
+        // 3–5. Transformer blocks, final norm and channel-major 3x3 unfold.
+        let down_dev = if let Some(tile) = blocks::select(cfg, n) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("DeepSeek 910B2 vision AIV selected, patches={n}, tile={tile}"));
+            let norm = self.encode_vit_aiv(ctx, x, x_tmp, &cos_dev, &sin_dev, tile)?;
+            let mut down = ctx.arena_alloc(&[n_llm, align_in], DType::BF16)?;
+            crate::cann::vision_aiv::down(ctx, &norm, &mut down, n_h as i64, n_w as i64)?;
+            down
+        } else {
+            let norm = self.encode_vit_aclnn(ctx, x, x_tmp, cos_dev, sin_dev)?;
+            let mut vit_host = vec![0u16; n_usize * cfg.hidden_size];
+            norm.buf.copy_to_host(&mut vit_host)?;
+            ctx.arena_reset_to(vit_mark);
+            let (_, _, down_host) = downsample_channel_major_u16(
+                &vit_host, n_h, n_w, cfg.hidden_size, ds,
+            );
+            ctx.arena_from_slice(&[n_llm, align_in], DType::BF16, &down_host)?
+        };
+
+        // 6. Aligner MLP on NPU.
+        let mut a1_mm = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
+        let mut a1 = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
+        let mut a1_gelu = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
+        let mut a2_mm = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
+        let mut aligned = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
+        ops::matmul(ctx, &down_dev, &self.aligner_w1_t, &mut a1_mm)?;
+        ops::add(ctx, &a1_mm, &self.aligner_w1_bias, 1.0, &mut a1)?;
+        ops::gelu(ctx, &a1, &mut a1_gelu)?;
+        ops::matmul(ctx, &a1_gelu, &self.aligner_w2_t, &mut a2_mm)?;
+        ops::add(ctx, &a2_mm, &self.aligner_w2_bias, 1.0, &mut aligned)?;
+        ctx.sync()?;
+
+        let mut aligned_host = vec![0u16; (n_llm as usize) * cfg.llm_hidden_size];
+        aligned.buf.copy_to_host(&mut aligned_host)?;
+
+        // 7. Assemble sentinels: [image_start] + ([row x n_llm_w] + [image_newline]) x n_llm_h + [image_end]
+        let total_rows = img.plan.num_tokens;
+        let d = cfg.llm_hidden_size;
+        let mut out = Vec::with_capacity(total_rows * d);
+        out.extend_from_slice(&self.image_start_host);
+        for row in 0..n_llm_h {
+            let row_start = row * n_llm_w * d;
+            out.extend_from_slice(&aligned_host[row_start..row_start + n_llm_w * d]);
+            out.extend_from_slice(&self.image_newline_host);
+        }
+        out.extend_from_slice(&self.image_end_host);
+        anyhow::ensure!(out.len() == total_rows * d, "vision sentinel assembly length mismatch");
+
+        Ok(VisionEmbeds {
+            rows: total_rows,
+            dim: d,
+            bf16_u16: out,
+        })
+    }
+
+    fn encode_vit_aclnn(
+        &self,
+        ctx: &mut DeviceCtx,
+        mut x: Tensor,
+        mut x_tmp: Tensor,
+        cos_dev: Tensor,
+        sin_dev: Tensor,
+    ) -> Result<Tensor> {
+        let cfg = &self.config;
+        let n = x.shape[0];
+        let h = cfg.hidden_size as i64;
+        let n_heads = cfg.num_attention_heads as i64;
+        let head_dim = cfg.head_dim() as i64;
+        let rope_dim = cfg.rope_dim() as i64;
+        let inter = cfg.intermediate_size as i64;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
 
         // Reusable per-block arena buffers (zero per-layer allocations!)
         let mut h_norm = ctx.arena_alloc(&[n, h], DType::BF16)?;
@@ -1423,64 +1529,7 @@ impl VisionEncoder {
         // 4. Final vision norm: [N, 1024] BF16
         ops::rms_norm(ctx, &x, &self.norm, cfg.norm_eps, &mut h_norm, &mut rstd)?;
         ctx.sync()?;
-
-        // 5. 3x3 channel-major spatial downsample on host (<= 16 MB copy, < 1.5 ms, exact `F.unfold` order)
-        let mut vit_host = vec![0u16; n_usize * cfg.hidden_size];
-        h_norm.buf.copy_to_host(&mut vit_host)?;
-        // ViT activations are now on host; reclaim all ViT arena memory before Aligner MLP!
-        ctx.arena_reset_to(vit_mark);
-        let (n_llm_h, n_llm_w, down_host) = downsample_channel_major_u16(
-            &vit_host,
-            n_h,
-            n_w,
-            cfg.hidden_size,
-            cfg.downsample_ratio,
-        );
-        anyhow::ensure!(
-            n_llm_h == img.plan.n_llm_h && n_llm_w == img.plan.n_llm_w,
-            "vision downsample grid mismatch: ({n_llm_h},{n_llm_w}) vs ({},{})",
-            img.plan.n_llm_h,
-            img.plan.n_llm_w
-        );
-
-        // 6. Aligner MLP on NPU: w1 [9216, 5120] + bias -> exact GELU -> w2 [5120, 5120] + bias
-        let n_llm = (n_llm_h * n_llm_w) as i64;
-        let align_in = cfg.aligner_in_dim() as i64;
-        let llm_h = cfg.llm_hidden_size as i64;
-        let down_dev = ctx.arena_from_slice(&[n_llm, align_in], DType::BF16, &down_host)?;
-        let mut a1_mm = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
-        let mut a1 = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
-        let mut a1_gelu = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
-        let mut a2_mm = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
-        let mut aligned = ctx.arena_alloc(&[n_llm, llm_h], DType::BF16)?;
-        ops::matmul(ctx, &down_dev, &self.aligner_w1_t, &mut a1_mm)?;
-        ops::add(ctx, &a1_mm, &self.aligner_w1_bias, 1.0, &mut a1)?;
-        ops::gelu(ctx, &a1, &mut a1_gelu)?;
-        ops::matmul(ctx, &a1_gelu, &self.aligner_w2_t, &mut a2_mm)?;
-        ops::add(ctx, &a2_mm, &self.aligner_w2_bias, 1.0, &mut aligned)?;
-        ctx.sync()?;
-
-        let mut aligned_host = vec![0u16; (n_llm as usize) * cfg.llm_hidden_size];
-        aligned.buf.copy_to_host(&mut aligned_host)?;
-
-        // 7. Assemble sentinels: [image_start] + ([row x n_llm_w] + [image_newline]) x n_llm_h + [image_end]
-        let total_rows = img.plan.num_tokens;
-        let d = cfg.llm_hidden_size;
-        let mut out = Vec::with_capacity(total_rows * d);
-        out.extend_from_slice(&self.image_start_host);
-        for row in 0..n_llm_h {
-            let row_start = row * n_llm_w * d;
-            out.extend_from_slice(&aligned_host[row_start..row_start + n_llm_w * d]);
-            out.extend_from_slice(&self.image_newline_host);
-        }
-        out.extend_from_slice(&self.image_end_host);
-        anyhow::ensure!(out.len() == total_rows * d, "vision sentinel assembly length mismatch");
-
-        Ok(VisionEmbeds {
-            rows: total_rows,
-            dim: d,
-            bf16_u16: out,
-        })
+        Ok(h_norm)
     }
 }
 

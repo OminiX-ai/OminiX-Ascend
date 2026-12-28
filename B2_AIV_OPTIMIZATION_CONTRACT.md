@@ -106,6 +106,8 @@ With the two extra DeepSeek opt-ins disabled, default mixed W4 and short replica
 
 The GLM 32-expert TP8 bitmap passed 86 mixed projections and both sets of 288 dispatcher checks. With specialized normalization it improved 287 of 288 within-process one-token pairs. Four fresh processes matched 91,165,096 TP8 output bytes and 182,327,120 DP2 bytes per process. The two eligible TP8 shapes improved by 1.66% and 1.85%. The 16-expert control still uses counts. All 1,008 full-output prefill comparisons passed. The dynamic tile schedules did not consistently improve prefill.
 
+The DeepSeek 910B2 image encoder uses fused QKV packing and rotation, FP32 softmax with the original reduction order, a head merge, gated activation and downsampling. In 36 paired image sizes the median ratio was 2.125×, all 158 timed comparisons were faster, and the median temporary arena reduction was 71.37%. The 1920 × 1080 case used 292.09 MiB at peak. The service still reserves the same amount. Check the HTTP measurements separately.
+
 ## 4. Architecture target
 
 ```text
@@ -199,7 +201,7 @@ The GLM 32-expert TP8 bitmap passed 86 mixed projections and both sets of 288 di
    - [x] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
    - [x] Measure the short expert list and dynamic tile candidates against the current schedules.
    - [x] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
-   - [ ] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
+   - [x] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -373,6 +375,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Use a bitmap for eligible GLM FP16 one-token mixed projections. Keep fixed panel schedules for prefill. Retain counts for DeepSeek.
 
+- 2026-12-28. Check 7,717 vision lengths through the full and final query tiles. Retain padding only on K and the score matrix. Padding the value reduction changed 4,538 values at 416 lengths. With the logical reduction all 126,887,978,208 probabilities and 1,514,903,552 attention outputs matched.
+- 2026-12-28. Keep image-only CPU preparation separate from encoder and full-service timing. The same inputs at the same cache state matched across four HTTP launches. A change in prefill boundaries or prefix state can change a greedy completion even without drafts. Retain the service configuration.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -440,6 +445,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `tests/compare_euler.py` and `docs/benchmarks/910b/910b2/euler/` cover latent buffers, optional FP16 output and sentinel bytes.
 - `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/default_step.csv` compares the chosen text configuration against native grouped matmul.
 - `docs/benchmarks/910b/910b2/routed_w4/bitmap/` contains the dispatcher tests, within-process and fresh-process comparisons, and a verifier for the adaptive schedule trials.
+- The vision kernels, host launches and lifetime boundaries are in `deepseek-v41-ascend/{kernels/vision_aiv.h,src/cann/vision_aiv.rs,src/vision/blocks.rs}`. Use `tests/compare_deepseek_vision.py`, `tests/compare_vision_attention.py` and the offline checks in `docs/benchmarks/910b/910b2/deepseek_vision`.
 
 ## 11. Session boot checklist
 

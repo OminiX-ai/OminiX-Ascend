@@ -42,6 +42,7 @@ fn build_ascendc_kernels(cann_home: &str) {
     println!("cargo:rerun-if-changed=kernels/fp8_bf16.h");
     println!("cargo:rerun-if-changed=kernels/partial_rope.h");
     println!("cargo:rerun-if-changed=kernels/compressor.h");
+    println!("cargo:rerun-if-changed=kernels/vision_aiv.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/router_topk.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/moe_dispatch.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/routed_swiglu.h");

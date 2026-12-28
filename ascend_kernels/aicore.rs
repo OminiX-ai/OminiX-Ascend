@@ -12,6 +12,11 @@ unsafe extern "C" {
     fn aclrtGetSocName() -> *const c_char;
 }
 
+pub(super) fn is_910b2() -> bool {
+    let soc = unsafe { aclrtGetSocName() };
+    !soc.is_null() && unsafe { CStr::from_ptr(soc) }.to_bytes() == b"Ascend910B2"
+}
+
 struct Image(AclrtBinHandle);
 
 impl Drop for Image {
@@ -65,12 +70,7 @@ impl Kernel {
         data: &'static [u8],
         magic: u32,
     ) -> Option<Self> {
-        let soc = unsafe { aclrtGetSocName() };
-        if soc.is_null() {
-            return None;
-        }
-        let soc = unsafe { CStr::from_ptr(soc) };
-        if soc.to_bytes() != b"Ascend910B2" || std::env::var_os(disable).is_some() {
+        if !is_910b2() || std::env::var_os(disable).is_some() {
             return None;
         }
         match Self::init(name, data, magic) {

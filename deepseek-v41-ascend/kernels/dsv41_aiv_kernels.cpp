@@ -11,6 +11,7 @@
 // =============================================================================
 
 #include "kernel_operator.h"
+#include "vision_aiv.h"
 #include "../../ascend_kernels/qli_q_prep.h"
 #include "../../ascend_kernels/lm_head.h"
 #include "../../ascend_kernels/router_topk.h"
