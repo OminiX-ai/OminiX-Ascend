@@ -86,6 +86,8 @@ At 2,048 and 2,176 padded sparse slots, the GLM index width matters even when ev
 
 With the B2 FP16 expert schedule, all 14 prefill inputs improved in both halves of the 16 timed trials. Relative to the previous short-input schedule, median prefill ratios were 1.0555× for 78 layers on TP8 and 1.0347× for 64 layers on DP2/TP4. Both use compatible GLM‑5.4 weights without the loop. A separate instrumented build repeated 1,448,496 live projections including the GLM‑5.4 text loop. All 925,618,503,680 bytes matched ACLNN.
 
+Offline checks reconstruct the speech, video, image and Mistral results from the stored process and kernel measurements. The image comparison verifies four matching latents, the aligned PNG and the three changed rectangular outputs. The separate 45 VAE tests include 18 padded or CPU references.
+
 ## 4. Architecture target
 
 ```text
@@ -331,6 +333,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Select 256-row FP16 vector operations and 1,024-row publication groups for all GLM capacities. At more than 768 allocated assignments use at most 128 tokens per job. Arm 5 won 208 of 224 paired trials against the initial panel and all 14 case medians. DeepSeek retains its BF16 schedule.
 
+- 2026-12-28. Publish one index for all seven supported families and separate the GLM‑5.4 pilot from the compatible text fixture. Rerun the stored replay and media checks on the exported CSV files.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -388,6 +392,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `deepseek-v41-ascend/src/model.rs` selects fixed-address graph buffers for small TP8 buckets. `docs/benchmarks/910b/910b2/deepseek_tp8/` contains the collective and generation comparisons.
 - `docs/benchmarks/910b/910b2/glm54_window/short_{indices,cases}.csv` records the rejected sparse-index experiment and exact controls.
 - `docs/benchmarks/910b/910b2/routed_w4/check_prefill.py` verifies timing order, per-case summaries and the combined projection checks.
+- `docs/benchmarks/910b/README.md` links measured inputs, limitations and instructions for recalculating paired results. `check_models.py` checks the media and Mistral evidence.
 
 ## 11. Session boot checklist
 
