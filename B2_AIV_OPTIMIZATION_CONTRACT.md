@@ -88,6 +88,8 @@ With the B2 FP16 expert schedule, all 14 prefill inputs improved in both halves 
 
 Offline checks reconstruct the speech, video, image and Mistral results from the stored process and kernel measurements. The image comparison verifies four matching latents, the aligned PNG and the three changed rectangular outputs. The separate 45 VAE tests include 18 padded or CPU references.
 
+Selecting only the short GLM W8A8 attention projections kept all eight 91,165,096-byte outputs identical on B2. Across nine TP8 replay shapes the three medians were 0.9852×, 0.9871× and 0.9973×. Native W8A8 remains enabled.
+
 ## 4. Architecture target
 
 ```text
@@ -335,6 +337,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Publish one index for all seven supported families and separate the GLM‑5.4 pilot from the compatible text fixture. Rerun the stored replay and media checks on the exported CSV files.
 
+- 2026-12-28. Share the two native W8A8 controls across the three selective replacements in the 78-layer fixture. The full process order was 0, 3, 12, 1, 1, 12, 3, 0. Do not count a reference process more than once.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -393,6 +397,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/glm54_window/short_{indices,cases}.csv` records the rejected sparse-index experiment and exact controls.
 - `docs/benchmarks/910b/910b2/routed_w4/check_prefill.py` verifies timing order, per-case summaries and the combined projection checks.
 - `docs/benchmarks/910b/README.md` links measured inputs, limitations and instructions for recalculating paired results. `check_models.py` checks the media and Mistral evidence.
+- `docs/benchmarks/910b/910b2/projections/check_selections.py` checks shared controls and recomputes the selective projection ratios.
 
 ## 11. Session boot checklist
 

@@ -66,6 +66,28 @@ Instrumentation uses its own scratch buffers. Its runtime is excluded.
 * Results for individual kernels and integration experiments use different
   controls. Their speedups cannot be multiplied into a serving estimate.
 
+## Selective W8A8 projections
+
+The 78-layer TP8 fixture with MTP kept native activation quantization and
+shared FFN projections. Eight runs used masks 0, 3, 12, 1, 1, 12, 3 and 0.
+Mask 0 used native W8A8. The three comparisons share the two reference
+processes. Each candidate changes eligible shapes only. Widths in the
+table refer to the local projection on this rank.
+
+| Mask | Candidate input → output widths | Faster shapes | Median ratio |
+|---:|---|---:|---:|
+| 1 | 6144 → 2048 for up to 16 rows | 0/9 | 0.9852× |
+| 3 | Mask 1 plus 6144 → 576 or 128 | 2/9 | 0.9871× |
+| 12 | 2048 → 2048 plus 2048 → 6144 for up to 16 rows | 2/9 | 0.9973× |
+
+Each [process](select_runs.csv) produced the same 91,165,096 bytes of
+diagnostic output. The [step times](select_samples.csv) contain seven
+four-replay trials at each shape per process. Divide the median native
+time by the median candidate time for each shape. The median across
+shapes stays below one. Keep native W8A8 on these projections.
+Run `python3 check_selections.py` here to check the process order,
+output digests and ratios.
+
 ## Reproduction
 
 On an idle 910B2 with the CANN environment active, use a free device index.
