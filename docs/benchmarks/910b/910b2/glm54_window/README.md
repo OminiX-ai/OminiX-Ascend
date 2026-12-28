@@ -21,3 +21,11 @@ Each page holds 128 positions, with 512 content and 64 rotary channels in BF16. 
 * [Warm times](summary.csv) come from one launch per configuration. The short outputs contain only five generated tokens each. These results establish the allocation saving and the observed token agreement. They do not establish a throughput gain or general accuracy.
 
 Run `python3 check.py` in this folder to check capacity and the recorded comparisons. The accompanying measurement package contains the two source generators and NPU runner in `reproduction/glm54/ring`. Follow the GLM‑5.4 text instructions in that package to build both variants from clean archives.
+
+## Why the padded sparse index width stays fixed
+
+Shrinking the second-pass storage and shrinking a sparse index tensor have different numerical consequences. We separately tested whether the attention call could omit trailing columns containing only −1 indices. We kept every valid index in the same order, including the second bank's independent occurrences of past tokens. The full index widths were 2,048 and 2,176. The shorter width rounded the longest history up to a multiple of 128 and added 128 for the two-bank test. The single-bank test also compared both AIV-generated index lists with the host reference.
+
+On B2, [297 paired shapes](short_cases.csv) used reversed physical pages, BF16 keys and three query inputs per shape. All outputs were finite. The [bitwise check](short_indices.csv) found differences in 49 shapes, affecting 365,372 BF16 entries out of 264,830,976. The largest absolute difference was 0.00048828. For example, the one-bank, eight-head case with one query at length 753 reduced the index width to 768 and changed 4,860 entries across the three queries. Even lengths through 512 differed in 27 of 61 two-bank cases. The data do not establish the internal cause.
+
+The shorter index format is excluded from the text runner. Its timing data are diagnostic only. To reproduce, use a private engine archive from the measurement package and run `bash reproduction/glm/compact/run.sh WORKSPACE DEVICE NEW_OUTPUT`. Its diagnostic mode records every difference. Omitting `--diagnose` from the test binary stops at the first mismatch.

@@ -82,6 +82,8 @@ The 910B2 panel kernels now synchronize accumulator reuse and vary the strip len
 
 DeepSeek TP8 now retains up to three residual rows per worker. A four-process test generated identical 455-token outputs. The 445 steady-state steps rose from 42.50 to 49.14 tokens/s with no draft generation. A separate pair matched 22,624,000 vocabulary scores and all 525 DSpark candidates. The 48-size collective test matched 10,758,389,760 bytes per candidate on 910B2.
 
+At 2,048 and 2,176 padded sparse slots, the GLM index width matters even when every discarded entry is −1. Shortening the index list changed BF16 results on 49 of 297 tested shapes. The second-pass circular KV allocation keeps the original index width.
+
 ## 4. Architecture target
 
 ```text
@@ -172,6 +174,8 @@ DeepSeek TP8 now retains up to three residual rows per worker. A four-process te
    - [ ] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
    - [ ] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
+   - [ ] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
+   - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -321,6 +325,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Choose replication from the allocated row count and agree across all ranks before any capture. All eight workers need panel weights and deterministic HCCL AIV reductions with the default algorithm. DSV41_REPLICATED_DISABLE restores the original order. Six-row cases varied between runs, so five-draft verification keeps sequence parallelism.
 
+- 2026-12-28. Retain all GLM sparse index columns. On two B2 attention banks even the subset through 512 positions showed 27 failures in 61 cases. The separate nine-page second-pass cache still passes the original 49 generation comparisons.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -376,6 +382,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/expert_weights.md` and `routed_w4/panel_load.csv` record the direct panel conversion checks and timings.
 - `docs/benchmarks/910b/910b2/routed_w4/{selected,all_route_summary}.csv` record rotating layer weights and the full DeepSeek route replay.
 - `deepseek-v41-ascend/src/model.rs` selects fixed-address graph buffers for small TP8 buckets. `docs/benchmarks/910b/910b2/deepseek_tp8/` contains the collective and generation comparisons.
+- `docs/benchmarks/910b/910b2/glm54_window/short_{indices,cases}.csv` records the rejected sparse-index experiment and exact controls.
 
 ## 11. Session boot checklist
 

@@ -73,7 +73,39 @@ def check_outputs():
         assert r["graph_runs"] == r["layout_matches"] == r["greedy_matches"] == "21"
 
 
+def check_index_padding():
+    # This is a negative control. Do not treat compacted indices as a valid optimization.
+    shapes = read("short_cases")
+    summary = read("short_indices")
+    assert len(shapes) == 297 and summary[0]["scope"] == "all"
+    groups = defaultdict(list)
+    for i, r in enumerate(shapes):
+        banks, heads, b, q, s, k, short, n, changed = (
+            int(r[f]) for f in "banks heads b q s k short bytes mismatches".split()
+        )
+        assert int(r["case"]) == i and 0 < q <= s <= 2048
+        assert k == 2048 + 128 * (banks - 1)
+        assert short == ((s + 127) // 128 + banks - 1) * 128
+        assert n == 3 * b * q * heads * 512 * 2 and 0 <= changed <= n // 2
+        assert (changed == 0) == (float(r["max_abs"]) == float(r["relative_l2"]) == 0)
+        if short == k:
+            assert changed == 0
+        span = "1-512" if s <= 512 else "513-1920" if s <= 1920 else "1921-2048"
+        groups[f"h{heads}_banks{banks}_s{span}"].append(r)
+    groups["all"] = shapes
+    assert len(groups) == len(summary) == 10
+    for r in summary:
+        items = groups.pop(r["scope"])
+        bad = [int(x["mismatches"]) for x in items]
+        assert int(r["cases"]) == len(items)
+        assert int(r["tested_bytes"]) == sum(int(x["bytes"]) for x in items)
+        assert int(r["changed_bf16"]) == sum(bad)
+        assert int(r["exact"]) == bad.count(0)
+    assert int(summary[0]["exact"]) == 248
+
+
 if __name__ == "__main__":
     assert check_capacity() == 9
     check_outputs()
-    print("Pass. 14 attention pairs, 14 numerical checks and 49 generation pairs.")
+    check_index_padding()
+    print("Verified 14 attention pairs, 14 numerical checks, 49 generation pairs and 297 index controls.")
