@@ -57,3 +57,5 @@ python3 -u "$here/compare_routed_swiglu_aiv.py" "$shared" "$out/candidate" \
     --device "$device" --trials "$trials" | tee "$out/routed_swiglu.csv"
 python3 -u "$here/compare_routed_swiglu_aiv.py" "$shared" "$out/candidate" \
     --device "$device" --trials "$trials" --family glm --boundary | tee "$out/glm_swiglu_boundary.csv"
+python3 -u "$here/compare_mistral_cache_aiv.py" "$shared" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/mistral_cache.csv"

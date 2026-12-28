@@ -28,6 +28,8 @@ All 2,240 B2 router comparisons matched the original operators across 8,240,039,
 
 Mistral passed all 347 private kernel comparisons on B2 including 65 additional expert-layout cases and 14 TP8 GEMV cases. The two medians were 1.445× and 1.480×. TP8 expert scratch tensors shrank from 2,740.5 to 1,344 MiB per rank. The four-block synthetic fixture matched all 10,016,280 output bytes on the default eager path. The graph boundary test matched 546 rows of FP32 logits with each of the two accumulation choices against its own eager reference. All 90 clean-tree aarch64 tests passed.
 
+The second B2 Mistral build matched the reference for all 135 cache cases and all 10,016,280 bytes of the four-block fixture. Its two graph modes again matched all 546 rows each. The two 23-trial runs measured 3.18× and 3.28× median speedup for joint key and value retrieval. Reading 2,048 entries at 128K capacity fell from 168.6 to 8.1 μs in the repeat.
+
 ## 4. Architecture target
 
 ```text
@@ -82,6 +84,7 @@ Mistral passed all 347 private kernel comparisons on B2 including 65 additional 
    - [ ] Test a full-depth GLM text and MTP fixture if device memory permits.
    - [x] Compare the Mistral MXFP4 expert layouts on B2 with an independent CPU reference and the existing kernels.
    - [x] Verify dense graph replay, sparse handoff and rollback in the Mistral fixture.
+   - [x] Check Mistral single-token projection views, sparse cache gather and causal scaling on B2, then repeat eager and captured replay checks.
    - [ ] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
    - [ ] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
    - [ ] Profile H3 output preparation, decode and file writing on B2.
@@ -171,6 +174,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Keep the Cube default. The previous GEMV test set an unused limit. Exercise the opt-in kernels explicitly for the TP8 shape and report their distinct rounding behavior. On the operator fixture, the Cube pair still won at one token.
 - 2026-12-27. The opt-in dense graph changed the fourth token on the top-4 fixture in both earlier and updated builds. Guard both the short-context vector range and the transition to sparse selection. Stage replay inputs through pinned storage, initialize unused dense rows, and check captured allocation lifetimes.
 
+- 2026-12-27. Use a single sparse attention kernel to gather keys and values from the same TopK indices. Direct 64-bit reads avoid a cast and a second launch. The private row kernel won all 48 measured cases at widths 256 and 1,536. Keep the shared fallback for shorter runs and other widths. Only split the last token’s scale pass when the full row is visible.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -199,6 +204,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/moe_dispatch.h`, `tests/compare_moe_dispatch_aiv.py` and `docs/benchmarks/910b/910b2/moe_vector.csv` cover the three K values.
 - `deepseek-v41-ascend/src/{model,dspark}.rs`, `glm53-ascend/src/model.rs` and the two arena CSVs cover the expert scratch checks.
 - `mistral5-ascend/src/{cache,cluster,model}.rs`, `src/bin/e2e_smoke.rs`, `tests/compare_mistral_mxfp4_aiv.py` and the Mistral B2 tables cover dequantization, projection, scratch storage and graph replay.
+- `mistral5-ascend/src/{model.rs,cann/mod.rs}`, `mistral5-ascend/kernels/mistral5_aiv_kernels.cpp` and `tests/compare_mistral_cache_aiv.py` cover single-token attention. Timings are in `docs/benchmarks/910b/910b2/mistral_cache.csv`.
 
 ## 11. Session boot checklist
 

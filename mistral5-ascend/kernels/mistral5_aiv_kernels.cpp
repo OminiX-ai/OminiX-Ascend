@@ -2146,55 +2146,75 @@ extern "C" __global__ __aicore__ void m5_clamped_relu2_weighted(
 // =============================================================================
 // 16. Batched Row Gather for MoE Prefill/Batching: dst[i, :] = src[idx[off + i], :]
 // =============================================================================
+namespace {
+
+// Copy contiguous groups of output rows, with arbitrary source indices.
+// Sparse attention consumes the same IDs for K and V. Read each ID
+// once, then stage the two planes in separate halves of the tile.
+template<bool Pair, typename Index>
+__aicore__ inline void gather_rows(GM_ADDR src, GM_ADDR index, GM_ADDR dst, int64_t off,
+                                    int32_t rows, int32_t width,
+                                    GM_ADDR src2 = nullptr, GM_ADDR dst2 = nullptr) {
+    constexpr int32_t Bytes = 96 * 1024;
+    constexpr int32_t Limit = 128;
+    const int32_t core = GetBlockIdx();
+    const int32_t cores = GetBlockNum();
+    if (core >= rows || width <= 0 || width % 16 != 0 || width > 8192) return;
+    // Give consecutive rows to a core, including its share of the tail.
+    const int32_t stride = rows / cores;
+    const int32_t tail = rows - stride * cores;
+    const int32_t first = stride * core + (core < tail ? core : tail);
+    const int32_t end = first + stride + (core < tail);
+    const int32_t full = Bytes / (width * (Pair ? 4 : 2));
+    const int32_t tile = full < Limit ? full : Limit;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> lines, ids;
+    pipe.InitBuffer(lines, Bytes);
+    pipe.InitBuffer(ids, Limit * sizeof(Index));
+    auto payload = lines.Get<uint16_t>();
+    auto ord = ids.Get<Index>();
+    GlobalTensor<uint16_t> in, out, in2, out2;
+    GlobalTensor<Index> perm;
+    in.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(src));
+    out.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(dst));
+    if constexpr (Pair) {
+        in2.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(src2));
+        out2.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(dst2));
+    }
+    perm.SetGlobalBuffer(reinterpret_cast<__gm__ Index *>(index));
+    const DataCopyPadExtParams<Index> pad{false, 0, 0, 0};
+    for (int32_t i = first; i < end;) {
+        const int32_t n = end - i < tile ? end - i : tile;
+        DataCopyExtParams ip{1, static_cast<uint32_t>(n * sizeof(Index)), 0, 0, 0};
+        DataCopyPad(ord, perm[off + i], ip, pad);
+        const int64_t base = static_cast<int64_t>(i) * width;
+        PipeBarrier<PIPE_ALL>();
+        for (int32_t j = 0; j < n; ++j) {
+            const int64_t row = ord.GetValue(j);
+            DataCopy(payload[j * width], in[row * width], width);
+            if constexpr (Pair) DataCopy(payload[Bytes / 4 + j * width], in2[row * width], width);
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(out[base], payload, n * width);
+        if constexpr (Pair) DataCopy(out2[base], payload[Bytes / 4], n * width);
+        i += n;
+        if (i < end) PipeBarrier<PIPE_ALL>();
+    }
+}
+} // namespace
+
 extern "C" __global__ __aicore__ void m5_gather_rows_bf16(
-    GM_ADDR src_bf16,   // [T, D] BF16
-    GM_ADDR idx_i32,    // [>= off + M] I32
-    GM_ADDR dst_bf16,   // [M, D] BF16
-    int64_t off64,
-    int64_t M64,
-    int64_t D64)
+    GM_ADDR src, GM_ADDR rows, GM_ADDR dst, int64_t offset, int64_t count, int64_t width)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t off = static_cast<int32_t>(off64);
-    const int32_t M = static_cast<int32_t>(M64);
-    const int32_t D = static_cast<int32_t>(D64);
-    if (M <= 0 || D <= 0) return;
+    gather_rows<false, int32_t>(src, rows, dst, offset, static_cast<int32_t>(count), static_cast<int32_t>(width));
+}
 
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    constexpr int32_t CHUNK = 2048;
-
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> b_row, b_idx;
-    pipe.InitBuffer(b_row, CHUNK * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_idx, 32);
-
-    LocalTensor<bfloat16_t> row = b_row.Get<bfloat16_t>();
-    LocalTensor<int32_t> idx_ub = b_idx.Get<int32_t>();
-
-    GlobalTensor<bfloat16_t> g_src, g_dst;
-    GlobalTensor<int32_t> g_idx;
-    g_src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(src_bf16));
-    g_dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(dst_bf16), static_cast<uint64_t>(M) * D);
-    g_idx.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(idx_i32), static_cast<uint64_t>(off + M));
-
-    DataCopyPadExtParams<bfloat16_t> pad_bf{false, 0, 0, static_cast<bfloat16_t>(0)};
-    DataCopyPadExtParams<int32_t> pad_i{false, 0, 0, 0};
-    DataCopyExtParams cp_i{1, 4, 0, 0, 0};
-
-    for (int32_t i = blk_idx; i < M; i += blk_dim) {
-        DataCopyPad(idx_ub, g_idx[static_cast<uint64_t>(off + i)], cp_i, pad_i);
-        PipeBarrier<PIPE_ALL>();
-        const int32_t ti = idx_ub.GetValue(0);
-        for (int32_t c0 = 0; c0 < D; c0 += CHUNK) {
-            const int32_t len = (D - c0 < CHUNK) ? (D - c0) : CHUNK;
-            DataCopyExtParams cp{1, static_cast<uint32_t>(len * 2), 0, 0, 0};
-            DataCopyPad(row, g_src[static_cast<uint64_t>(ti) * D + c0], cp, pad_bf);
-            PipeBarrier<PIPE_ALL>();
-            DataCopyPad(g_dst[static_cast<uint64_t>(i) * D + c0], row, cp);
-            PipeBarrier<PIPE_ALL>();
-        }
-    }
+extern "C" __global__ __aicore__ void m5_gather_kv_bf16(
+    GM_ADDR k, GM_ADDR v, GM_ADDR idx, GM_ADDR out_k, GM_ADDR out_v, int64_t count)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    gather_rows<true, int64_t>(k, idx, out_k, 0, static_cast<int32_t>(count), 256, v, out_v);
 }
 
 // =============================================================================

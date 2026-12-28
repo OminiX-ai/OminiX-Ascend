@@ -200,6 +200,7 @@ pub struct CustomAivKernels {
     pub fn_mxfp4_dequant_topk_w2_concat: AclrtFuncHandle,
     pub fn_clamped_relu2_weighted: AclrtFuncHandle,
     pub fn_gather_rows_bf16: AclrtFuncHandle,
+    pub fn_gather_kv_bf16: AclrtFuncHandle,
     pub fn_scatter_weighted_add_bf16: AclrtFuncHandle,
     pub fn_mxfp4_topk_w1_gemv: AclrtFuncHandle,
     pub fn_mxfp4_topk_w2_gemv: AclrtFuncHandle,
@@ -261,6 +262,7 @@ impl CustomAivKernels {
             fn_mxfp4_dequant_topk_w2_concat: get_fn("m5_mxfp4_dequant_topk_w2_concat")?,
             fn_clamped_relu2_weighted: get_fn("m5_clamped_relu2_weighted")?,
             fn_gather_rows_bf16: get_fn("m5_gather_rows_bf16")?,
+            fn_gather_kv_bf16: get_fn("m5_gather_kv_bf16")?,
             fn_scatter_weighted_add_bf16: get_fn("m5_scatter_weighted_add_bf16")?,
             fn_mxfp4_topk_w1_gemv: get_fn("m5_mxfp4_topk_w1_gemv")?,
             fn_mxfp4_topk_w2_gemv: get_fn("m5_mxfp4_topk_w2_gemv")?,
@@ -4666,10 +4668,67 @@ pub mod ops {
         m: i64,
         d: i64,
     ) -> Result<()> {
+        if matches!(d, 256 | 1536) && (96..=i32::MAX as i64).contains(&m) {
+            anyhow::ensure!(
+                off >= 0 && off <= idx_i32.numel() as i64 - m && idx_i32.dtype == DType::I32
+                    && src_bf16.dtype == DType::BF16 && dst_bf16.dtype == DType::BF16
+                    && dst_bf16.numel() as i64 >= m * d,
+                "invalid row gather"
+            );
+            #[repr(C)]
+            struct Args {
+                src: *mut c_void, idx: *mut c_void, dst: *mut c_void,
+                off: i64, m: i64, d: i64,
+            }
+            let mut args = Args {
+                src: src_bf16.buf.ptr, idx: idx_i32.buf.ptr, dst: dst_bf16.buf.ptr, off, m, d,
+            };
+            return check_acl(unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_gather_rows_bf16, m.min(48) as u32, ctx.stream,
+                    ptr::null_mut(), &mut args as *mut Args as *mut c_void, std::mem::size_of::<Args>(), ptr::null_mut(), 0,
+                )
+            }, "m5_gather_rows_bf16");
+        }
         unsafe {
             ctx.shared_aiv.launch_gather_rows_bf16(ctx.stream, src_bf16.buf.ptr, idx_i32.buf.ptr, dst_bf16.buf.ptr, off, m, d)
         }
         .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Gather the selected cache entries in TopK order. The index buffer
+    /// comes directly from ACLNN TopK, which returns 64-bit indices.
+    pub(crate) fn m5_gather_kv_bf16(
+        ctx: &DeviceCtx,
+        k: &Tensor,
+        v: &Tensor,
+        idx: &Tensor,
+        out_k: &mut Tensor,
+        out_v: &mut Tensor,
+    ) -> Result<()> {
+        let rows = idx.numel() as i64;
+        anyhow::ensure!(
+            idx.dtype == DType::I64 && (1..=i32::MAX as i64).contains(&rows)
+                && k.shape.len() == 2 && k.shape[1] == 256 && v.shape == k.shape
+                && out_k.shape == [rows, 256] && out_v.shape == out_k.shape
+                && [k, v, out_k, out_v].iter().all(|x| x.dtype == DType::BF16),
+            "invalid sparse cache gather"
+        );
+        #[repr(C)]
+        struct Args {
+            k: *mut c_void, v: *mut c_void, idx: *mut c_void,
+            out_k: *mut c_void, out_v: *mut c_void, rows: i64,
+        }
+        let mut args = Args {
+            k: k.buf.ptr, v: v.buf.ptr, idx: idx.buf.ptr,
+            out_k: out_k.buf.ptr, out_v: out_v.buf.ptr, rows,
+        };
+        check_acl(unsafe {
+            aclrtLaunchKernelWithHostArgs(
+                ctx.custom_aiv.fn_gather_kv_bf16, rows.min(48) as u32, ctx.stream,
+                ptr::null_mut(), &mut args as *mut Args as *mut c_void, std::mem::size_of::<Args>(), ptr::null_mut(), 0,
+            )
+        }, "m5_gather_kv_bf16")
     }
 
     pub fn m5_scatter_weighted_add_bf16(

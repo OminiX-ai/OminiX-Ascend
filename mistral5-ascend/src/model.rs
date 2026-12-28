@@ -151,14 +151,27 @@ struct RankEngine {
 }
 
 /// Extract columns `[col_start .. col_start + col_len]` from a 2D `[T, total_cols]` BF16 tensor
-/// into a contiguous `[T, col_len]` BF16 tensor allocated from the arena.
+/// into a contiguous `[T, col_len]` BF16 tensor. The input belongs to the
+/// current arena frame. Keep the projection and its views live together.
 fn extract_cols_2d(
     ctx: &mut DeviceCtx,
     src: &Tensor,
     col_start: i64,
     col_len: i64,
 ) -> Result<Tensor> {
+    anyhow::ensure!(
+        src.shape.len() == 2 && col_len > 0 && col_start >= 0 && col_start <= src.shape[1] - col_len,
+        "invalid column range"
+    );
     let t = src.shape[0];
+    if t == 1 {
+        let elem = src.dtype.elem_bytes();
+        let offset = col_start as usize * elem;
+        if (src.buf.ptr as usize + offset) % 32 == 0 && (col_len as usize * elem) % 32 == 0 {
+            let row = src.borrowed_view(&[src.shape[1]]);
+            return Ok(row.slice_dim0(col_start, col_len).borrowed_view(&[1, col_len]));
+        }
+    }
     let mut dst = ctx.arena_alloc(&[t, col_len], src.dtype)?;
     if t == 1 {
         let eb = src.dtype.elem_bytes();
@@ -200,17 +213,15 @@ fn compute_dsa_indexer_scores_cube(
     Ok(())
 }
 
-/// High-speed MQA NoPE Attention (`head_dim = 256`, `n_kv_heads = 1`):
-/// - Dense (`topk_idx == None` && `n_keys >= 32`): 910B1 Cube `matmul_nt` + `#22 scale_causal_mask` + `softmax` + Cube `matmul` (~35 us @ N=600, 37x faster!)
-/// - Sparse `T == 1` (`topk_idx != None`): 1-launch `#16 gather` K/V -> 910B1 Cube `matmul_nt` + `softmax` + Cube `matmul` (~80 us @ 128K!)
-/// - Short dense (`n_keys < 32`) or Sparse `T > 1`: Vectorized `B_KV=32` `#25 m5_mqa_attn_vec_pos` (32x fewer PIPE_ALL barriers!)
+/// Cube attention for dense prompts and single-token sparse decode.
+/// Keep the vector kernel for short contexts and multi-token sparse queries.
 #[allow(clippy::too_many_arguments)]
 fn run_mqa_attn_fast(
     ctx: &mut DeviceCtx,
     q: &Tensor,                 // [T, Hq, 256] BF16
     k_view: &Tensor,            // [N, 256] BF16
     v_view: &Tensor,            // [N, 256] BF16
-    topk_idx: Option<&Tensor>,  // [T, K_len] I32
+    topk_idx: Option<&Tensor>,  // [T, K_len] I64
     attn_out: &mut Tensor,      // [T, Hq, 256] BF16
     p0: i64,
     scale: f32,
@@ -220,26 +231,51 @@ fn run_mqa_attn_fast(
     let d = q.shape[2]; // 256
     let n = k_view.shape[0];
 
+    if t == 1 && (n >= 32 || topk_idx.is_some()) {
+        // All visible entries are causal for the final token, including
+        // every entry selected by the sparse indexer.
+        let mark = ctx.arena_mark();
+        let (k, v) = match topk_idx {
+            Some(idx) => {
+                let mut k = ctx.arena_alloc(&[idx.shape[1], d], DType::BF16)?;
+                let mut v = ctx.arena_alloc(&[idx.shape[1], d], DType::BF16)?;
+                if d == 256 {
+                    ops::m5_gather_kv_bf16(ctx, k_view, v_view, idx, &mut k, &mut v)?;
+                } else {
+                    let len = idx.shape[1];
+                    let mut ids = ctx.arena_alloc(&idx.shape, DType::I32)?;
+                    ops::cast(ctx, idx, &mut ids)?;
+                    ops::m5_gather_rows_bf16(ctx, k_view, &ids, &mut k, 0, len, d)?;
+                    ops::m5_gather_rows_bf16(ctx, v_view, &ids, &mut v, 0, len, d)?;
+                }
+                (k, v)
+            }
+            None => (k_view.borrowed_view(&[n, d]), v_view.borrowed_view(&[n, d])),
+        };
+        let len = k.shape[0];
+        let q2d = q.borrowed_view(&[hq, d]);
+        let mut sc_bf = ctx.arena_alloc(&[hq, len], DType::BF16)?;
+        ops::matmul_nt(ctx, &q2d, &k, &mut sc_bf)?;
+        let mut sc_f32 = ctx.arena_alloc(&[hq, len], DType::F32)?;
+        // Every column is valid, so the scale pass may share a long
+        // row across cores without changing the subsequent softmax axes.
+        let tile = match len {
+            512..=4096 if len % 256 == 0 => 256,
+            4097.. if len % 1024 == 0 => 1024,
+            _ => len,
+        };
+        ops::m5_scale_causal_mask_f32(ctx, &sc_bf, None, &mut sc_f32, 1, hq * (len / tile), tile, tile - 1, scale)?;
+        let mut pr_f32 = ctx.arena_alloc(&[hq, len], DType::F32)?;
+        ops::softmax(ctx, &sc_f32, -1, &mut pr_f32)?;
+        let mut pr_bf = ctx.arena_alloc(&[hq, len], DType::BF16)?;
+        ops::cast(ctx, &pr_f32, &mut pr_bf)?;
+        let mut o2d = attn_out.borrowed_view(&[hq, d]);
+        ops::matmul(ctx, &pr_bf, &v, &mut o2d)?;
+        ctx.arena_reset_to(mark);
+        return Ok(());
+    }
+
     if topk_idx.is_none() && n >= 32 {
-        if t == 1 {
-            // Decode T=1 dense: ALL 0..n keys are causal -> zero mask overhead, pure 910B1 Cube!
-            let mark = ctx.arena_mark();
-            let q2d = q.borrowed_view(&[hq, d]);
-            let mut sc_bf = ctx.arena_alloc(&[hq, n], DType::BF16)?;
-            ops::matmul_nt(ctx, &q2d, k_view, &mut sc_bf)?;
-            let mut sc_f32 = ctx.arena_alloc(&[hq, n], DType::F32)?;
-            ops::cast(ctx, &sc_bf, &mut sc_f32)?;
-            let mut sc_sc = ctx.arena_alloc(&[hq, n], DType::F32)?;
-            ops::muls(ctx, &sc_f32, scale, &mut sc_sc)?;
-            let mut pr_f32 = ctx.arena_alloc(&[hq, n], DType::F32)?;
-            ops::softmax(ctx, &sc_sc, -1, &mut pr_f32)?;
-            let mut pr_bf = ctx.arena_alloc(&[hq, n], DType::BF16)?;
-            ops::cast(ctx, &pr_f32, &mut pr_bf)?;
-            let mut o2d = attn_out.borrowed_view(&[hq, d]);
-            ops::matmul(ctx, &pr_bf, v_view, &mut o2d)?;
-            ctx.arena_reset_to(mark);
-            return Ok(());
-        }
         // Prefill / MTP verify dense: tiled Cube MQA over Q_BLK=256 + fused #22 scale_causal_mask!
         const Q_BLK: i64 = 256;
         let mut q0 = 0i64;
@@ -263,36 +299,16 @@ fn run_mqa_attn_fast(
         return Ok(());
     }
 
-    if let Some(idx) = topk_idx {
-        if t == 1 {
-            // Sparse T=1 decode: all top-K keys are <= p0 (guaranteed causal by indexer -inf)!
-            let mark = ctx.arena_mark();
-            let k_len = idx.shape[1];
-            let idx_1d = idx.borrowed_view(&[k_len]);
-            let mut k_sel = ctx.arena_alloc(&[k_len, d], DType::BF16)?;
-            let mut v_sel = ctx.arena_alloc(&[k_len, d], DType::BF16)?;
-            ops::m5_gather_rows_bf16(ctx, k_view, &idx_1d, &mut k_sel, 0, k_len, d)?;
-            ops::m5_gather_rows_bf16(ctx, v_view, &idx_1d, &mut v_sel, 0, k_len, d)?;
-            let q2d = q.borrowed_view(&[hq, d]);
-            let mut sc_bf = ctx.arena_alloc(&[hq, k_len], DType::BF16)?;
-            ops::matmul_nt(ctx, &q2d, &k_sel, &mut sc_bf)?;
-            let mut sc_f32 = ctx.arena_alloc(&[hq, k_len], DType::F32)?;
-            ops::cast(ctx, &sc_bf, &mut sc_f32)?;
-            let mut sc_sc = ctx.arena_alloc(&[hq, k_len], DType::F32)?;
-            ops::muls(ctx, &sc_f32, scale, &mut sc_sc)?;
-            let mut pr_f32 = ctx.arena_alloc(&[hq, k_len], DType::F32)?;
-            ops::softmax(ctx, &sc_sc, -1, &mut pr_f32)?;
-            let mut pr_bf = ctx.arena_alloc(&[hq, k_len], DType::BF16)?;
-            ops::cast(ctx, &pr_f32, &mut pr_bf)?;
-            let mut o2d = attn_out.borrowed_view(&[hq, d]);
-            ops::matmul(ctx, &pr_bf, &v_sel, &mut o2d)?;
-            ctx.arena_reset_to(mark);
-            return Ok(());
+    // The tiled multi-token attention kernel takes I32 indices.
+    let indices = match topk_idx {
+        Some(idx) => {
+            let mut out = ctx.arena_alloc(&idx.shape, DType::I32)?;
+            ops::cast(ctx, idx, &mut out)?;
+            Some(out)
         }
-    }
-
-    // Fallback (short n < 32 OR sparse T > 1): Vectorized B_KV=32 Flash-MQA!
-    ops::m5_mqa_attn_vec_pos(ctx, q, k_view, v_view, topk_idx, None, attn_out, n, p0, scale)
+        None => None,
+    };
+    ops::m5_mqa_attn_vec_pos(ctx, q, k_view, v_view, indices.as_ref(), None, attn_out, n, p0, scale)
 }
 
 impl RankEngine {
@@ -424,14 +440,14 @@ impl RankEngine {
         let n_keys = cache.offset + t;
 
         // 2. Lightning Indexer (always updates indexer_k cache; only scores when n_keys > topk)
-        let topk_idx_i32 = if let Some(idx) = &dsa.indexer {
+        let topk_idx_i64 = if let Some(idx) = &dsa.indexer {
             let k_idx_raw = extract_cols_2d(ctx, &proj, qkv_end, idx.head_dim as i64)?;
-            let w_idx_raw = extract_cols_2d(ctx, &proj, qkv_end + idx.head_dim as i64, idx.n_heads as i64)?;
             let mut k_normed = ctx.arena_alloc(&[t as i64, idx.head_dim as i64], DType::BF16)?;
             ops::m5_layer_norm_bf16(ctx, &k_idx_raw, &idx.k_norm_w, &idx.k_norm_b, &mut k_normed, idx.norm_eps)?;
             cache.write_indexer_k(ctx, &k_normed, t)?;
 
             if n_keys > idx.topk {
+                let w_idx_raw = extract_cols_2d(ctx, &proj, qkv_end + idx.head_dim as i64, idx.n_heads as i64)?;
                 let mut q_in = ctx.arena_alloc(&[t as i64, x_in.shape[1]], DType::BF16)?;
                 ops::m5_layer_norm_bf16(ctx, x_in, &idx.q_input_norm_w, &idx.q_input_norm_b, &mut q_in, idx.norm_eps)?;
                 let mut q_idx_flat = ctx.arena_alloc(&[t as i64, (idx.n_heads * idx.head_dim) as i64], DType::BF16)?;
@@ -443,9 +459,7 @@ impl RankEngine {
                 let mut vals_out = ctx.arena_alloc(&[t as i64, idx.topk as i64], DType::F32)?;
                 let mut idx_i64 = ctx.arena_alloc(&[t as i64, idx.topk as i64], DType::I64)?;
                 ops::topk(ctx, &scores, idx.topk as i64, 1, true, false, &mut vals_out, &mut idx_i64)?;
-                let mut idx_i32 = ctx.arena_alloc(&[t as i64, idx.topk as i64], DType::I32)?;
-                ops::cast(ctx, &idx_i64, &mut idx_i32)?;
-                Some(idx_i32)
+                Some(idx_i64)
             } else {
                 None
             }
@@ -458,7 +472,7 @@ impl RankEngine {
         let v_view = cache.v_view(n_keys);
         let mut attn_out = ctx.arena_alloc(&[t as i64, dsa.local_q_heads as i64, kv_dim], DType::BF16)?;
         run_mqa_attn_fast(
-            ctx, &q, &k_view, &v_view, topk_idx_i32.as_ref(), &mut attn_out, p0, dsa.scale,
+            ctx, &q, &k_view, &v_view, topk_idx_i64.as_ref(), &mut attn_out, p0, dsa.scale,
         )?;
         cache.advance(t);
 
@@ -1395,14 +1409,14 @@ impl RankEngine {
                         dc.write_kv(&self.ctx, &k_new, &v_new, ti)?;
                         let n_keys = dc.offset + ti;
 
-                        let topk_idx_i32 = if let Some(idx_w) = &dsa.indexer {
+                        let topk_idx_i64 = if let Some(idx_w) = &dsa.indexer {
                             let k_idx_raw = extract_cols_2d(&mut self.ctx, &proj_sub, qkv_end, idx_w.head_dim as i64)?;
-                            let w_idx_raw = extract_cols_2d(&mut self.ctx, &proj_sub, qkv_end + idx_w.head_dim as i64, idx_w.n_heads as i64)?;
                             let mut k_normed = self.ctx.arena_alloc(&[ti as i64, idx_w.head_dim as i64], DType::BF16)?;
                             ops::m5_layer_norm_bf16(&self.ctx, &k_idx_raw, &idx_w.k_norm_w, &idx_w.k_norm_b, &mut k_normed, idx_w.norm_eps)?;
                             dc.write_indexer_k(&self.ctx, &k_normed, ti)?;
 
                             if n_keys > idx_w.topk {
+                                let w_idx_raw = extract_cols_2d(&mut self.ctx, &proj_sub, qkv_end + idx_w.head_dim as i64, idx_w.n_heads as i64)?;
                                 let mut q_in = self.ctx.arena_alloc(&[ti as i64, dim], DType::BF16)?;
                                 ops::m5_layer_norm_bf16(&self.ctx, &x_sub, &idx_w.q_input_norm_w, &idx_w.q_input_norm_b, &mut q_in, idx_w.norm_eps)?;
                                 let mut q_idx_flat = self.ctx.arena_alloc(&[ti as i64, (idx_w.n_heads * idx_w.head_dim) as i64], DType::BF16)?;
@@ -1413,9 +1427,7 @@ impl RankEngine {
                                 let mut vals_out = self.ctx.arena_alloc(&[ti as i64, idx_w.topk as i64], DType::F32)?;
                                 let mut idx_i64 = self.ctx.arena_alloc(&[ti as i64, idx_w.topk as i64], DType::I64)?;
                                 ops::topk(&mut self.ctx, &scores, idx_w.topk as i64, 1, true, false, &mut vals_out, &mut idx_i64)?;
-                                let mut idx_i32 = self.ctx.arena_alloc(&[ti as i64, idx_w.topk as i64], DType::I32)?;
-                                ops::cast(&mut self.ctx, &idx_i64, &mut idx_i32)?;
-                                Some(idx_i32)
+                                Some(idx_i64)
                             } else {
                                 None
                             }
@@ -1426,7 +1438,7 @@ impl RankEngine {
                         let k_view = dc.k_view(n_keys);
                         let v_view = dc.v_view(n_keys);
                         run_mqa_attn_fast(
-                            &mut self.ctx, &q, &k_view, &v_view, topk_idx_i32.as_ref(), &mut attn_sub, p0, dsa.scale,
+                            &mut self.ctx, &q, &k_view, &v_view, topk_idx_i64.as_ref(), &mut attn_sub, p0, dsa.scale,
                         )?;
                         dc.advance(ti);
                     }
