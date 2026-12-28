@@ -3712,6 +3712,41 @@ fn run_compressor_eager(
     Ok(())
 }
 
+/// Both C1 and C2 finish with the same two partial rotations and index quantizer.
+/// The unrotated latent has already fed the index projection at this point.
+#[allow(clippy::too_many_arguments)]
+fn store_decode_pair(
+    ctx: &mut DeviceCtx,
+    latent: &Tensor,
+    index: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    slots: &Tensor,
+    kv: &mut KvCachePool,
+    source: usize,
+) -> Result<()> {
+    let cache = &mut kv.long_kv[source];
+    let keys = &mut kv.index_k[source];
+    let scales = &mut kv.index_k_scale[source];
+    if ops::try_store_compressed(ctx, latent, index, cos, sin, slots, cache, keys, scales)? {
+        return Ok(());
+    }
+
+    let rows = latent.shape[0];
+    let mut index_view = index.borrowed_view(&[rows, 1, 128]);
+    apply_partial_rope_inplace(ctx, &mut index_view, cos, sin, 64)?;
+    let mut code = ctx.arena_alloc(&[rows, 128], DType::I8)?;
+    let mut scale = ctx.arena_alloc(&[rows], DType::F32)?;
+    let mut half = ctx.arena_alloc(&[rows, 1], DType::F16)?;
+    ops::dynamic_quant(ctx, index, &mut code, &mut scale)?;
+    ops::cast(ctx, &scale.borrowed_view(&[rows, 1]), &mut half)?;
+    scatter_flat_kv(ctx, keys, slots, &code)?;
+    scatter_flat_scale(ctx, scales, slots, &half)?;
+    let mut latent_view = latent.borrowed_view(&[rows, 1, 512]);
+    apply_partial_rope_inplace(ctx, &mut latent_view, cos, sin, 448)?;
+    scatter_flat_kv(ctx, cache, slots, latent)
+}
+
 /// Static zero-branch C1/C2 compressor over explicit tensor views (shared by standard & TBO `AclGraph` decode!).
 #[allow(clippy::too_many_arguments)]
 fn run_compressor_decode_static_views(
@@ -3758,21 +3793,9 @@ fn run_compressor_decode_static_views(
             &mut idx_k,
             &mut rstd_k,
         )?;
-        let mut idx_k_3d = idx_k.borrowed_view(&[bc, 1, ihd]);
-        apply_partial_rope_inplace(ctx, &mut idx_k_3d, yarn_cos_q, yarn_sin_q, ihd - 64)?;
-
-        let mut idx_k_i8 = ctx.arena_alloc(&[bc, ihd], DType::I8)?;
-        let mut idx_k_sc_f32 = ctx.arena_alloc(&[bc], DType::F32)?;
-        let mut idx_k_sc_f16 = ctx.arena_alloc(&[bc, 1], DType::F16)?;
-        ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
-        ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[bc, 1]), &mut idx_k_sc_f16)?;
-        scatter_flat_kv(ctx, &mut kv.index_k[src_slot], c1_slots, &idx_k_i8)?;
-        scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], c1_slots, &idx_k_sc_f16)?;
-
-        let mut lat_3d = latent.borrowed_view(&[bc, 1, hd]);
-        apply_partial_rope_inplace(ctx, &mut lat_3d, yarn_cos_q, yarn_sin_q, hd - 64)?;
-        scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c1_slots, &latent)?;
-        return Ok(());
+        return store_decode_pair(
+            ctx, &latent, &idx_k, yarn_cos_q, yarn_sin_q, c1_slots, kv, src_slot,
+        );
     }
 
     // Ratio == 2 static zero-branch decode:
@@ -3836,20 +3859,9 @@ fn run_compressor_decode_static_views(
         &mut idx_k,
         &mut rstd_k,
     )?;
-    let mut idx_k_3d = idx_k.borrowed_view(&[bc, 1, ihd]);
-    apply_partial_rope_inplace(ctx, &mut idx_k_3d, &src_cos_4d, &src_sin_4d, ihd - 64)?;
-
-    let mut idx_k_i8 = ctx.arena_alloc(&[bc, ihd], DType::I8)?;
-    let mut idx_k_sc_f32 = ctx.arena_alloc(&[bc], DType::F32)?;
-    let mut idx_k_sc_f16 = ctx.arena_alloc(&[bc, 1], DType::F16)?;
-    ops::dynamic_quant(ctx, &idx_k, &mut idx_k_i8, &mut idx_k_sc_f32)?;
-    ops::cast(ctx, &idx_k_sc_f32.borrowed_view(&[bc, 1]), &mut idx_k_sc_f16)?;
-    scatter_flat_kv(ctx, &mut kv.index_k[src_slot], c2_out_slots, &idx_k_i8)?;
-    scatter_flat_scale(ctx, &mut kv.index_k_scale[src_slot], c2_out_slots, &idx_k_sc_f16)?;
-
-    let mut lat_3d = latent.borrowed_view(&[bc, 1, hd]);
-    apply_partial_rope_inplace(ctx, &mut lat_3d, &src_cos_4d, &src_sin_4d, hd - 64)?;
-    scatter_flat_kv(ctx, &mut kv.long_kv[src_slot], c2_out_slots, &latent)?;
+    store_decode_pair(
+        ctx, &latent, &idx_k, &src_cos_4d, &src_sin_4d, c2_out_slots, kv, src_slot,
+    )?;
 
     // Save even tokens' carry for q_len == 1 (for q_len > 1, DSparkPropose commits exact accepted carry!)
     if let (Some(c_kv), Some(c_gate)) = (c_kv_q1.as_ref(), c_gate_q1.as_ref()) {

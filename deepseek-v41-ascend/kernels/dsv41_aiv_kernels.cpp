@@ -1879,3 +1879,12 @@ extern "C" __global__ __aicore__ void dsv41_partial_rope(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     dsv41_rope::staged<32>(data, cos, sin, tokens, heads, width);
 }
+
+#include "compressor.h"
+
+extern "C" __global__ __aicore__ void dsv41_store_compressed(
+    GM_ADDR latent, GM_ADDR index, GM_ADDR cos, GM_ADDR sin, GM_ADDR slots,
+    GM_ADDR cache, GM_ADDR keys, GM_ADDR scales, int64_t rows, int64_t capacity) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    dsv41_compressor::store(latent, index, cos, sin, slots, cache, keys, scales, rows, capacity);
+}

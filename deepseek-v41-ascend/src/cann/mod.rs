@@ -196,6 +196,7 @@ pub struct CustomAivKernels {
     pub fn_qli_prep: AclrtFuncHandle,
     pub fn_c2_pool_norm: AclrtFuncHandle,
     pub fn_partial_rope: AclrtFuncHandle,
+    pub fn_store_compressed: AclrtFuncHandle,
     pub fn_cast_f32_argmax: AclrtFuncHandle,
     pub fn_fp8_to_i8: AclrtFuncHandle,
     pub fn_fp8_pack_nz: AclrtFuncHandle,
@@ -265,6 +266,7 @@ impl CustomAivKernels {
             fn_qli_prep: get_fn("dsv41_fused_qli_prep")?,
             fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
             fn_partial_rope: get_fn("dsv41_partial_rope")?,
+            fn_store_compressed: get_fn("dsv41_store_compressed")?,
             fn_fp8_to_i8: get_fn("fp8_to_i8")?,
             fn_fp8_pack_nz: get_fn("fp8_pack_nz")?,
             fn_bf16_pack_nz: get_fn("bf16_pack_nz")?,
@@ -5003,6 +5005,93 @@ pub mod ops {
                 )
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_partial_rope)",
+        )?;
+        Ok(true)
+    }
+
+    /// Only for static decode. Slot zero is padding, valid destinations
+    /// are unique and the caller has checked the block tables.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_store_compressed(
+        ctx: &DeviceCtx,
+        latent: &Tensor,
+        index: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        slots: &Tensor,
+        cache: &mut Tensor,
+        keys: &mut Tensor,
+        scales: &mut Tensor,
+    ) -> Result<bool> {
+        let &[rows, 512] = latent.shape.as_slice() else {
+            return Ok(false);
+        };
+        let &[blocks, 128, 1, 512] = cache.shape.as_slice() else {
+            return Ok(false);
+        };
+        let &[index_blocks, 128, 1, 128] = keys.shape.as_slice() else {
+            return Ok(false);
+        };
+        // With Active RAM the index bank can be longer than the HBM
+        // latent bank. Only the HBM prefix receives these decode writes.
+        if !(1..=2048).contains(&rows)
+            || !(1..=i32::MAX as i64 / 128).contains(&blocks)
+            || !(blocks..=i32::MAX as i64 / 128).contains(&index_blocks)
+        {
+            return Ok(false);
+        }
+        let dense = |x: &Tensor, ty: DType, shape: &[i64]| {
+            let mut stride = 1;
+            if x.dtype != ty || x.format != ACL_FORMAT_ND || x.shape != shape
+                || x.strides.len() != shape.len()
+            {
+                return false;
+            }
+            for (&dimension, &step) in shape.iter().zip(&x.strides).rev() {
+                if stride != step {
+                    return false;
+                }
+                stride *= dimension;
+            }
+            x.buf.bytes >= stride as usize * ty.elem_bytes()
+        };
+        if !dense(latent, DType::BF16, &[rows, 512])
+            || !dense(index, DType::BF16, &[rows, 128])
+            || !dense(cos, DType::F32, &[rows, 1, 1, 64])
+            || !dense(sin, DType::F32, &[rows, 1, 1, 64])
+            || !dense(slots, DType::I32, &[rows, 1])
+            || !dense(cache, DType::BF16, &[blocks, 128, 1, 512])
+            || !dense(keys, DType::I8, &[index_blocks, 128, 1, 128])
+            || !dense(scales, DType::F16, &[index_blocks, 128, 1])
+        {
+            return Ok(false);
+        }
+        let mut args = [
+            latent.buf.ptr as u64,
+            index.buf.ptr as u64,
+            cos.buf.ptr as u64,
+            sin.buf.ptr as u64,
+            slots.buf.ptr as u64,
+            cache.buf.ptr as u64,
+            keys.buf.ptr as u64,
+            scales.buf.ptr as u64,
+            rows as u64,
+            (blocks * 128) as u64,
+        ];
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_store_compressed,
+                    rows.min(48) as u32,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    args.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&args),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_store_compressed)",
         )?;
         Ok(true)
     }

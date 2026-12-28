@@ -62,6 +62,8 @@ The BF16 vocabulary loader matched 77,946,224,640 bytes on 320 paired transfers.
 
 The DeepSeek partial rotation matched 252 eager and graph inputs on B2. On the supported shapes all 154 ordinary inputs were faster, by a median 1.83×. Inputs below 32 tokens stay on ACLNN.
 
+The C1/C2 fused decode write agreed on all 100 cache checks. Median graph speedups were 5.17× on full destinations and 6.31× with alternate rows suppressed. The paired rotation and write paths matched the 1,289-row TP8 and 2,514-row DP2 reference streams.
+
 ## 4. Architecture target
 
 ```text
@@ -138,7 +140,7 @@ The DeepSeek partial rotation matched 252 eager and graph inputs on B2. On the s
    - [x] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
    - [ ] Repeat the isolated collective checks with the built-in AIV choice removed and compare the 64-layer DP2 runs.
    - [ ] Check the combined 910B2 media ELFs and the new H3 text, weight, mask and output kernels.
-   - [ ] Test the fused C1/C2 cache write across BF16 exponents and against model replay.
+   - [x] Test the fused C1/C2 cache write across BF16 exponents and against model replay.
    - [ ] Compare mixed Cube and AIV routed experts with native grouped matmul on real routes and measure both models.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
@@ -266,6 +268,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Compared interleaved rotation with ACLNN on contiguous BF16 heads. Kept the separate FP32 products, the original unrotated channels and the fallback for small or untested shapes.
 
+- 2026-12-28. Preserved the FP32 vector division used by DynamicQuant across all 32,640 finite nonnegative BF16 maxima. Skip the reserved slot zero on direct decode writes. Compare all live and unused nonsink addresses plus a sentinel in the skipped slot.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -311,6 +315,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - The GLM-5.4 text pilot uses the shortened step in an isolated workspace. See `910b2/glm54-draft.md`, `glm54_clip.csv`, `glm54_clip_summary.csv` and `glm54_paired.csv` for the expanded validation.
 - `docs/benchmarks/910b/910b2/bf16-vocabulary.md` links the rank data and stripe comparisons for DeepSeek and GLM.
 - `docs/benchmarks/910b/910b2/decode-rotations.md` describes which DeepSeek projections use grouped rotation and how to repeat the comparisons.
+- `deepseek-v41-ascend/kernels/compressor.h` and `tests/compare_compressor_aiv.py` implement and check the C1 and C2 cache write.
 
 ## 11. Session boot checklist
 
