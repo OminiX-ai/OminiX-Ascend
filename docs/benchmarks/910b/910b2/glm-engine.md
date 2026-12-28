@@ -24,3 +24,27 @@ For each of four synthetic prompts of length 17, 129, 1,025 and 2,102, the gener
 ## Data correction
 
 The earlier `glm_fixture.csv` measurements used a prefix conversion with FP16 scale words consumed as BF16 by the old host path. Those numbers document development tests only. All four rows of the table above use correctly typed BF16 scales. The [text pilot](http-and-glm54.md) also uses corrected scales. Operator parity on this fixture gives no quality guarantee against the original full-precision checkpoint.
+
+## DP2 expert communication order on 910B2
+
+A 64-layer prefix of the text fixture ran on two replicas with four ranks each, two sequences per replica and eight expert ranks. ACL deterministic mode and HCCL deterministic mode were enabled. The runtime selects AIV for HCCL when the shell leaves the setting unset. The [individual calls](glm_dp2_order.csv) include all four sequence lengths. The [summary](glm_dp2_order_summary.csv) separates transfers that led to changed scores from calls that changed the selected token.
+
+The test rotates method order and changes the batch shape on every trial. The reference is the original order with a host synchronization immediately after the TP gather. It had one stable result per input. Each comparison includes hashes of the four FP32 logit rows and last hidden states, plus all four greedy IDs. Timing ratios exclude the first trial and report the median of the ratios computed for each pair of times.
+
+| Lengths | Original calls with any difference | Changed IDs | Reordered calls with any difference | Speedup vs original | Speedup vs synchronized |
+|---|---:|---:|---:|---:|---:|
+| Equal per sequence, 20 lengths | 95 / 240 | 13 | 0 / 240 | 1.002× | 1.264× |
+| Unequal, 36 distinct inputs | 35 / 185 | 4 | 0 / 185 | 1.002× | 1.515× |
+
+1. Mode 0 reduces and scatters the routed experts across eight ranks, gathers within TP and then reduces the shared experts.
+2. Mode 2 joins the shared expert stream and performs its TP reduction between the reduce-scatter and gather. The FP16 arithmetic, counts and gather ordering within the output are unchanged.
+3. Mode 10 adds the host wait to mode 0. Mode 12 adds waits before and after the gather to mode 2. The latter also agreed on all 185 unequal calls.
+4. Mode 1 replaces the reduce-scatter and gather with an eight-rank reduction. The different summation order gave 20 divergent calls out of 240. It was discarded.
+
+A [separate probe](glm_dp2_snapshots.csv) compared sender slices with each gathered copy in the 32-layer prefix. Each order checked 20,568,637,440 bytes across 30 calls. Stages 1 and 3 each check 15 calls with only the sender and gathered copies. Stages 2 and 4 each check 15 calls and also recheck the sender and the output after the last collective. The run order was 2, 4, 1, 3. In the original order 35 gathered slices differed in stage 1 and two in stage 2. Those two differences persisted after the shared reduction. Sender rechecks agreed. Both sets matched for mode 2.
+
+### Remaining limitations
+
+The order change removes all observed differences in these model tests. A [separate synthetic stress test](glm_dp2_wire.csv) queues four consecutive transfers with distinct input values on each rank, then reads each result. Its [mismatch records](glm_dp2_wire_diff.csv) include cases where the first differing value matches the next transfer. Some of these discrepancies occur in reduce-scatter alone, including when the destination buffers are distinct. Both the original and reordered synthetic sequences can fail. The first two launch groups, `wseq` and `wseqA`, both resolve to AIV on this build. The second sets it explicitly. The test checks full buffers including padding and differs from the model in the work between collectives.
+
+These observations do not establish a general fix for collective ordering. Test results here are for one eight-card node. Cluster throughput shares the reordered path and has not been measured on two nodes.

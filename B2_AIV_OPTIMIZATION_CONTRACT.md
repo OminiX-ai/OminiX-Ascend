@@ -52,6 +52,8 @@ The GLM-5.4 pilot matched greedy generation in all 60 boundary runs with up to t
 
 All 2,960 rank-level DeepSeek FP8 to BF16 uploads matched 49,090,134,016 bytes. The median of paired slowest-rank ratios was 1.16× at TP8 and 1.44× at TP4 across 185 matrix groups each.
 
+The DP2 GLM 64-layer fixture agreed with a synchronized control on 425/425 calls after the shared reduction moved before the routed gather. The old order diverged on 130 calls with 17 changed IDs. A synthetic burst of collectives still showed differences in both orders.
+
 ## 4. Architecture target
 
 ```text
@@ -111,7 +113,7 @@ All 2,960 rank-level DeepSeek FP8 to BF16 uploads matched 49,090,134,016 bytes. 
    - [x] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
    - [ ] Profile H3 output preparation, decode and file writing on B2.
    - [x] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
-   - [ ] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
+   - [x] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
    - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
    - [x] Check GLM-5.4 speculative decoding and text across the 128 and 2,048-token boundaries in the isolated pilot.
    - [x] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
@@ -120,12 +122,13 @@ All 2,960 rank-level DeepSeek FP8 to BF16 uploads matched 49,090,134,016 bytes. 
    - [x] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
    - [x] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
    - [x] Localize GLM-5.4 speculative differences at the sparse boundary.
-   - [ ] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
+   - [x] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
    - [ ] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
    - [ ] Verify engine loading and greedy outputs after combining W8A8, BF16 and embedding changes.
    - [ ] Check the two-batch graph path with counted packets and an idle replica.
    - [ ] Repeat the HTTP comparison with per-request stream digests.
    - [ ] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
+   - [ ] Repeat the isolated collective checks with the built-in AIV choice removed and compare the 64-layer DP2 runs.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -242,6 +245,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Use 256 input columns per BF16 tile and preserve grouped and stacked output layouts. Keep host conversion outside the validated scale and slice constraints. All 61 tile probes matched.
 
+- 2026-12-27. Reorder the GLM shared expert reduction on the throughput path. Across equal and unequal shapes the median paired ratio to the original order was 1.002×. Explicit synchronization cost 26% and 52% more time than the reordered variant. Keep the stress test limitations separate from the model results.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -282,6 +287,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/router_topk.h`, DeepSeek graph buffers, `tests/compare_live_aiv.py` and `docs/benchmarks/910b/910b2/live_padding.md` cover active packet counts.
 - `docs/benchmarks/910b/910b2/glm54-draft.md` links the teacher-forced probe, per-region totals and matched-length comparison on both expert scale types.
 - `deepseek-v41-ascend/kernels/fp8_bf16.h` performs BF16 conversion. `docs/benchmarks/910b/910b2/fp8_projections.md` links both the rank samples and paired maxima.
+- `glm53-ascend/src/model.rs` sequences the expert reductions and TP gather. `docs/benchmarks/910b/910b2/glm-engine.md` links deterministic order, sender and receiver checks and the standalone burst test.
 
 ## 11. Session boot checklist
 

@@ -1,0 +1,13 @@
+run,mode,bytes,local_checks,gather_checks,bad_local,bad_gather,next_tag_at_first_mismatch
+wseqA,chain,1679032320,512,512,4,12,11
+wseqA,reordered,1679032320,512,512,4,12,11
+wseqA,rs,335806464,512,0,10,0,10
+wseq,ag_ar,1679032320,512,512,0,0,0
+wseq,ar_ag,1679032320,512,512,0,3,0
+wseq,chain,1679032320,512,512,4,12,11
+wseq,direct,1679032320,512,512,3,8,11
+wseq,reordered,1679032320,512,512,3,8,11
+wseq,rs,335806464,512,0,10,0,10
+wseq,rs_direct,335806464,512,0,9,0,9
+wseq,separate,1679032320,512,512,3,8,11
+wseq,sync_ag,1679032320,512,512,3,8,11

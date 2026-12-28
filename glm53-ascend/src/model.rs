@@ -1138,11 +1138,17 @@ fn run_layer_ffn_and_exit(
 
                     let routed_sp = ctx.arena_alloc(&[t_sp, h], DType::F16)?;
                     ep_comm.reduce_scatter_sum(routed_ep.buf.ptr, routed_sp.buf.ptr, (t_sp * h) as u64, DType::F16, ctx.stream)?;
+
+                    // Complete the independent shared reduction before gathering
+                    // the routed slices. With back-to-back EP reduce-scatter and
+                    // TP gather, a DP2 prefill on 910B2 could receive different values
+                    // at the end of a slice. Both operations stay on ctx.stream.
+                    ctx.join_aux()?;
+                    tp_comm.all_reduce_sum(sh_partial.buf.ptr, sh_partial.buf.ptr, (t * h) as u64, DType::F16, ctx.stream)?;
+
                     let routed_dp = ctx.arena_alloc(&[t_pad, h], DType::F16)?;
                     tp_comm.all_gather(routed_sp.buf.ptr, routed_dp.buf.ptr, (t_sp * h) as u64, DType::F16, ctx.stream)?;
 
-                    ctx.join_aux()?;
-                    tp_comm.all_reduce_sum(sh_partial.buf.ptr, sh_partial.buf.ptr, (t * h) as u64, DType::F16, ctx.stream)?;
                     ffn_out = x_ffn;
                     if t == t_pad {
                         ops::add(ctx, &routed_dp, &sh_partial, 1.0, &mut ffn_out)?;
