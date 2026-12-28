@@ -1,0 +1,5 @@
+layout,k,loop_layers,extra_pages_per_layer,extra_bytes_per_rank,graph_runs,layout_matches,greedy_matches,retrieved_exact,warm_runs,median_prefill_ms,decode_tps,request_tps
+full,0,28,68,280756224,21,21,21,21,14,2376.007,20.6006,1.6464
+full,3,28,68,280756224,21,21,21,21,14,2391.749,36.3959,1.6745
+ring,0,28,9,37158912,21,21,21,21,14,2359.979,20.7666,1.6567
+ring,3,28,9,37158912,21,21,21,21,14,2380.395,36.2382,1.6798
