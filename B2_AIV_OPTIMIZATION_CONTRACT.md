@@ -32,6 +32,8 @@ The second B2 Mistral build matched the reference for all 135 cache cases and al
 
 On B2, all 16 measured AllToAllV prefill shapes improved, with 16,677,120 exact logits. DSpark exchanges one packet per selection. DeepSeek and GLM keep BF16 head output through top-1, then widen on the host only for requested logits. The DeepSeek head checks cover 3,803 rows across TP8 and DP2/TP4, including overlapped decode.
 
+Eight B2 DeepSeek HTTP processes completed 1,232 requests. TP8 shared single-client throughput rose 8.37% and DP2 shared concurrency 64 rose 10.30%. TP8 shared concurrency 32 fell 3.89%. All 48 deterministic chat checks matched. A separate GLM-5.4 text pilot passed all 26 helper, eight attention and six prompt checks. Both graph trials on each prompt generated the same tokens as eager execution.
+
 ## 4. Architecture target
 
 ```text
@@ -88,11 +90,15 @@ On B2, all 16 measured AllToAllV prefill shapes improved, with 16,677,120 exact 
    - [x] Verify dense graph replay, sparse handoff and rollback in the Mistral fixture.
    - [x] Check Mistral single-token projection views, sparse cache gather and causal scaling on B2, then repeat eager and captured replay checks.
    - [x] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
-   - [ ] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
+   - [x] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
    - [ ] Profile H3 output preparation, decode and file writing on B2.
    - [ ] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
    - [ ] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
-   - [ ] Test GLM-5.4 loop components in an isolated text-only pilot.
+   - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
+   - [ ] Check GLM-5.4 speculative decoding and text across the 128 and 2,048-token boundaries in the isolated pilot.
+   - [ ] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
+   - [ ] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
+   - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -186,6 +192,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Keep rank-major BF16 logits when full scores are requested. Check widening across every BF16 pattern and compare the captured and eager results to stock. Paired replay medians were 1.056× in TP8 and 1.008× in DP2/TP4. Individual regressions remain in the CSVs.
 - 2026-12-27. A fixture generator wrote FP16 scales for a loader that expects BF16. The earlier GLM prefix runs serve only as historical dispatch diagnostics. Repeat with BF16 scales. The corrected TP8 run matched across processes. Without ACL determinism, DP2 also varied between baseline runs, including one token at 64 layers. Keep those measurements out of aggregate results.
 
+- 2026-12-27. Keep first-token latency and both orderings beside each aggregate HTTP rate. Exclude DP2 shared concurrency eight from paired conclusions because prefix hits differ.
+- 2026-12-27. Use an experimental, quantized text copy to evaluate GLM-5.4. Its FP8 weights exceed the total HBM on one eight-card host. The original checkpoint and the deployed services stay unchanged.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -216,6 +225,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `mistral5-ascend/src/{cache,cluster,model}.rs`, `src/bin/e2e_smoke.rs`, `tests/compare_mistral_mxfp4_aiv.py` and the Mistral B2 tables cover dequantization, projection, scratch storage and graph replay.
 - `mistral5-ascend/src/{model.rs,cann/mod.rs}`, `mistral5-ascend/kernels/mistral5_aiv_kernels.cpp` and `tests/compare_mistral_cache_aiv.py` cover single-token attention. Timings are in `docs/benchmarks/910b/910b2/mistral_cache.csv`.
 - `ascend_kernels/{lm_head.h,logits.rs}`, the two decoder engines and `deepseek-v41-ascend/src/dspark.rs` implement BF16 winner selection and compact collectives. See `tests/compare_{lm_head,markov,recv_metadata}_aiv.py` and `docs/benchmarks/910b/910b2/{deepseek_exchange,deepseek_threshold,deepseek_markov,head_check,head_replay}.csv`.
+- `docs/benchmarks/910b/910b2/http-and-glm54.md` covers the eight fresh server runs, chat checks and the initial GLM-5.4 loop pilot.
 
 ## 11. Session boot checklist
 
