@@ -100,6 +100,8 @@ DeepSeek, GLM and Mistral now use common startup cleanup for device resources an
 
 Qwen Image and MiniMax H3 now publish complete AIV handles independently per device. The shared C cache at `0be6943` also isolates current-device lookups. The median eight-device registration time fell from 6.372 to 3.502 ms across 16 B2 processes.
 
+Both private and shared Euler paths use bounded tail transfers. Use shared library revision `1f84ae1` or later. All 244 release-path length checks preserved the suffix and matched the CPU result for three inputs per length.
+
 ## 4. Architecture target
 
 ```text
@@ -192,7 +194,7 @@ Qwen Image and MiniMax H3 now publish complete AIV handles independently per dev
    - [x] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [x] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
    - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
-   - [ ] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
+   - [x] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
    - [ ] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
@@ -361,6 +363,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Tested device selection, retry, partial symbol lookup and concurrent loaders with CPU mocks and separate B2 processes. All 128 device checks completed for Qwen Image, H3 and H3 decoder paths. Timings exclude weight loading and inference.
 
+- 2026-12-28. The original FP16 and FP32 Euler paths changed suffix elements at 46 and 43 of 61 lengths, respectively. Verified the release images on B2 with 36 private and 155 shared paired checks plus 28 shared reference tests. The private median gains on 14 timed sizes were 0.30% and 0.93%. The main result is bounded writes.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -425,6 +429,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/glm_residual/` includes the operator counts and per-engine digests.
 - `ascend_kernels/worker_start.rs` and `ascend_kernels/device_init.rs` implement the shared cleanup. `docs/benchmarks/910b/910b2/startup/` records the process results.
 - `tests/test_media_loaders.sh` checks the private loaders. `docs/benchmarks/910b/910b2/startup/media.csv` records synchronized eight-device registration.
+- `tests/compare_euler.py` and `docs/benchmarks/910b/910b2/euler/` cover latent buffers, optional FP16 output and sentinel bytes.
 
 ## 11. Session boot checklist
 

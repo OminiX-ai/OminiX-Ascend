@@ -13,6 +13,7 @@
 // =============================================================================
 
 #include "kernel_operator.h"
+#include "../qwen_common/ascend_kernels/euler.h"
 #include "../qwen_common/ascend_kernels/ulysses_qkv_pack.h"
 #include <cstdint>
 
@@ -827,33 +828,9 @@ extern "C" __global__ __aicore__ void h3_euler_step_f32(
     uint64_t coeff_v_bits) // x_new = x + coeff_v * v where coeff_v = (1 - ratio) * sigma_from_t!
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t N = static_cast<int32_t>(N64);
-    if (N <= 0) return;
-    union { uint32_t u; float f; } cc;
-    cc.u = static_cast<uint32_t>(coeff_v_bits);
-    const float cv = cc.f;
-    const int32_t bid = static_cast<int32_t>(GetBlockIdx()), bnum = static_cast<int32_t>(GetBlockNum());
-    constexpr int32_t TILE = 4096;
-    TPipe pipe;
-    TBuf<TPosition::VECCALC> bx, bv;
-    pipe.InitBuffer(bx, TILE * sizeof(float));
-    pipe.InitBuffer(bv, TILE * sizeof(float));
-    LocalTensor<float> ux = bx.Get<float>(), uv = bv.Get<float>();
-    GlobalTensor<float> gx, gv;
-    gx.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x_f32), N);
-    gv.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(v_f32), N);
-    const int32_t nt = (N + TILE - 1) / TILE;
-    for (int32_t ti = bid; ti < nt; ti += bnum) {
-        const int32_t off = ti * TILE;
-        int32_t len = N - off; if (len > TILE) len = TILE;
-        const int32_t alen = (len + 7) & ~7;
-        DataCopy(ux, gx[off], alen); DataCopy(uv, gv[off], alen);
-        PipeBarrier<PIPE_ALL>();
-        Axpy(ux, uv, cv, alen);
-        PipeBarrier<PIPE_ALL>();
-        DataCopy(gx[off], ux, alen);
-        PipeBarrier<PIPE_ALL>();
-    }
+    union { uint32_t u; float f; } coeff;
+    coeff.u = static_cast<uint32_t>(coeff_v_bits);
+    ominix_euler::update<false>(x_f32, v_f32, nullptr, N64, coeff.f);
 }
 
 // =============================================================================
