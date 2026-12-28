@@ -1,0 +1,5 @@
+fixture_blocks,tp,topk,gemv_max_m,step_tokens,replays,logit_rows,logit_bytes,different_logits
+4,8,128,0,1,4,262,1073152,0
+4,8,128,0,4,10,284,1163264,0
+4,8,128,8,1,4,262,1073152,0
+4,8,128,8,4,10,284,1163264,0

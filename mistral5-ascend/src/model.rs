@@ -25,30 +25,100 @@ use crate::weights::{
 // Per-Rank NPU Execution Core (owns 1 NPU's DeviceCtx, Weights, Comms, Caches)
 // =============================================================================
 
+const DENSE_GRAPH_KEYS: usize = 1024;
+
+// The static graph computes dense Cube attention. Eager attention uses
+// vector kernels below 32 keys and the Lightning Indexer above top-k.
+// Never replay the dense graph across either boundary.
+fn dense_graph_range(end: usize, index_topk: Option<usize>) -> bool {
+    (32..=DENSE_GRAPH_KEYS).contains(&end) && index_topk.is_none_or(|k| end <= k)
+}
+
+static GRAPH_REPLAYS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
+/// T=1 and T=4 replay counts on the TP leader for the hardware parity test.
+#[doc(hidden)]
+pub fn graph_replays() -> [usize; 2] {
+    std::array::from_fn(|i| GRAPH_REPLAYS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static MXFP4_GEMV: std::sync::Once = std::sync::Once::new();
+
+/// Whether this process has submitted both fused MXFP4 expert projections.
+/// The isolated hardware test checks this to catch silently skipped dispatch.
+#[doc(hidden)]
+pub fn mxfp4_gemv_launched() -> bool {
+    MXFP4_GEMV.is_completed()
+}
+
+fn use_mxfp4_gemv(tp_sharded: bool, t: usize, limit: usize, top: usize, h: i64, k: i64) -> bool {
+    tp_sharded && t > 0 && t <= limit && top == 10 && h == 896 && k == 1536
+}
+
+/// W1 and W2 occupy the same number of elements. Their dequantization
+/// and matrix multiplies are ordered on ctx.stream. Each step chooses
+/// either the top-k or grouped layout, so all four views can share a bank.
 struct RankScratch {
-    /// Reusable `[K_top * local_hidden, 1536]` BF16 buffer for zero-sync NPU-side TP8 w1 dequant (`[8960, 1536]`).
     deq_topk_w1: Tensor,
-    /// Reusable `[1536, K_top * local_hidden]` BF16 buffer for zero-sync NPU-side TP8 w2 concat (`[1536, 8960]`).
     deq_topk_w2: Tensor,
-    /// Pre-allocated `[max_g, local_hidden, 1536]` BF16 buffer for single-launch `aclnnGroupedMatmulV4` w1!
-    gmm_w1: Tensor,
-    /// Pre-allocated `[max_g, 1536, local_hidden]` BF16 buffer for single-launch `aclnnGroupedMatmulV4` w2!
-    gmm_w2: Tensor,
+    bank: Tensor,
 }
 
 impl RankScratch {
     fn new(device_id: i32, local_experts: i64, local_hidden: i64, e_latent: i64, k_top: i64, alloc_topk: bool) -> Result<Self> {
         let tk = if alloc_topk { k_top } else { 1 };
-        let max_g = local_experts.max(7 * k_top);
+        let bank = Tensor::empty(device_id, &[local_experts.max(tk), local_hidden, e_latent], DType::BF16)?;
+        let top = bank.slice_dim0(0, tk);
+        tracing::debug!("Device {device_id} MXFP4 expert scratch = {} bytes", bank.buf.bytes);
         Ok(Self {
-            deq_topk_w1: Tensor::empty(device_id, &[tk * local_hidden, e_latent], DType::BF16)?,
-            deq_topk_w2: Tensor::empty(device_id, &[e_latent, tk * local_hidden], DType::BF16)?,
-            gmm_w1: Tensor::empty(device_id, &[max_g, local_hidden, e_latent], DType::BF16)?,
-            gmm_w2: Tensor::empty(device_id, &[max_g, e_latent, local_hidden], DType::BF16)?,
+            deq_topk_w1: top.borrowed_view(&[tk * local_hidden, e_latent]),
+            deq_topk_w2: top.borrowed_view(&[e_latent, tk * local_hidden]),
+            bank,
         })
     }
 }
 
+struct ExpertBatch {
+    experts: Vec<i32>,
+    ends: Vec<i64>,
+    tokens: Vec<i32>,
+    slots: Vec<i32>,
+}
+
+/// Counting sort by local expert. Preserve the original token and top-k
+/// order within each expert, including duplicate assignments.
+fn group_experts(ids: &[i32], top_k: usize, first: usize, local: usize) -> ExpertBatch {
+    let mut offsets = vec![0usize; local];
+    for &id in ids {
+        if let Some(size) = offsets.get_mut((id as usize).wrapping_sub(first)) {
+            *size += 1;
+        }
+    }
+    let capacity = local.min(ids.len());
+    let mut experts = Vec::with_capacity(capacity);
+    let mut ends = Vec::with_capacity(capacity);
+    let mut total = 0;
+    for (expert, offset) in offsets.iter_mut().enumerate() {
+        if *offset > 0 {
+            let count = *offset;
+            *offset = total;
+            total += count;
+            experts.push(expert as i32);
+            ends.push(total as i64);
+        }
+    }
+    let mut tokens = vec![0; total];
+    let mut slots = vec![-1; ids.len()];
+    for (pair, &id) in ids.iter().enumerate() {
+        if let Some(next) = offsets.get_mut((id as usize).wrapping_sub(first)) {
+            tokens[*next] = (pair / top_k) as i32;
+            slots[pair] = *next as i32;
+            *next += 1;
+        }
+    }
+    ExpertBatch { experts, ends, tokens, slots }
+}
 
 #[derive(Default)]
 struct StepProfile {
@@ -438,8 +508,8 @@ impl RankEngine {
             pos_i32, t as i64,
         )?;
 
-        // Bucketed 910B1 Cube MQA (N_BUCK = 1024): 100% static shapes inside AclGraph + 8x faster than AIV!
-        const N_BUCK: i64 = 1024;
+        // The eligibility check keeps all visible keys in this dense bucket.
+        const N_BUCK: i64 = DENSE_GRAPH_KEYS as i64;
         let hq = dsa.local_q_heads as i64;
         let k_buck = cache.k.slice_dim0(0, N_BUCK);
         let v_buck = cache.v.slice_dim0(0, N_BUCK);
@@ -492,7 +562,7 @@ impl RankEngine {
         shortcut_in: &Tensor, // [T, 5632] BF16 (pre-mixer shortcut normed, feeds router + routed experts)
         clamp_scale: f32,
         norm_eps: f32,
-        _gemv_max_m: usize,
+        gemv_max_m: usize,
         mut prof: Option<&mut StepProfile>,
     ) -> Result<(Tensor, Tensor)> {
         let t = ffn_in.shape[0] as usize;
@@ -534,86 +604,78 @@ impl RankEngine {
         let mut sh_partial = ctx.arena_alloc(&[t as i64, dim], DType::BF16)?;
         ops::matmul(ctx, &sh_act, &moe.shared_w2, &mut sh_partial)?;
 
-        let mut routed_latent_partial = if moe.tp_sharded && t <= 4 {
-            // === REGIME 1 (T=1..4 TP8, incl. C=1 Greedy & Depth-3 MTP Verify!): Zero-Sync NPU-side Top-K Dequant + Cube! ===
+        let fused = use_mxfp4_gemv(moe.tp_sharded, t, gemv_max_m, k_top, e_hidden, latent_dim);
+        let mut routed_latent_partial = if fused || (moe.tp_sharded && t <= 4) {
             let tp1 = if p_en { ctx.sync()?; if let (Some(t0), Some(pr)) = (tp0, prof.as_deref_mut()) { pr.moe_router_shared_ms += t0.elapsed().as_secs_f64() * 1e3; pr.local_experts_run += t * k_top; } Some(Instant::now()) } else { None };
-            let out_rl = ctx.arena_alloc(&[t as i64, latent_dim], DType::BF16)?;
-            let k_total = (k_top as i64) * e_hidden;
-            let mut h1_tok = ctx.arena_alloc(&[1, k_total], DType::BF16)?;
-            let mut h1_w = ctx.arena_alloc(&[1, k_total], DType::BF16)?;
-            for ti in 0..t {
-                ops::m5_mxfp4_dequant_topk_rows(
-                    ctx, &moe.experts_w1_u8, &moe.experts_w1_scale, &topk_ids, &mut scratch.deq_topk_w1,
-                    ti as i64, k_top as i64, e_hidden, latent_dim,
+            let mut out_rl = ctx.arena_alloc(&[t as i64, latent_dim], DType::BF16)?;
+            if fused {
+                // Optional comparison path for TP8. The default uses Cube.
+                let mut h1 = ctx.arena_alloc(&[t as i64, k_top as i64, e_hidden], DType::BF16)?;
+                ops::m5_mxfp4_topk_w1_gemv(
+                    ctx, &routed_in, &moe.experts_w1_u8, &moe.experts_w1_scale,
+                    &topk_ids, &topk_w, &mut h1, t as i64, k_top as i64,
+                    e_hidden, latent_dim, clamp_scale,
                 )?;
-                let x_tok = routed_in.slice_dim0(ti as i64, 1);
-                ops::matmul_nt(ctx, &x_tok, &scratch.deq_topk_w1, &mut h1_tok)?;
-                ops::m5_clamped_relu2_weighted(
-                    ctx, &h1_tok, &topk_w, &mut h1_w, ti as i64, k_top as i64, e_hidden, clamp_scale,
+                ops::m5_mxfp4_topk_w2_gemv(
+                    ctx, &h1, &moe.experts_w2_u8, &moe.experts_w2_scale,
+                    &topk_ids, &mut out_rl, t as i64, k_top as i64, latent_dim, e_hidden,
                 )?;
-                ops::m5_mxfp4_dequant_topk_w2_concat(
-                    ctx, &moe.experts_w2_u8, &moe.experts_w2_scale, &topk_ids, &mut scratch.deq_topk_w2,
-                    ti as i64, k_top as i64, latent_dim, e_hidden,
-                )?;
-                let mut dst_tok = out_rl.slice_dim0(ti as i64, 1);
-                ops::matmul_nt(ctx, &h1_w, &scratch.deq_topk_w2, &mut dst_tok)?;
+                MXFP4_GEMV.call_once(|| {
+                    tracing::warn!("Opt-in MXFP4 GEMV active. Its reduction order can change rounding versus Cube.");
+                });
+            } else {
+                let k_total = (k_top as i64) * e_hidden;
+                let mut h1_tok = ctx.arena_alloc(&[1, k_total], DType::BF16)?;
+                let mut h1_w = ctx.arena_alloc(&[1, k_total], DType::BF16)?;
+                for ti in 0..t {
+                    ops::m5_mxfp4_dequant_topk_rows(
+                        ctx, &moe.experts_w1_u8, &moe.experts_w1_scale, &topk_ids, &mut scratch.deq_topk_w1,
+                        ti as i64, k_top as i64, e_hidden, latent_dim,
+                    )?;
+                    let x_tok = routed_in.slice_dim0(ti as i64, 1);
+                    ops::matmul_nt(ctx, &x_tok, &scratch.deq_topk_w1, &mut h1_tok)?;
+                    ops::m5_clamped_relu2_weighted(
+                        ctx, &h1_tok, &topk_w, &mut h1_w, ti as i64, k_top as i64, e_hidden, clamp_scale,
+                    )?;
+                    ops::m5_mxfp4_dequant_topk_w2_concat(
+                        ctx, &moe.experts_w2_u8, &moe.experts_w2_scale, &topk_ids, &mut scratch.deq_topk_w2,
+                        ti as i64, k_top as i64, latent_dim, e_hidden,
+                    )?;
+                    let mut dst_tok = out_rl.slice_dim0(ti as i64, 1);
+                    ops::matmul_nt(ctx, &h1_w, &scratch.deq_topk_w2, &mut dst_tok)?;
+                }
             }
             if p_en { ctx.sync()?; if let (Some(t1), Some(pr)) = (tp1, prof.as_deref_mut()) { pr.moe_experts_ms += t1.elapsed().as_secs_f64() * 1e3; } }
             out_rl
         } else {
-            // === REGIME 3 (T>=8 TP8 Continuous Batching & Prefill, OR EP8 Multi-Node): Deduplicated Single-Launch GMMv4! ===
+            // Grouped projections for longer batches and expert sharding.
             let mut h_ids = vec![0i32; t * k_top];
             topk_ids.buf.copy_to_host_async(&mut h_ids, ctx.stream)?;
             ctx.sync()?;
 
-            let e_start = moe.expert_start;
-            let e_end = e_start + moe.local_experts;
-            let mut active: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-            let mut bucket_pos: HashMap<usize, usize> = HashMap::new();
-            for ti in 0..t {
-                for ki in 0..k_top {
-                    let eid = h_ids[ti * k_top + ki] as usize;
-                    if eid >= e_start && eid < e_end {
-                        let le = eid - e_start;
-                        if let Some(&pos) = bucket_pos.get(&le) {
-                            active[pos].1.push((ti, ki));
-                        } else {
-                            let pos = active.len();
-                            bucket_pos.insert(le, pos);
-                            active.push((le, vec![(ti, ki)]));
-                        }
-                    }
+            let ExpertBatch {
+                experts: exp_ids_h, ends: gl_cumsum_h, tokens: gather_idx_h, slots: slots_h,
+            } = group_experts(&h_ids, k_top, moe.expert_start, moe.local_experts);
+            let g_cnt = exp_ids_h.len();
+            let tp1 = if p_en {
+                if let (Some(t0), Some(pr)) = (tp0, prof.as_deref_mut()) {
+                    pr.moe_router_shared_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    pr.local_experts_run += g_cnt;
                 }
-            }
-            active.sort_unstable_by_key(|(le, _)| *le);
-
-            let tp1 = if p_en { if let (Some(t0), Some(pr)) = (tp0, prof.as_deref_mut()) { pr.moe_router_shared_ms += t0.elapsed().as_secs_f64() * 1e3; pr.local_experts_run += active.len(); } Some(Instant::now()) } else { None };
-            let g_cnt = active.len();
+                Some(Instant::now())
+            } else {
+                None
+            };
             let out_rl = if g_cnt == 0 {
                 ctx.arena_zeros(&[t as i64, latent_dim], DType::BF16)?
             } else {
-                let mut exp_ids_h = Vec::with_capacity(g_cnt);
-                let mut gl_cumsum_h = Vec::with_capacity(g_cnt);
-                let mut gather_idx_h = Vec::with_capacity(t * k_top);
-                let mut slots_h = vec![-1i32; t * k_top];
-                let mut cur_slot = 0i32;
-                for (le, assigns) in &active {
-                    exp_ids_h.push(*le as i32);
-                    for &(ti, ki) in assigns {
-                        gather_idx_h.push(ti as i32);
-                        slots_h[ti * k_top + ki] = cur_slot;
-                        cur_slot += 1;
-                    }
-                    gl_cumsum_h.push(cur_slot as i64);
-                }
-                let m_tot = cur_slot as i64;
+                let m_tot = gather_idx_h.len() as i64;
                 let exp_ids_dev = ctx.arena_from_slice(&[g_cnt as i64], DType::I32, &exp_ids_h)?;
                 let gl_dev = ctx.arena_from_slice(&[g_cnt as i64], DType::I64, &gl_cumsum_h)?;
                 let gather_idx_dev = ctx.arena_from_slice(&[m_tot], DType::I32, &gather_idx_h)?;
                 let slots_dev = ctx.arena_from_slice(&[t as i64, k_top as i64], DType::I32, &slots_h)?;
 
-                let mut w1_v = scratch.gmm_w1.slice_dim0(0, g_cnt as i64);
-                let mut w2_v = scratch.gmm_w2.slice_dim0(0, g_cnt as i64);
+                let mut w1_v = scratch.bank.slice_dim0(0, g_cnt as i64);
 
                 let mut x_gath = ctx.arena_alloc(&[m_tot, latent_dim], DType::BF16)?;
                 ops::m5_gather_rows_bf16(ctx, &routed_in, &gather_idx_dev, &mut x_gath, 0, m_tot, latent_dim)?;
@@ -624,10 +686,12 @@ impl RankEngine {
                 ops::grouped_matmul_v4_bf16_nt(ctx, &x_gath, &w1_v, &gl_dev, 0, &mut h1)?;
                 let mut h1_act = ctx.arena_alloc(&[m_tot, e_hidden], DType::BF16)?;
                 ops::m5_clamped_relu2(ctx, &h1, &mut h1_act, clamp_scale)?;
+                // GMM1 finished using w1_v and x_gath on this stream.
+                let mut w2_v = w1_v.borrowed_view(&[g_cnt as i64, latent_dim, e_hidden]);
                 ops::m5_mxfp4_dequant_expert_list_bf16(
                     ctx, &moe.experts_w2_u8, &moe.experts_w2_scale, &exp_ids_dev, &mut w2_v, g_cnt as i64, latent_dim, e_hidden,
                 )?;
-                let mut h2 = ctx.arena_alloc(&[m_tot, latent_dim], DType::BF16)?;
+                let mut h2 = x_gath;
                 ops::grouped_matmul_v4_bf16_nt(ctx, &h1_act, &w2_v, &gl_dev, 0, &mut h2)?;
                 let mut out = ctx.arena_alloc(&[t as i64, latent_dim], DType::BF16)?;
                 ops::m5_reduce_topk_outputs_bf16(ctx, &h2, &slots_dev, &topk_w, &mut out, t as i64, k_top as i64, latent_dim)?;
@@ -717,15 +781,22 @@ impl RankEngine {
         if graph_eligible {
             let can_use = {
                 let c = self.caches.get(&seq_id).unwrap();
-                !c.graph_disabled && c.offset + t <= 1024 && c.blocks.iter().all(|b| match b {
-                    BlockCache::Dsa(d) => d.cap >= 1024,
-                    BlockCache::Gdp(_) => true,
+                let end = c.offset.saturating_add(t);
+                let topk = self.cfg.params.dsa.topk.max(0) as usize;
+                // Growing either cache can replace addresses baked into a graph.
+                !c.graph_disabled && end <= DENSE_GRAPH_KEYS && c.blocks.iter().all(|b| match b {
+                    BlockCache::Dsa(d) => {
+                        d.cap == self.init_kv_cap && d.cap >= DENSE_GRAPH_KEYS
+                            && dense_graph_range(end, d.indexer_k.as_ref().map(|_| topk))
+                    }
+                    BlockCache::Gdp(g) => !save_spec_snaps || g.spec_cap_t <= 4,
                 })
             };
             if can_use {
                 let has_graph = {
                     let c = self.caches.get(&seq_id).unwrap();
-                    if t == 1 { c.graph_t1.is_some() } else { c.graph_t4.is_some() }
+                    let graph = if t == 1 { &c.graph_t1 } else { &c.graph_t4 };
+                    graph.as_ref().is_some_and(|g| g.workspace_gen == self.ctx.workspace_gen)
                 };
                 let is_warmed = {
                     let c = self.caches.get(&seq_id).unwrap();
@@ -736,9 +807,12 @@ impl RankEngine {
                     let c = self.caches.get_mut(&seq_id).unwrap();
                     let p0 = c.offset as i32;
                     let sg = if t == 1 { c.graph_t1.as_mut().unwrap() } else { c.graph_t4.as_mut().unwrap() };
-                    sg.in_embeds.buf.copy_from_host_async(&emb_u16, self.ctx.stream)?;
-                    sg.pos_i32.buf.copy_from_host_async(&[p0], self.ctx.stream)?;
+                    self.ctx.upload_pinned(&sg.in_embeds, &emb_u16)?;
+                    self.ctx.upload_pinned(&sg.pos_i32, &[p0])?;
                     sg.graph.replay(&self.ctx)?;
+                    if self.comms.tp_rank == 0 {
+                        GRAPH_REPLAYS[usize::from(save_spec_snaps)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     // Mirror device-side state updates on host metadata
                     c.offset += t;
                     for blk in &mut c.blocks {
@@ -775,7 +849,19 @@ impl RankEngine {
                     let comms = &self.comms;
                     let scratch = &mut self.scratch;
                     let cache = self.caches.get_mut(&seq_id).unwrap();
+                    // Cube reads a full bucket, including unused rows. Prevent
+                    // masked entries from contributing 0 * NaN via uninitialized V.
+                    for block in &mut cache.blocks {
+                        if let BlockCache::Dsa(d) = block {
+                            let tail = DENSE_GRAPH_KEYS - cache.offset;
+                            let mut v = d.v.slice_dim0(cache.offset as i64, tail as i64);
+                            let mut k = d.k.slice_dim0(cache.offset as i64, tail as i64);
+                            ops::zero_tensor(&self.ctx, &mut k)?;
+                            ops::zero_tensor(&self.ctx, &mut v)?;
+                        }
+                    }
                     let cap_mark = self.ctx.arena_mark();
+                    let gemv_max_m = self.mxfp4_gemv_max_m;
                     let cap_res = AclGraph::capture(&mut self.ctx, |ctx| {
                         let mut streams_cur = ctx.arena_alloc(&[t as i64, 3, dim], DType::BF16)?;
                         let mut streams_nxt = ctx.arena_alloc(&[t as i64, 3, dim], DType::BF16)?;
@@ -844,7 +930,7 @@ impl RankEngine {
                                     std::mem::swap(&mut streams_cur, &mut streams_nxt);
                                     anyhow::ensure!(has_shortcut_cur, "Graph block {idx} MoE missing shortcut");
                                     let (routed, shared) = Self::forward_moe(
-                                        ctx, comms, scratch, moe, &ffn_in, &cur_shortcut_in, clamp_scale, eps, 0, None,
+                                        ctx, comms, scratch, moe, &ffn_in, &cur_shortcut_in, clamp_scale, eps, gemv_max_m, None,
                                     )?;
                                     (ffn_conn, routed, Some(shared))
                                 }
@@ -889,11 +975,9 @@ impl RankEngine {
                     match cap_res {
                         Ok(graph) => {
                             if self.comms.tp_rank == 0 {
-                                tracing::info!("Captured 52-block AclGraph (seq={seq_id}, T={t}, spec={save_spec_snaps})!");
+                                tracing::info!("Captured {n_blocks}-block AclGraph (seq={seq_id}, T={t}, spec={save_spec_snaps})!");
                             }
-                            // Capture records without executing -> now replay immediately for THIS step!
-                            in_embeds.buf.copy_from_host_async(&emb_u16, self.ctx.stream)?;
-                            pos_i32.buf.copy_from_host_async(&[p0], self.ctx.stream)?;
+                            // Tensor::from_slice already uploaded both inputs before capture.
                             graph.replay(&self.ctx)?;
                             cache.offset += t;
                             for blk in &mut cache.blocks {
@@ -907,7 +991,9 @@ impl RankEngine {
                             cache.last_hidden = Some(lh);
                             let mut out_owned = Tensor::empty(dev, &[t as i64, dim], DType::BF16)?;
                             ops::copy_d2d_bytes_async(&self.ctx, &mut out_owned, 0, &out_hidden, 0, t * d_usize * 2)?;
-                            let sg = SeqDecodeGraph { in_embeds, pos_i32, out_hidden, graph };
+                            let sg = SeqDecodeGraph {
+                                in_embeds, pos_i32, out_hidden, graph, workspace_gen: self.ctx.workspace_gen,
+                            };
                             if t == 1 { cache.graph_t1 = Some(sg); } else { cache.graph_t4 = Some(sg); }
                             return Ok((out_owned, Vec::new()));
                         }
@@ -1467,6 +1553,7 @@ impl RankEngine {
 
         if !return_full && v_loc % 4096 == 0 {
             let bests = ops::m5_greedy_top1(&mut self.ctx, &logits, v_start)?;
+            self.ctx.reset_eager_pinned();
             if let Some(t0) = t_lm0 { self.prof.lm_head_ms += t0.elapsed().as_secs_f64() * 1e3; }
             self.ctx.arena_reset_to(mark);
             return Ok((bests, None));
@@ -1475,6 +1562,7 @@ impl RankEngine {
         let mut host_logits = vec![0.0f32; m * v_loc];
         logits.buf.copy_to_host_async(&mut host_logits, self.ctx.stream)?;
         self.ctx.sync()?;
+        self.ctx.reset_eager_pinned();
         if let Some(t0) = t_lm0 { self.prof.lm_head_ms += t0.elapsed().as_secs_f64() * 1e3; }
         self.ctx.arena_reset_to(mark);
 
@@ -2706,4 +2794,70 @@ pub fn sample_logits_f32(
         }
     }
     probs[0].0 as i32
+}
+
+#[cfg(test)]
+mod expert_dispatch_tests {
+    use super::{dense_graph_range, group_experts, use_mxfp4_gemv};
+
+    #[test]
+    fn graphs_stay_in_the_dense_cube_range() {
+        assert!(!dense_graph_range(31, None));
+        assert!(!dense_graph_range(32, Some(4)));
+        assert!(dense_graph_range(32, Some(32)));
+        assert!(dense_graph_range(128, Some(128)));
+        assert!(!dense_graph_range(129, Some(128)));
+        assert!(dense_graph_range(1024, Some(2048)));
+        assert!(!dense_graph_range(1025, None));
+    }
+
+    #[test]
+    fn grouping_preserves_order_and_masks_nonlocal_slots() {
+        let b = group_experts(&[8, 7, 8, 5, 6, 9, 6, 7, 8], 3, 6, 3);
+        assert_eq!(b.experts, [0, 1, 2]);
+        assert_eq!(b.ends, [2, 4, 7]);
+        assert_eq!(b.tokens, [1, 2, 0, 2, 0, 0, 2]);
+        assert_eq!(b.slots, [4, 2, 5, -1, 0, -1, 1, 3, 6]);
+        let b = group_experts(&[4, 5, 9, 12], 2, 6, 3);
+        assert!(b.experts.is_empty() && b.ends.is_empty() && b.tokens.is_empty());
+        assert_eq!(b.slots, [-1; 4]);
+    }
+
+    #[test]
+    fn grouping_matches_stable_sort_across_shards() {
+        for rows in [1, 4, 7, 64, 512] {
+            let ids = (0..rows * 10).map(|i| ((i * 47 + i / 3) % 512) as i32).collect::<Vec<_>>();
+            for (first, local) in [(0, 512), (0, 64), (128, 64), (448, 64), (4, 1)] {
+                let b = group_experts(&ids, 10, first, local);
+                let mut sorted = ids.iter().enumerate()
+                    .filter(|(_, &id)| (first..first + local).contains(&(id as usize)))
+                    .collect::<Vec<_>>();
+                sorted.sort_by_key(|(_, &id)| id);
+                assert_eq!(b.tokens.len(), sorted.len());
+                let mut start = 0;
+                for (&expert, &end) in b.experts.iter().zip(&b.ends) {
+                    for i in start..end as usize {
+                        let (pair, &id) = sorted[i];
+                        assert_eq!(id, expert + first as i32);
+                        assert_eq!(b.slots[pair], i as i32);
+                        assert_eq!(b.tokens[i], (pair / 10) as i32);
+                    }
+                    start = end as usize;
+                }
+                assert_eq!(start, sorted.len());
+            }
+        }
+    }
+
+
+    #[test]
+    fn gemv_is_opt_in_and_limited_to_the_checked_shape() {
+        assert!(!use_mxfp4_gemv(true, 1, 0, 10, 896, 1536));
+        assert!(use_mxfp4_gemv(true, 4, 4, 10, 896, 1536));
+        assert!(!use_mxfp4_gemv(true, 5, 4, 10, 896, 1536));
+        assert!(!use_mxfp4_gemv(false, 1, 4, 10, 896, 1536));
+        assert!(!use_mxfp4_gemv(true, 1, 4, 10, 1792, 1536));
+        assert!(!use_mxfp4_gemv(true, 1, 4, 12, 896, 1536));
+        assert!(!use_mxfp4_gemv(true, 1, 4, 10, 896, 2048));
+    }
 }

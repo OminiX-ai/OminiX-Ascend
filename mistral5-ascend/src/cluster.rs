@@ -112,10 +112,8 @@ impl ClusterConfig {
         let moe_tp_sharded = std::env::var("MISTRAL5_MOE_TP")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(default_moe_tp);
-        // Empirically tuned on real 910B silicon:
-        // Dequant->BF16 (44us) + Cube aclnnMm (~15us) beats AIV GEMV (82us) even for small m when enabled,
-        // while GEMV avoids 22MB write traffic and supports fused epilogue. Default = 0 (always Dequant+Cube)
-        // or set MISTRAL5_MXFP4_GEMV_MAX_M=1..4 to compare!
+        // The default keeps Cube's accumulation order. A nonzero limit opts
+        // into a different reduction order on the checked TP8 expert shape.
         let mxfp4_gemv_max_m: usize = std::env::var("MISTRAL5_MXFP4_GEMV_MAX_M")
             .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
 

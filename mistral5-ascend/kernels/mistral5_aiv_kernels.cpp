@@ -1791,6 +1791,216 @@ extern "C" __global__ __aicore__ void m5_mqa_attn_bf16(
 }
 
 
+// Both the BF16 expert bank and the optional TP8 GEMV use two input
+// queues, one packed FP16 lookup per byte and one scale per 32 weights.
+template<int Tile>
+class M5ExpertTiles {
+    static_assert(Tile > 0 && Tile <= 448 && Tile % 32 == 0);
+    static constexpr int Bytes = Tile * 16;
+    static constexpr int Elements = Tile * 32;
+    TQue<QuePosition::VECIN, 2> weights, scales;
+    TBuf<TPosition::VECCALC> lut, exponents, values;
+    TBuf<TPosition::VECCALC> sc_tmp, sc_offsets, factors, expanded;
+    GlobalTensor<uint8_t> gw, gs;
+
+public:
+    __aicore__ inline void init(TPipe& pipe, GM_ADDR w, GM_ADDR s) {
+        pipe.InitBuffer(weights, 2, Bytes);
+        pipe.InitBuffer(scales, 2, Tile);
+        pipe.InitBuffer(lut, 256 * sizeof(uint32_t));
+        pipe.InitBuffer(exponents, 256 * sizeof(float));
+        pipe.InitBuffer(values, Elements * sizeof(float));
+        pipe.InitBuffer(sc_tmp, Tile * sizeof(half));
+        pipe.InitBuffer(sc_offsets, Tile * sizeof(int32_t));
+        pipe.InitBuffer(factors, Tile * sizeof(float));
+        pipe.InitBuffer(expanded, Tile * 8 * sizeof(float));
+        gw.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(w));
+        gs.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(s));
+    }
+
+    __aicore__ inline void init_luts() {
+        auto pairs = lut.Get<uint32_t>();
+        auto exp = exponents.Get<float>();
+        init_mxfp4_luts_fast(pairs, exp);
+    }
+
+    __aicore__ inline void fetch(int64_t src, int n) {
+        auto wb = weights.AllocTensor<uint8_t>();
+        auto sb = scales.AllocTensor<uint8_t>();
+        DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        DataCopyExtParams wc{1, static_cast<uint32_t>(n * 16), 0, 0, 0};
+        DataCopyExtParams sc{1, static_cast<uint32_t>(n), 0, 0, 0};
+        DataCopyPad(wb, gw[src * 16], wc, pad);
+        DataCopyPad(sb, gs[src], sc, pad);
+        weights.EnQue(wb);
+        scales.EnQue(sb);
+    }
+
+    // The GEMV input is read only between tiles, while this buffer is idle.
+    __aicore__ inline LocalTensor<bfloat16_t> input_buffer() {
+        return values.Get<bfloat16_t>();
+    }
+
+    __aicore__ inline LocalTensor<float> decode(LocalTensor<uint32_t> unpacked, int groups) {
+        constexpr int Repeats = Tile / 2;
+        auto pair_lut = lut.Get<uint32_t>();
+        auto exp_lut = exponents.Get<float>();
+        // The byte-to-half conversion and its 32-bit LUT offsets occupy
+        // disjoint halves of values. Both die before the cast to float below.
+        auto wh = values.Get<half>();
+        auto sh = sc_tmp.Get<half>();
+        auto wi = values.Get<int32_t>()[Bytes];
+        auto si = sc_offsets.Get<int32_t>();
+        auto w = values.Get<float>();
+        auto s = factors.Get<float>();
+        auto sx = expanded.Get<float>();
+        auto wb = weights.DeQue<uint8_t>();
+        auto sb = scales.DeQue<uint8_t>();
+        const int32_t nb = groups * 16;
+        const int32_t ne = groups * 32;
+        const int32_t ng = (groups + 7) & ~7;
+        Cast(wh, wb, RoundMode::CAST_NONE, nb);
+        Cast(sh, sb, RoundMode::CAST_NONE, ng);
+        weights.FreeTensor(wb);
+        scales.FreeTensor(sb);
+        PipeBarrier<PIPE_V>();
+        Muls(wh, wh, static_cast<half>(4.0f), nb);
+        Muls(sh, sh, static_cast<half>(4.0f), ng);
+        PipeBarrier<PIPE_V>();
+        Cast(wi, wh, RoundMode::CAST_RINT, nb);
+        Cast(si, sh, RoundMode::CAST_RINT, ng);
+        PipeBarrier<PIPE_V>();
+        Gather(unpacked, pair_lut, wi.ReinterpretCast<uint32_t>(), 0u, static_cast<uint32_t>(nb));
+        Gather(s, exp_lut, si.ReinterpretCast<uint32_t>(), 0u, static_cast<uint32_t>(ng));
+        PipeBarrier<PIPE_V>();
+        Cast(w, unpacked.ReinterpretCast<half>(), RoundMode::CAST_NONE, ne);
+        // Broadcast each scale to one 32-byte block. A zero block stride
+        // reuses the same eight floats across all 32 weights in the group.
+        BrcbRepeatParams options(1u, 8u);
+        Brcb(sx, s, static_cast<uint8_t>(ng / 8), options);
+        PipeBarrier<PIPE_V>();
+        BinaryRepeatParams strides(1, 1, 0, 4, 4, 1);
+        for (int j = 0; j < groups; j += Repeats) {
+            int reps = groups - j < Repeats ? groups - j : Repeats;
+            Mul(w[j * 32], w[j * 32], sx[j * 8], 32, reps, strides);
+        }
+        PipeBarrier<PIPE_V>();
+        return w;
+    }
+};
+
+// All three expert layouts have the same MXFP4 source. Work in groups
+// of 32 weights, each with its own E8M0 scale. Concatenating W2 shards
+// needs a strided store. W1 and the grouped-matmul bank are contiguous.
+template<bool Concat>
+__aicore__ inline void m5_expert_dequant(
+    GM_ADDR bank_w_u8, GM_ADDR bank_s_u8, GM_ADDR ids, GM_ADDR out_bf16,
+    int64_t id_offset, int32_t count, int32_t rows, int32_t cols)
+{
+    if (rows <= 0 || cols <= 0 || cols % 32 || count <= 0) return;
+    // 448 groups cover exactly 16 rows of the 896-wide TP8 down projection.
+    // Two input/output queue slots and all temporaries occupy 150,912 bytes.
+    constexpr int32_t Tile = 448;
+    constexpr int32_t Elements = Tile * 32;
+    const int32_t width = cols / 32;
+    const int64_t expert = int64_t(rows) * width;
+    const int64_t total = count * expert;
+    const int32_t cores = GetBlockNum();
+    // Split W2 by row, so all output rows of a tile have the same length.
+    const int32_t quantum = Concat ? width : 1;
+    const int64_t per_core = ((total / quantum + cores - 1) / cores) * quantum;
+    const int64_t begin = GetBlockIdx() * per_core;
+    if (begin >= total) return;
+    const int64_t end = begin + per_core < total ? begin + per_core : total;
+    const int32_t capacity = Concat && width <= Tile ? (Tile / width) * width : Tile;
+
+    TPipe pipe;
+    M5ExpertTiles<Tile> data;
+    TQue<QuePosition::VECOUT, 2> output;
+    TBuf<TPosition::VECCALC> indices;
+    data.init(pipe, bank_w_u8, bank_s_u8);
+    pipe.InitBuffer(output, 2, Elements * sizeof(bfloat16_t));
+    pipe.InitBuffer(indices, 32 * sizeof(int32_t));
+    auto local_ids = indices.Get<int32_t>();
+    GlobalTensor<int32_t> gi;
+    GlobalTensor<bfloat16_t> go;
+    gi.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ids));
+    go.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16));
+
+    DataCopyPadExtParams<int32_t> pad_i{false, 0, 0, 0};
+    const int32_t last = (end - 1) / expert;
+    int32_t cached = -32;
+    // Large grouped calls cache IDs in windows of 32. A decode call
+    // needs at most ten IDs, even if the input has many token rows.
+    auto fetch_ids = [&](int32_t slot) __aicore__ {
+        const int32_t n = last - slot + 1 < 32 ? last - slot + 1 : 32;
+        DataCopyExtParams bytes{1, static_cast<uint32_t>(n * 4), 0, 0, 0};
+        DataCopyPad(local_ids, gi[id_offset + slot], bytes, pad_i);
+        cached = slot;
+    };
+    fetch_ids(begin / expert);
+    data.init_luts();
+    PipeBarrier<PIPE_ALL>(); // ID copy must be visible to scalar GetValue.
+
+    struct Block {
+        int32_t groups;
+        int32_t nrows;
+        int64_t dst;
+    };
+    auto fetch = [&](int64_t at) __aicore__ {
+        const int32_t slot = at / expert;
+        const int64_t offset = at - slot * expert;
+        int32_t n = end - at < capacity ? end - at : capacity;
+        if (expert - offset < n) n = expert - offset;
+        Block block;
+        if constexpr (Concat) {
+            const int32_t row = offset / width;
+            if (width > Tile) {
+                const int32_t left = (row + 1) * width - offset;
+                if (left < n) n = left;
+            }
+            block.nrows = width > Tile ? 1 : n / width;
+            block.dst = (int64_t(offset) + (int64_t(row) * (count - 1) + slot) * width) * 32;
+        } else {
+            block.nrows = 1;
+            block.dst = int64_t(at) * 32;
+        }
+        block.groups = n;
+        if (slot - cached >= 32) {
+            fetch_ids(slot);
+            PipeBarrier<PIPE_ALL>();
+        }
+        const int64_t src = int64_t(local_ids.GetValue(slot - cached)) * expert + offset;
+        data.fetch(src, n);
+        return block;
+    };
+
+    Block cur = fetch(begin);
+    for (int64_t at = begin; at < end;) {
+        at += cur.groups;
+        Block next;
+        if (at < end) next = fetch(at);
+        // Reuse the packed FP16 lookup buffer for the final BF16 output
+        // only after the FP32 conversion has consumed its contents.
+        auto out = output.AllocTensor<bfloat16_t>();
+        const int32_t ne = cur.groups * 32;
+        auto w = data.decode(out.ReinterpretCast<uint32_t>(), cur.groups);
+        Cast(out, w, RoundMode::CAST_RINT, ne);
+        output.EnQue(out);
+        auto ready = output.DeQue<bfloat16_t>();
+        if constexpr (Concat) {
+            DataCopyExtParams write{static_cast<uint16_t>(cur.nrows),
+                static_cast<uint32_t>(cur.nrows > 1 ? cols * 2 : ne * 2), 0,
+                static_cast<uint32_t>((count - 1) * cols * 2), 0};
+            DataCopyPad(go[cur.dst], ready, write);
+        } else {
+            DataCopy(go[cur.dst], ready, ne);
+        }
+        output.FreeTensor(ready);
+        if (at < end) cur = next;
+    }
+}
+
 // =============================================================================
 // 13. m5_mxfp4_dequant_topk_rows: Zero-Sync NPU-side Top-K Expert w1 Dequant
 // Reads topk_ids[tok_idx, 0..K_top] directly from HBM (ZERO D2H sync!),
@@ -1807,149 +2017,9 @@ extern "C" __global__ __aicore__ void m5_mxfp4_dequant_topk_rows(
     int64_t K64)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t K_top = static_cast<int32_t>(K_top64);
-    const int64_t elems_per_exp = R64 * K64;
-    if (K_top <= 0 || K_top > 16 || elems_per_exp <= 0 || (K64 % 32) != 0) return;
-
-    const int64_t grp_per_exp = elems_per_exp / 32;
-    const int64_t total_groups = static_cast<int64_t>(K_top) * grp_per_exp;
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    const int64_t grp_per_blk = (total_groups + blk_dim - 1) / blk_dim;
-    const int64_t g_begin = static_cast<int64_t>(blk_idx) * grp_per_blk;
-    int64_t g_end = g_begin + grp_per_blk;
-    if (g_end > total_groups) g_end = total_groups;
-    if (g_begin >= g_end) return;
-
-    constexpr int32_t G_TILE = 192; // 6144 elems = 3072 w bytes = 192 scale bytes
-    constexpr int32_t E_TILE = G_TILE * 32;
-    constexpr int32_t B_TILE = E_TILE / 2;
-
-    TPipe pipe;
-    TQue<QuePosition::VECIN, 2> q_w, q_s;
-    TQue<QuePosition::VECOUT, 2> q_out;
-    TBuf<TPosition::VECCALC> b_lut_p, b_lut_e, b_ids;
-    TBuf<TPosition::VECCALC> b_th, b_oi32, b_unp, b_wf, b_sh, b_soi32, b_sf, b_sexp;
-
-    pipe.InitBuffer(q_w, 2, B_TILE);
-    pipe.InitBuffer(q_s, 2, G_TILE);
-    pipe.InitBuffer(q_out, 2, E_TILE * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_lut_p, 256 * sizeof(uint32_t));
-    pipe.InitBuffer(b_lut_e, 256 * sizeof(float));
-    pipe.InitBuffer(b_ids,   64);
-    pipe.InitBuffer(b_th,    B_TILE * sizeof(half));
-    pipe.InitBuffer(b_oi32,  B_TILE * sizeof(int32_t));
-    pipe.InitBuffer(b_unp,   B_TILE * sizeof(uint32_t));
-    pipe.InitBuffer(b_wf,    E_TILE * sizeof(float));
-    pipe.InitBuffer(b_sh,    G_TILE * sizeof(half));
-    pipe.InitBuffer(b_soi32, G_TILE * sizeof(int32_t));
-    pipe.InitBuffer(b_sf,    G_TILE * sizeof(float));
-    pipe.InitBuffer(b_sexp,  E_TILE * sizeof(float));
-
-    LocalTensor<uint32_t> lut_pair_u32 = b_lut_p.Get<uint32_t>();
-    LocalTensor<float> lut_e8m0_f32 = b_lut_e.Get<float>();
-    LocalTensor<int32_t> ids_ub = b_ids.Get<int32_t>();
-    LocalTensor<half> tmp_h = b_th.Get<half>();
-    LocalTensor<int32_t> offs_i32 = b_oi32.Get<int32_t>();
-    LocalTensor<uint32_t> offs_u32 = offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<uint32_t> unpacked_u32 = b_unp.Get<uint32_t>();
-    LocalTensor<half> unpacked_h = unpacked_u32.ReinterpretCast<half>();
-    LocalTensor<float> w_f32 = b_wf.Get<float>();
-    LocalTensor<half> s_h = b_sh.Get<half>();
-    LocalTensor<int32_t> s_offs_i32 = b_soi32.Get<int32_t>();
-    LocalTensor<uint32_t> s_offs_u32 = s_offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<float> s_f32 = b_sf.Get<float>();
-    LocalTensor<float> s_exp = b_sexp.Get<float>();
-
-    GlobalTensor<int32_t> g_ids;
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_i32), static_cast<uint64_t>(tok_idx + 1) * K_top);
-    DataCopyExtParams cp_ids{1, static_cast<uint32_t>(K_top * 4), 0, 0, 0};
-    DataCopyPadExtParams<int32_t> pad_i32{false, 0, 0, 0};
-    DataCopyPad(ids_ub, g_ids[static_cast<uint64_t>(tok_idx) * K_top], cp_ids, pad_i32);
-    init_mxfp4_luts_fast(lut_pair_u32, lut_e8m0_f32);
-    PipeBarrier<PIPE_ALL>();
-
-    int32_t eids[16];
-    for (int32_t k = 0; k < K_top; ++k) eids[k] = ids_ub.GetValue(k);
-
-    GlobalTensor<uint8_t> g_w, g_s;
-    GlobalTensor<bfloat16_t> g_out;
-    g_w.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_w_u8));
-    g_s.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_s_u8));
-    g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16), static_cast<uint64_t>(total_groups) * 32);
-    DataCopyPadExtParams<uint8_t> pad_u8{false, 0, 0, 0};
-
-    int64_t g0 = g_begin;
-    while (g0 < g_end) {
-        const int32_t k_slot = static_cast<int32_t>(g0 / grp_per_exp);
-        const int64_t g_in_e = g0 - static_cast<int64_t>(k_slot) * grp_per_exp;
-        int64_t rem_e = grp_per_exp - g_in_e;
-        int64_t rem_b = g_end - g0;
-        int64_t step = rem_e < rem_b ? rem_e : rem_b;
-        if (step > G_TILE) step = G_TILE;
-        const int32_t n_grp = static_cast<int32_t>(step);
-        const int32_t n_elems = n_grp * 32;
-        const int32_t n_bytes = n_grp * 16;
-        const int32_t n_grp_pad = (n_grp + 31) & ~31;
-
-        const uint64_t src_g = static_cast<uint64_t>(eids[k_slot]) * static_cast<uint64_t>(grp_per_exp) + static_cast<uint64_t>(g_in_e);
-        LocalTensor<uint8_t> wu8 = q_w.AllocTensor<uint8_t>();
-        LocalTensor<uint8_t> su8 = q_s.AllocTensor<uint8_t>();
-        if (n_grp == G_TILE && ((src_g * 16) % 32) == 0 && (src_g % 32) == 0) {
-            DataCopy(wu8, g_w[src_g * 16], B_TILE);
-            DataCopy(su8, g_s[src_g], G_TILE);
-        } else {
-            DataCopyExtParams cp_w{1, static_cast<uint32_t>(n_bytes), 0, 0, 0};
-            DataCopyExtParams cp_s{1, static_cast<uint32_t>(n_grp), 0, 0, 0};
-            DataCopyPad(wu8, g_w[src_g * 16], cp_w, pad_u8);
-            DataCopyPad(su8, g_s[src_g], cp_s, pad_u8);
-        }
-        q_w.EnQue(wu8);
-        q_s.EnQue(su8);
-
-        LocalTensor<uint8_t> in_w = q_w.DeQue<uint8_t>();
-        LocalTensor<uint8_t> in_s = q_s.DeQue<uint8_t>();
-        LocalTensor<bfloat16_t> out_bf = q_out.AllocTensor<bfloat16_t>();
-
-        Cast(tmp_h, in_w, RoundMode::CAST_NONE, n_bytes);
-        PipeBarrier<PIPE_V>();
-        Muls(tmp_h, tmp_h, static_cast<half>(4.0f), n_bytes);
-        PipeBarrier<PIPE_V>();
-        Cast(offs_i32, tmp_h, RoundMode::CAST_RINT, n_bytes);
-        PipeBarrier<PIPE_V>();
-        Gather(unpacked_u32, lut_pair_u32, offs_u32, 0u, static_cast<uint32_t>(n_bytes));
-        PipeBarrier<PIPE_V>();
-        Cast(w_f32, unpacked_h, RoundMode::CAST_NONE, n_elems);
-
-        Cast(s_h, in_s, RoundMode::CAST_NONE, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Muls(s_h, s_h, static_cast<half>(4.0f), n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Cast(s_offs_i32, s_h, RoundMode::CAST_RINT, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Gather(s_f32, lut_e8m0_f32, s_offs_u32, 0u, static_cast<uint32_t>(n_grp_pad));
-        PipeBarrier<PIPE_V>();
-        brcb_expand_32x(s_exp, s_f32, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-
-        Mul(w_f32, w_f32, s_exp, n_elems);
-        PipeBarrier<PIPE_V>();
-        Cast(out_bf, w_f32, RoundMode::CAST_RINT, n_elems);
-
-        q_w.FreeTensor(in_w);
-        q_s.FreeTensor(in_s);
-        q_out.EnQue(out_bf);
-
-        LocalTensor<bfloat16_t> out_ready = q_out.DeQue<bfloat16_t>();
-        if (n_grp == G_TILE) {
-            DataCopy(g_out[static_cast<uint64_t>(g0) * 32], out_ready, E_TILE);
-        } else {
-            DataCopyExtParams cp_o{1, static_cast<uint32_t>(n_elems * 2), 0, 0, 0};
-            DataCopyPad(g_out[static_cast<uint64_t>(g0) * 32], out_ready, cp_o);
-        }
-        q_out.FreeTensor(out_ready);
-        g0 += step;
-    }
+    if (K_top64 <= 0 || K_top64 > 16) return;
+    m5_expert_dequant<false>(bank_w_u8, bank_s_u8, topk_ids_i32, out_bf16,
+                             tok_idx * K_top64, K_top64, R64, K64);
 }
 
 // =============================================================================
@@ -1968,199 +2038,9 @@ extern "C" __global__ __aicore__ void m5_mxfp4_dequant_topk_w2_concat(
     int64_t K_loc64)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t K_top = static_cast<int32_t>(K_top64);
-    const int32_t R = static_cast<int32_t>(R64);
-    const int32_t K_loc = static_cast<int32_t>(K_loc64);
-    if (K_top <= 0 || K_top > 16 || R <= 0 || K_loc <= 0 || (K_loc % 32) != 0) return;
-
-    const int32_t total_jobs = K_top * R;
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    const int32_t jobs_per_blk = (total_jobs + blk_dim - 1) / blk_dim;
-    const int32_t j_begin = blk_idx * jobs_per_blk;
-    int32_t j_end = j_begin + jobs_per_blk;
-    if (j_end > total_jobs) j_end = total_jobs;
-    if (j_begin >= j_end) return;
-
-    const int32_t K_bytes = K_loc / 2;
-    const int32_t K_grps  = K_loc / 32;
-    const int32_t out_stride = K_top * K_loc;
-
-    constexpr int32_t MAX_ELEMS = 4096; // Fits 4 rows of K_loc=896 (3584 elems) or 2 rows of 1792!
-    constexpr int32_t MAX_BYTES = MAX_ELEMS / 2;
-    constexpr int32_t MAX_GRPS  = MAX_ELEMS / 32;
-
-    TPipe pipe;
-    TQue<QuePosition::VECIN, 2> q_w, q_s;
-    TQue<QuePosition::VECOUT, 2> q_out;
-    TBuf<TPosition::VECCALC> b_lut_p, b_lut_e, b_ids;
-    TBuf<TPosition::VECCALC> b_th, b_oi32, b_unp, b_wf, b_sh, b_soi32, b_sf, b_sexp;
-
-    pipe.InitBuffer(q_w, 2, MAX_BYTES);
-    pipe.InitBuffer(q_s, 2, MAX_GRPS);
-    pipe.InitBuffer(q_out, 2, MAX_ELEMS * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_lut_p, 256 * sizeof(uint32_t));
-    pipe.InitBuffer(b_lut_e, 256 * sizeof(float));
-    pipe.InitBuffer(b_ids,   64);
-    pipe.InitBuffer(b_th,    MAX_BYTES * sizeof(half));
-    pipe.InitBuffer(b_oi32,  MAX_BYTES * sizeof(int32_t));
-    pipe.InitBuffer(b_unp,   MAX_BYTES * sizeof(uint32_t));
-    pipe.InitBuffer(b_wf,    MAX_ELEMS * sizeof(float));
-    pipe.InitBuffer(b_sh,    MAX_GRPS * sizeof(half));
-    pipe.InitBuffer(b_soi32, MAX_GRPS * sizeof(int32_t));
-    pipe.InitBuffer(b_sf,    MAX_GRPS * sizeof(float));
-    pipe.InitBuffer(b_sexp,  MAX_ELEMS * sizeof(float));
-
-    LocalTensor<uint32_t> lut_pair_u32 = b_lut_p.Get<uint32_t>();
-    LocalTensor<float> lut_e8m0_f32 = b_lut_e.Get<float>();
-    LocalTensor<int32_t> ids_ub = b_ids.Get<int32_t>();
-    LocalTensor<half> tmp_h = b_th.Get<half>();
-    LocalTensor<int32_t> offs_i32 = b_oi32.Get<int32_t>();
-    LocalTensor<uint32_t> offs_u32 = offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<uint32_t> unpacked_u32 = b_unp.Get<uint32_t>();
-    LocalTensor<half> unpacked_h = unpacked_u32.ReinterpretCast<half>();
-    LocalTensor<float> w_f32 = b_wf.Get<float>();
-    LocalTensor<half> s_h = b_sh.Get<half>();
-    LocalTensor<int32_t> s_offs_i32 = b_soi32.Get<int32_t>();
-    LocalTensor<uint32_t> s_offs_u32 = s_offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<float> s_f32 = b_sf.Get<float>();
-    LocalTensor<float> s_exp = b_sexp.Get<float>();
-
-    GlobalTensor<int32_t> g_ids;
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(topk_ids_i32), static_cast<uint64_t>(tok_idx + 1) * K_top);
-    DataCopyExtParams cp_ids{1, static_cast<uint32_t>(K_top * 4), 0, 0, 0};
-    DataCopyPadExtParams<int32_t> pad_i32{false, 0, 0, 0};
-    DataCopyPad(ids_ub, g_ids[static_cast<uint64_t>(tok_idx) * K_top], cp_ids, pad_i32);
-    init_mxfp4_luts_fast(lut_pair_u32, lut_e8m0_f32);
-    PipeBarrier<PIPE_ALL>();
-
-    int32_t eids[16];
-    for (int32_t k = 0; k < K_top; ++k) eids[k] = ids_ub.GetValue(k);
-
-    GlobalTensor<uint8_t> g_w, g_s;
-    GlobalTensor<bfloat16_t> g_out;
-    g_w.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_w_u8));
-    g_s.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_s_u8));
-    g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16), static_cast<uint64_t>(R) * out_stride);
-    DataCopyPadExtParams<uint8_t> pad_u8{false, 0, 0, 0};
-
-    // Fast path when K_loc <= MAX_ELEMS (true for TP8=896, TP4=1792, TP2=3584!)
-    const int32_t max_rb = (K_loc <= MAX_ELEMS) ? (MAX_ELEMS / K_loc) : 1;
-    const uint64_t exp_w_bytes = static_cast<uint64_t>(R) * K_bytes;
-    const uint64_t exp_s_bytes = static_cast<uint64_t>(R) * K_grps;
-
-    int32_t j = j_begin;
-    while (j < j_end) {
-        const int32_t k_slot = j / R;
-        const int32_t r0 = j - k_slot * R;
-        const int32_t eid = eids[k_slot];
-        int32_t r_cnt = R - r0;
-        if (r_cnt > j_end - j) r_cnt = j_end - j;
-        if (r_cnt > max_rb) r_cnt = max_rb;
-
-        if (K_loc <= MAX_ELEMS) {
-            const int32_t n_elems = r_cnt * K_loc;
-            const int32_t n_bytes = r_cnt * K_bytes;
-            const int32_t n_grps  = r_cnt * K_grps;
-            const int32_t n_grps_pad = (n_grps + 31) & ~31;
-
-            LocalTensor<uint8_t> wu8 = q_w.AllocTensor<uint8_t>();
-            LocalTensor<uint8_t> su8 = q_s.AllocTensor<uint8_t>();
-            const uint64_t w_off = static_cast<uint64_t>(eid) * exp_w_bytes + static_cast<uint64_t>(r0) * K_bytes;
-            const uint64_t s_off = static_cast<uint64_t>(eid) * exp_s_bytes + static_cast<uint64_t>(r0) * K_grps;
-            if ((n_bytes % 32) == 0 && (w_off % 32) == 0) {
-                DataCopy(wu8, g_w[w_off], n_bytes);
-            } else {
-                DataCopyExtParams cp_w{1, static_cast<uint32_t>(n_bytes), 0, 0, 0};
-                DataCopyPad(wu8, g_w[w_off], cp_w, pad_u8);
-            }
-            DataCopyExtParams cp_s{1, static_cast<uint32_t>(n_grps), 0, 0, 0};
-            DataCopyPad(su8, g_s[s_off], cp_s, pad_u8);
-            q_w.EnQue(wu8);
-            q_s.EnQue(su8);
-
-            LocalTensor<uint8_t> in_w = q_w.DeQue<uint8_t>();
-            LocalTensor<uint8_t> in_s = q_s.DeQue<uint8_t>();
-            LocalTensor<bfloat16_t> out_bf = q_out.AllocTensor<bfloat16_t>();
-
-            Cast(tmp_h, in_w, RoundMode::CAST_NONE, n_bytes);
-            PipeBarrier<PIPE_V>();
-            Muls(tmp_h, tmp_h, static_cast<half>(4.0f), n_bytes);
-            PipeBarrier<PIPE_V>();
-            Cast(offs_i32, tmp_h, RoundMode::CAST_RINT, n_bytes);
-            PipeBarrier<PIPE_V>();
-            Gather(unpacked_u32, lut_pair_u32, offs_u32, 0u, static_cast<uint32_t>(n_bytes));
-            PipeBarrier<PIPE_V>();
-            Cast(w_f32, unpacked_h, RoundMode::CAST_NONE, n_elems);
-
-            Cast(s_h, in_s, RoundMode::CAST_NONE, n_grps_pad);
-            PipeBarrier<PIPE_V>();
-            Muls(s_h, s_h, static_cast<half>(4.0f), n_grps_pad);
-            PipeBarrier<PIPE_V>();
-            Cast(s_offs_i32, s_h, RoundMode::CAST_RINT, n_grps_pad);
-            PipeBarrier<PIPE_V>();
-            Gather(s_f32, lut_e8m0_f32, s_offs_u32, 0u, static_cast<uint32_t>(n_grps_pad));
-            PipeBarrier<PIPE_V>();
-            brcb_expand_32x(s_exp, s_f32, n_grps_pad);
-            PipeBarrier<PIPE_V>();
-
-            Mul(w_f32, w_f32, s_exp, n_elems);
-            PipeBarrier<PIPE_V>();
-            Cast(out_bf, w_f32, RoundMode::CAST_RINT, n_elems);
-
-            q_w.FreeTensor(in_w);
-            q_s.FreeTensor(in_s);
-            q_out.EnQue(out_bf);
-
-            LocalTensor<bfloat16_t> out_ready = q_out.DeQue<bfloat16_t>();
-            // 2D strided store: r_cnt rows, each K_loc*2 bytes, dstStride = (K_top - 1) * K_loc*2 bytes
-            const uint64_t dst_off = static_cast<uint64_t>(r0) * out_stride + static_cast<uint64_t>(k_slot) * K_loc;
-            DataCopyExtParams cp_o{
-                static_cast<uint16_t>(r_cnt),
-                static_cast<uint32_t>(K_loc * 2),
-                0u,
-                static_cast<uint32_t>((K_top - 1) * K_loc * 2),
-                0u};
-            DataCopyPad(g_out[dst_off], out_ready, cp_o);
-            q_out.FreeTensor(out_ready);
-        } else {
-            // Fallback for K_loc > 4096 (e.g., TP1 K_loc=7168): tile along K_loc in chunks of 3584
-            for (int32_t k0 = 0; k0 < K_loc; k0 += 3584) {
-                const int32_t klen = (K_loc - k0 < 3584) ? (K_loc - k0) : 3584;
-                const int32_t nb = klen / 2;
-                const int32_t ng = klen / 32;
-                const int32_t ng_pad = (ng + 31) & ~31;
-                LocalTensor<uint8_t> wu8 = q_w.AllocTensor<uint8_t>();
-                LocalTensor<uint8_t> su8 = q_s.AllocTensor<uint8_t>();
-                DataCopyExtParams cp_w{1, static_cast<uint32_t>(nb), 0, 0, 0};
-                DataCopyExtParams cp_s{1, static_cast<uint32_t>(ng), 0, 0, 0};
-                DataCopyPad(wu8, g_w[static_cast<uint64_t>(eid) * exp_w_bytes + static_cast<uint64_t>(r0) * K_bytes + k0 / 2], cp_w, pad_u8);
-                DataCopyPad(su8, g_s[static_cast<uint64_t>(eid) * exp_s_bytes + static_cast<uint64_t>(r0) * K_grps + k0 / 32], cp_s, pad_u8);
-                q_w.EnQue(wu8); q_s.EnQue(su8);
-                LocalTensor<uint8_t> in_w = q_w.DeQue<uint8_t>();
-                LocalTensor<uint8_t> in_s = q_s.DeQue<uint8_t>();
-                LocalTensor<bfloat16_t> out_bf = q_out.AllocTensor<bfloat16_t>();
-                Cast(tmp_h, in_w, RoundMode::CAST_NONE, nb); PipeBarrier<PIPE_V>();
-                Muls(tmp_h, tmp_h, static_cast<half>(4.0f), nb); PipeBarrier<PIPE_V>();
-                Cast(offs_i32, tmp_h, RoundMode::CAST_RINT, nb); PipeBarrier<PIPE_V>();
-                Gather(unpacked_u32, lut_pair_u32, offs_u32, 0u, static_cast<uint32_t>(nb)); PipeBarrier<PIPE_V>();
-                Cast(w_f32, unpacked_h, RoundMode::CAST_NONE, klen);
-                Cast(s_h, in_s, RoundMode::CAST_NONE, ng_pad); PipeBarrier<PIPE_V>();
-                Muls(s_h, s_h, static_cast<half>(4.0f), ng_pad); PipeBarrier<PIPE_V>();
-                Cast(s_offs_i32, s_h, RoundMode::CAST_RINT, ng_pad); PipeBarrier<PIPE_V>();
-                Gather(s_f32, lut_e8m0_f32, s_offs_u32, 0u, static_cast<uint32_t>(ng_pad)); PipeBarrier<PIPE_V>();
-                brcb_expand_32x(s_exp, s_f32, ng_pad); PipeBarrier<PIPE_V>();
-                Mul(w_f32, w_f32, s_exp, klen); PipeBarrier<PIPE_V>();
-                Cast(out_bf, w_f32, RoundMode::CAST_RINT, klen);
-                q_w.FreeTensor(in_w); q_s.FreeTensor(in_s); q_out.EnQue(out_bf);
-                LocalTensor<bfloat16_t> out_ready = q_out.DeQue<bfloat16_t>();
-                DataCopyExtParams cp_o{1, static_cast<uint32_t>(klen * 2), 0, 0, 0};
-                DataCopyPad(g_out[static_cast<uint64_t>(r0) * out_stride + static_cast<uint64_t>(k_slot) * K_loc + k0], out_ready, cp_o);
-                q_out.FreeTensor(out_ready);
-            }
-        }
-        j += r_cnt;
-    }
+    if (K_top64 <= 0 || K_top64 > 16) return;
+    m5_expert_dequant<true>(bank_w_u8, bank_s_u8, topk_ids_i32, out_bf16,
+                             tok_idx * K_top64, K_top64, R64, K_loc64);
 }
 
 // =============================================================================
@@ -2400,6 +2280,156 @@ extern "C" __global__ __aicore__ void m5_scatter_weighted_add_bf16(
 }
 
 
+// Fixed TP8 expert shape. Preserve the original 64-lane FP32 reduction
+// tree and accumulate W2 in top-k order. W1 assigns a strip of 64 rows
+// per task. With W2 each AIV core produces 32 rows of a 1536-wide token.
+template<bool Up>
+__aicore__ inline void m5_tp8_gemv(
+    GM_ADDR input, GM_ADDR bank_w_u8, GM_ADDR bank_s_u8, GM_ADDR ids,
+    GM_ADDR top_weights, GM_ADDR out_bf16, int T, float scale)
+{
+    constexpr int NR = Up ? 8 : 16;
+    constexpr int K = Up ? 1536 : 896;
+    constexpr int R = Up ? 896 : 1536;
+    constexpr int Top = 10;
+    constexpr int Strip = Up ? 64 : 32;
+    constexpr int PerToken = (Up ? Top : 1) * R / Strip;
+    constexpr int Tile = K * NR / 32;
+    constexpr int Elements = Tile * 32;
+    constexpr int Xsize = Up ? K : Top * K;
+    constexpr int Rep64 = K / 64;
+    constexpr int NT = (Up ? 1 : Top) * Strip / NR;
+    const int n = T * PerToken;
+    const int nbk = GetBlockNum();
+    const int work = (n + nbk - 1) / nbk;
+    const int start = GetBlockIdx() * work;
+    if (start >= n) return;
+    const int end = n < start + work ? n : start + work;
+    TPipe pipe;
+    M5ExpertTiles<Tile> data;
+    TBuf<TPosition::VECCALC> lookup, indices, xs, sums, padded, vals, ep, tw;
+    data.init(pipe, bank_w_u8, bank_s_u8);
+    pipe.InitBuffer(lookup, Elements * sizeof(half));
+    pipe.InitBuffer(indices, 64);
+    pipe.InitBuffer(xs, Xsize * 4);
+    pipe.InitBuffer(sums, 256 * 4);
+    pipe.InitBuffer(padded, 256 * 4);
+    pipe.InitBuffer(vals, Strip * 4);
+    pipe.InitBuffer(ep, 1024);
+    pipe.InitBuffer(tw, 64);
+    auto X = xs.Get<float>();
+    auto dot = sums.Get<float>();
+    auto wide = padded.Get<float>();
+    auto local_ids = indices.Get<int32_t>();
+    GlobalTensor<int32_t> gi;
+    GlobalTensor<bfloat16_t> go;
+    gi.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ids));
+    go.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16));
+    auto ep0 = vals.Get<float>();
+    auto ep1 = ep.Get<float>();
+    auto ep2 = ep.Get<float>()[64];
+    auto epbf = ep.Get<bfloat16_t>()[256];
+    auto gates = tw.Get<float>();
+    GlobalTensor<bfloat16_t> gx;
+    gx.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(input));
+    GlobalTensor<float> gt;
+    if constexpr (Up) gt.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(top_weights));
+    data.init_luts();
+    int cached = -1;
+    for (int task = start; task < end; ++task) {
+        const int token = task / PerToken;
+        const int proj = Up ? task / (R / Strip) % Top : 0;
+        const int row = (task % (R / Strip)) * Strip;
+        if (token != cached) {
+            cached = token;
+            auto xbf = data.input_buffer();
+            DataCopy(xbf, gx[token * Xsize], Xsize);
+            DataCopyExtParams cp{1, Top * 4, 0, 0, 0};
+            DataCopyPadExtParams<int32_t> pi{false,0, 0, 0};
+            DataCopyPad(local_ids, gi[token * Top], cp, pi);
+            if constexpr (Up) {
+                DataCopyPadExtParams<float> pf{false,0, 0, 0.0f};
+                DataCopyPad(gates, gt[token * Top], cp, pf);
+            }
+            PipeBarrier<PIPE_ALL>();
+            Cast(X, xbf, RoundMode::CAST_NONE, Xsize);
+        }
+        if constexpr (!Up) Duplicate(ep0, 0.0f, Strip);
+        PipeBarrier<PIPE_V>();
+        auto fetch = [&](int tile) __aicore__ {
+            const int j = Up ? proj : tile / (Strip / NR);
+            const int first = row + (tile % (Strip / NR)) * NR;
+            const int group = (local_ids.GetValue(j) * R + first) * (K / 32);
+            data.fetch(group, Tile);
+        };
+        fetch(0);
+        for (int tile = 0; tile < NT; ++tile) {
+            if (tile + 1 < NT) fetch(tile + 1);
+            const int j = Up ? 0 : tile / (Strip / NR);
+            const int off = (tile % (Strip / NR)) * NR;
+            auto w = data.decode(lookup.Get<uint32_t>(), Tile);
+#pragma unroll
+            for (int r = 0; r < NR; ++r) Mul(w[r * K], w[r * K], X[j * K], K);
+            PipeBarrier<PIPE_V>();
+            // W1 has 24 partial sums per row. Pad W2's 14 sums to
+            // 16 slots in UB so the second pass remains block aligned.
+            if constexpr (Up) {
+                WholeReduceSum(dot, w, 64, Rep64 * NR, 1, 1, 8);
+            } else {
+#pragma unroll
+                for (int r = 0; r < NR; ++r)
+                    WholeReduceSum(wide[r * 16], w[r * K], 64, Rep64, 1, 1, 8);
+            }
+            PipeBarrier<PIPE_V>();
+            if constexpr (Up) {
+                WholeReduceSum(ep0[off], dot, Rep64, NR, 1, 1, 3);
+            } else {
+                WholeReduceSum(ep1, wide, Rep64, NR, 1, 1, 2);
+                PipeBarrier<PIPE_V>();
+                Add(ep0[off], ep0[off], ep1, NR);
+            }
+            PipeBarrier<PIPE_V>();
+        }
+        if constexpr (Up) {
+            float max_x = 20.0f * scale;
+            float inv_neg2 = -2.0f / scale;
+            float wk = gates.GetValue(proj);
+            Maxs(ep0, ep0, 0.0f, Strip);
+            PipeBarrier<PIPE_V>();
+            Mins(ep0, ep0, max_x, Strip);
+            PipeBarrier<PIPE_V>();
+            Muls(ep1, ep0, inv_neg2, Strip);
+            PipeBarrier<PIPE_V>();
+            Exp(ep1, ep1, Strip);
+            PipeBarrier<PIPE_V>();
+            Adds(ep2, ep1, 1.0f, Strip);
+            Muls(ep1, ep1, -1.0f, Strip);
+            PipeBarrier<PIPE_V>();
+            Adds(ep1, ep1, 1.0f, Strip);
+            PipeBarrier<PIPE_V>();
+            Div(ep0, ep1, ep2, Strip);
+            PipeBarrier<PIPE_V>();
+            Muls(ep0, ep0, scale, Strip);
+            PipeBarrier<PIPE_V>();
+            Mul(ep0, ep0, ep0, Strip);
+            PipeBarrier<PIPE_V>();
+            Cast(epbf, ep0, RoundMode::CAST_RINT, Strip);
+            PipeBarrier<PIPE_V>();
+            Cast(ep0, epbf, RoundMode::CAST_NONE, Strip);
+            PipeBarrier<PIPE_V>();
+            Muls(ep0, ep0, wk, Strip);
+            PipeBarrier<PIPE_V>();
+            Cast(epbf, ep0, RoundMode::CAST_RINT, Strip);
+
+        } else {
+            Cast(epbf, ep0, RoundMode::CAST_RINT, Strip);
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(go[task * Strip], epbf, Strip);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
 // =============================================================================
 // 18. m5_mxfp4_topk_w1_gemv: Zero-Sync Multi-Token Fused TP8 MXFP4 Top-K W1 GEMV
 //     + Fused clamped_relu2(y, scale) * topk_w[ti, k] Epilogue!
@@ -2428,6 +2458,10 @@ extern "C" __global__ __aicore__ void m5_mxfp4_topk_w1_gemv(
     if (T <= 0 || K_top <= 0 || K_top > 16 || H_loc <= 0 || K <= 0 || K > 1536 || (K % 64) != 0) return;
 
     const float scale = bits_to_f32(static_cast<uint32_t>(scale_bits));
+    if (K_top == 10 && H_loc == 896 && K == 1536) {
+        m5_tp8_gemv<true>(x_bf16, bank_w_u8, bank_s_u8, topk_ids_i32, topk_w_f32, out_bf16, T, scale);
+        return;
+    }
     const float inv_neg2 = -2.0f / scale;
     const float max_x = 20.0f * scale;
     const int32_t K_bytes = K / 2;
@@ -2701,6 +2735,11 @@ extern "C" __global__ __aicore__ void m5_mxfp4_topk_w2_gemv(
     const int32_t H_loc = static_cast<int32_t>(H_loc64);
     if (T <= 0 || K_top <= 0 || K_top > 12 || R <= 0 || H_loc <= 0 || H_loc > 1024 || (H_loc % 64) != 0) return;
 
+    if (K_top == 10 && R == 1536 && H_loc == 896) {
+        m5_tp8_gemv<false>(h1_w_bf16, bank_w_u8, bank_s_u8, topk_ids_i32, nullptr, out_bf16, T, 0.0f);
+        return;
+    }
+
     const int32_t H_bytes = H_loc / 2;   // 448 (exact 14*32B!)
     const int32_t H_groups = H_loc / 32; // 28
     const int32_t H_rep64 = H_loc / 64;  // 14
@@ -2932,135 +2971,7 @@ extern "C" __global__ __aicore__ void m5_mxfp4_dequant_expert_list_bf16(
     int64_t K64)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t G = static_cast<int32_t>(G64);
-    const int32_t R = static_cast<int32_t>(R64);
-    const int32_t K = static_cast<int32_t>(K64);
-    if (G <= 0 || R <= 0 || K <= 0 || (K % 32) != 0) return;
-
-    const int32_t grps_per_exp = R * (K / 32);
-    const int32_t total_grps = G * grps_per_exp;
-    const int32_t blk_idx = GetBlockIdx();
-    const int32_t blk_dim = GetBlockNum();
-    const int32_t grps_per_blk = (total_grps + blk_dim - 1) / blk_dim;
-    const int32_t g_begin = blk_idx * grps_per_blk;
-    int32_t g_end = g_begin + grps_per_blk;
-    if (g_end > total_grps) g_end = total_grps;
-    if (g_begin >= g_end) return;
-
-    constexpr int32_t G_TILE = 256;
-    constexpr int32_t E_TILE = G_TILE * 32; // 8192
-    constexpr int32_t B_TILE = E_TILE / 2;  // 4096
-
-    TPipe pipe;
-    TQue<QuePosition::VECIN, 2> q_w, q_s;
-    TQue<QuePosition::VECOUT, 2> q_out;
-    TBuf<TPosition::VECCALC> b_lut_p, b_lut_e, b_id;
-    TBuf<TPosition::VECCALC> b_th, b_oi32, b_unp, b_wf, b_sh, b_soi32, b_sf, b_sexp;
-
-    pipe.InitBuffer(q_w, 2, B_TILE);
-    pipe.InitBuffer(q_s, 2, G_TILE);
-    pipe.InitBuffer(q_out, 2, E_TILE * sizeof(bfloat16_t));
-    pipe.InitBuffer(b_lut_p, 256 * sizeof(uint32_t));
-    pipe.InitBuffer(b_lut_e, 256 * sizeof(float));
-    pipe.InitBuffer(b_id,    32);
-    pipe.InitBuffer(b_th,    B_TILE * sizeof(half));
-    pipe.InitBuffer(b_oi32,  B_TILE * sizeof(int32_t));
-    pipe.InitBuffer(b_unp,   B_TILE * sizeof(uint32_t));
-    pipe.InitBuffer(b_wf,    E_TILE * sizeof(float));
-    pipe.InitBuffer(b_sh,    G_TILE * sizeof(half));
-    pipe.InitBuffer(b_soi32, G_TILE * sizeof(int32_t));
-    pipe.InitBuffer(b_sf,    G_TILE * sizeof(float));
-    pipe.InitBuffer(b_sexp,  E_TILE * sizeof(float));
-
-    LocalTensor<uint32_t> lut_pair_u32 = b_lut_p.Get<uint32_t>();
-    LocalTensor<float> lut_e8m0_f32 = b_lut_e.Get<float>();
-    LocalTensor<int32_t> id_ub = b_id.Get<int32_t>();
-    LocalTensor<half> tmp_h = b_th.Get<half>();
-    LocalTensor<int32_t> offs_i32 = b_oi32.Get<int32_t>();
-    LocalTensor<uint32_t> offs_u32 = offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<uint32_t> unpacked_u32 = b_unp.Get<uint32_t>();
-    LocalTensor<half> unpacked_h = unpacked_u32.ReinterpretCast<half>();
-    LocalTensor<float> w_f32 = b_wf.Get<float>();
-    LocalTensor<half> s_h = b_sh.Get<half>();
-    LocalTensor<int32_t> s_offs_i32 = b_soi32.Get<int32_t>();
-    LocalTensor<uint32_t> s_offs_u32 = s_offs_i32.ReinterpretCast<uint32_t>();
-    LocalTensor<float> s_f32 = b_sf.Get<float>();
-    LocalTensor<float> s_exp = b_sexp.Get<float>();
-
-    init_mxfp4_luts_fast(lut_pair_u32, lut_e8m0_f32);
-    PipeBarrier<PIPE_ALL>();
-
-    GlobalTensor<uint8_t> g_w, g_s;
-    GlobalTensor<int32_t> g_ids;
-    GlobalTensor<bfloat16_t> g_out;
-    g_w.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_w_u8));
-    g_s.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(bank_s_u8));
-    g_ids.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(exp_ids_i32), G);
-    g_out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_bf16), static_cast<uint64_t>(total_grps) * 32);
-
-    DataCopyPadExtParams<uint8_t> pad_u8{false, 0, 0, 0};
-    DataCopyPadExtParams<int32_t> pad_i{false, 0, 0, 0};
-    DataCopyExtParams cp_id{1, 4, 0, 0, 0};
-
-    int32_t cached_gi = -1;
-    int32_t cached_eid = 0;
-
-#define M5_EXP_ISSUE_LOAD(G_CUR, N_GRP_OUT) do {         const int32_t _gcur = (G_CUR);         const int32_t _gi = _gcur / grps_per_exp;         const int32_t _lg = _gcur % grps_per_exp;         int32_t _rem = grps_per_exp - _lg;         int32_t _ng = (g_end - _gcur < G_TILE) ? (g_end - _gcur) : G_TILE;         if (_ng > _rem) _ng = _rem;         (N_GRP_OUT) = _ng;         if (_gi != cached_gi) {             cached_gi = _gi;             DataCopyPad(id_ub, g_ids[_gi], cp_id, pad_i);             PipeBarrier<PIPE_ALL>();             cached_eid = id_ub.GetValue(0);         }         const int32_t _nb = _ng * 16;         const uint64_t _sg = static_cast<uint64_t>(cached_eid) * grps_per_exp + _lg;         LocalTensor<uint8_t> _iw = q_w.AllocTensor<uint8_t>();         LocalTensor<uint8_t> _is = q_s.AllocTensor<uint8_t>();         if ((_nb % 32) == 0 && ((_sg * 16) % 32) == 0) {             DataCopy(_iw, g_w[_sg * 16], _nb);         } else {             DataCopyExtParams _cpw{1, static_cast<uint32_t>(_nb), 0, 0, 0};             DataCopyPad(_iw, g_w[_sg * 16], _cpw, pad_u8);         }         if ((_ng % 32) == 0 && (_sg % 32) == 0) {             DataCopy(_is, g_s[_sg], _ng);         } else {             DataCopyExtParams _cps{1, static_cast<uint32_t>(_ng), 0, 0, 0};             DataCopyPad(_is, g_s[_sg], _cps, pad_u8);         }         q_w.EnQue(_iw);         q_s.EnQue(_is);     } while (0)
-
-    int32_t g0 = g_begin;
-    int32_t n_grp_cur = 0;
-    M5_EXP_ISSUE_LOAD(g0, n_grp_cur);
-    while (g0 < g_end) {
-        const int32_t n_grp = n_grp_cur;
-        const int32_t g_next = g0 + n_grp;
-        int32_t n_grp_next = 0;
-        if (g_next < g_end) {
-            M5_EXP_ISSUE_LOAD(g_next, n_grp_next);
-        }
-
-        const int32_t n_elems = n_grp * 32;
-        const int32_t n_bytes = n_grp * 16;
-        const int32_t n_grp_pad = (n_grp + 31) & ~31;
-
-        LocalTensor<uint8_t> w_r = q_w.DeQue<uint8_t>();
-        LocalTensor<uint8_t> s_r = q_s.DeQue<uint8_t>();
-        LocalTensor<bfloat16_t> out_bf = q_out.AllocTensor<bfloat16_t>();
-
-        Cast(tmp_h, w_r, RoundMode::CAST_NONE, n_bytes);
-        Cast(s_h, s_r, RoundMode::CAST_NONE, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Cast(offs_i32, tmp_h, RoundMode::CAST_RINT, n_bytes);
-        Cast(s_offs_i32, s_h, RoundMode::CAST_RINT, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        ShiftLeft(offs_i32, offs_i32, static_cast<int32_t>(2), n_bytes);
-        ShiftLeft(s_offs_i32, s_offs_i32, static_cast<int32_t>(2), n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Gather(unpacked_u32, lut_pair_u32, offs_u32, 0u, static_cast<uint32_t>(n_bytes));
-        Gather(s_f32, lut_e8m0_f32, s_offs_u32, 0u, static_cast<uint32_t>(n_grp_pad));
-        PipeBarrier<PIPE_V>();
-        Cast(w_f32, unpacked_h, RoundMode::CAST_NONE, n_elems);
-        brcb_expand_32x(s_exp, s_f32, n_grp_pad);
-        PipeBarrier<PIPE_V>();
-        Mul(w_f32, w_f32, s_exp, n_elems);
-        PipeBarrier<PIPE_V>();
-        Cast(out_bf, w_f32, RoundMode::CAST_RINT, n_elems);
-
-        q_w.FreeTensor(w_r);
-        q_s.FreeTensor(s_r);
-        q_out.EnQue(out_bf);
-
-        LocalTensor<bfloat16_t> out_ready = q_out.DeQue<bfloat16_t>();
-        if ((n_elems % 16) == 0) {
-            DataCopy(g_out[static_cast<uint64_t>(g0) * 32], out_ready, n_elems);
-        } else {
-            DataCopyExtParams cp_o{1, static_cast<uint32_t>(n_elems * 2), 0, 0, 0};
-            DataCopyPad(g_out[static_cast<uint64_t>(g0) * 32], out_ready, cp_o);
-        }
-        q_out.FreeTensor(out_ready);
-        g0 = g_next;
-        n_grp_cur = n_grp_next;
-    }
-#undef M5_EXP_ISSUE_LOAD
+    m5_expert_dequant<false>(bank_w_u8, bank_s_u8, exp_ids_i32, out_bf16, 0, G64, R64, K64);
 }
 
 // =============================================================================

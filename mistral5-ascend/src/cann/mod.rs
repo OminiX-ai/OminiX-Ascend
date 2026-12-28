@@ -585,11 +585,18 @@ impl DeviceCtx {
 
     /// Allocate a fresh bump slice and upload `data` via asynchronous page-locked DMA (`aclrtMemcpyAsync`).
     /// Eliminates synchronous PCIe round-trip stalls across the ~20 metadata/input uploads per eager prefill!
-    pub fn arena_from_slice_async<T>(&mut self, shape: &[i64], dtype: DType, data: &[T]) -> Result<Tensor> {
+    pub fn arena_from_slice_async<T: Copy>(&mut self, shape: &[i64], dtype: DType, data: &[T]) -> Result<Tensor> {
         let t = self.arena_alloc(shape, dtype)?;
+        self.upload_pinned(&t, data)?;
+        Ok(t)
+    }
+
+    /// Keep graph inputs alive until the stream has finished reading them.
+    /// Advance the staging cursor even across steps that request no logits.
+    pub(crate) fn upload_pinned<T: Copy>(&mut self, t: &Tensor, data: &[T]) -> Result<()> {
         let nbytes = std::mem::size_of_val(data);
         if nbytes == 0 {
-            return Ok(t);
+            return Ok(());
         }
         let need_off = (self.eager_pinned_off + 63) & !63;
         let need_total = need_off + nbytes;
@@ -610,7 +617,7 @@ impl DeviceCtx {
         let dst_slice = &pbuf.as_slice()[off..off + nbytes];
         t.buf.copy_from_host_async(dst_slice, self.stream)?;
         self.eager_pinned_off = off + nbytes;
-        Ok(t)
+        Ok(())
     }
 
     pub fn set_current(&self) -> Result<()> {

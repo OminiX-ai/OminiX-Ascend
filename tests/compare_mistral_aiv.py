@@ -107,14 +107,21 @@ def indexer(dev, bins, args):
 
 
 def experts(dev, bins, args):
-    for suffix in ('dequant_topk_rows', 'dequant_topk_w2_concat',
-                   'dequant_expert_list_bf16', 'topk_w1_gemv', 'topk_w2_gemv'):
+    extended = args.group == 'gemv'
+    suffixes = ('topk_w1_gemv', 'topk_w2_gemv')
+    if not extended:
+        suffixes = ('dequant_topk_rows', 'dequant_topk_w2_concat',
+                    'dequant_expert_list_bf16') + suffixes
+    for suffix in suffixes:
         name = 'm5_mxfp4_' + suffix
         funcs = [dev.function(b, name) for b in bins]
         w2 = 'w2' in suffix
-        for t, top, r, k in ((1, 2, 64, 256), (1, 10, 1536 if w2 else 896, 896 if w2 else 1536),
-                             (4, 10, 1536 if w2 else 896, 896 if w2 else 1536),
-                             (3, 8, 256, 1024), (6, 4, 512, 512)):
+        rows, width = (1536, 896) if w2 else (896, 1536)
+        cases = [(1, 2, 64, 256), (1, 10, rows, width), (4, 10, rows, width),
+                 (3, 8, 256, 1024), (6, 4, 512, 512)]
+        if extended:
+            cases = [(t, 10, rows, width) for t in (1, 4, 8, 2, 3, 7, 16)]
+        for t, top, r, k in cases:
             rng = np.random.default_rng(272 + r + k)
             with Buffers(dev) as buf:
                 e = top + 2
@@ -146,7 +153,8 @@ def experts(dev, bins, args):
                     runs.append(dev.launch(fn, 48, inputs + [out] + tail))
                     reads.append(read)
                 label = f'{name},{t},{r},{k}'
-                measure(label, runs, reads, max(2, min(35, 50000000 // (t * top * r * k))), args.trials)
+                launches = max(4, 32 // t) if extended else max(2, min(35, 50000000 // (t * top * r * k)))
+                measure(label, runs, reads, launches, args.trials)
 
 
 def attention(dev, bins, args):
@@ -239,7 +247,7 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--group', choices=['all', 'gdp', 'wide', 'indexer', 'experts', 'attention', 'router'], default='all')
+    parser.add_argument('--group', choices=['all', 'gdp', 'wide', 'indexer', 'experts', 'gemv', 'attention', 'router'], default='all')
     args = parser.parse_args()
     print('kernel,rows,heads_width_or_keys,flags_or_k,bytes,differences,trials,launches,base_us,new_us,speedup')
     with Device(args.device) as dev:
@@ -250,7 +258,7 @@ def main():
             wide(dev, bins, args)
         if args.group in ('all', 'indexer'):
             indexer(dev, bins, args)
-        if args.group in ('all', 'experts'):
+        if args.group in ('all', 'experts', 'gemv'):
             experts(dev, bins, args)
         if args.group in ('all', 'attention'):
             attention(dev, bins, args)

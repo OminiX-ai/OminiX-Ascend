@@ -203,6 +203,7 @@ pub struct SeqDecodeGraph {
     pub pos_i32: Tensor,     // [1] I32
     pub out_hidden: Tensor,  // [T, 5632] BF16
     pub graph: AclGraph,
+    pub(crate) workspace_gen: u64,
 }
 
 /// Complete per-rank cache for one sequence (52 blocks + optional MTP DSA cache + lazy AclGraphs).

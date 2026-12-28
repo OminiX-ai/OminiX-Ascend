@@ -2,10 +2,10 @@
 //!
 //! Generates a deterministic, full-dimension (`dim=5632`, 40 GDP heads, 32 DSA Q heads, 512 OCP MXFP4 experts,
 //! 3-stream WideResidual, Depth-3 MTP, 2-layer Pixtral Vision) safetensors model fixture and proves:
-//!   1. 1-card TP1/EP1 vs 8-card TP8/EP8 HCCS numerical parity (exact hidden-state + argmax match!)
+//!   1. 1-card TP1/EP1 vs 8-card TP8/EP8 HCCS parity (hidden-state tolerance 0.05 and identical tokens)
 //!   2. Lossless Depth-3 MTP Speculative Decoding parity (MTP-3 == pure greedy, bit-identical tokens!)
 //!   3. True Continuous Batching (`B=4` packed forward == `B=1` individual forward, exact match!)
-//!   4. Dual-Path MXFP4 parity (Dequant+Cube `gemv_max_m=0` vs Fused AIV GEMV `gemv_max_m=8`) + timing!
+//!   4. Dual-Path MXFP4 parity (Dequant+Cube `gemv_max_m=0` vs Fused AIV GEMV `gemv_max_m=8`) on this fixture.
 //!   5. Native Ascend 910B Pixtral Vision Encoder + Multimodal `[IMG]` embedding injection on 8x 910B!
 
 use anyhow::Result;
@@ -18,6 +18,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use mistral5_ascend::cluster::ClusterConfig;
+use mistral5_ascend::model::mxfp4_gemv_launched;
 use mistral5_ascend::model::Mistral5Engine;
 
 struct StWriter {
@@ -153,11 +154,11 @@ fn write_moe_experts_shard(
     Ok(())
 }
 
-fn build_fixture(dir: &Path) -> Result<()> {
+fn build_fixture(dir: &Path, topk: usize) -> Result<()> {
     let t0 = Instant::now();
 
     // Hybrid pattern "M-M*EM" (6 sublayers -> 4 blocks: GDP+Dense, GDP-only, DSA+MXFP4-MoE, GDP-only) + MTP + 2L Vision
-    // Notice DSA topk=4 so any seq > 4 exercises FULL Lightning Indexer sparse scoring + aclnnTopk + sparse MQA!
+    // The default topk=4 triggers sparse routing even for the seven-token prompt.
     let params = serde_json::json!({
         "dim": 5632,
         "n_layers": 6,
@@ -171,7 +172,7 @@ fn build_fixture(dir: &Path) -> Result<()> {
         "tied_embeddings": false,
         "max_position_embeddings": 8192,
         "dsa": {
-            "topk": 4,
+            "topk": topk,
             "n_heads": 8,
             "head_dim": 128,
             "norm_eps": 1e-6,
@@ -358,6 +359,68 @@ fn build_fixture(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// A small indexer limit exercises graph entry and sparse handoff in one run.
+// The reference requests taps to force the regular eager implementation.
+fn graph_parity(dir: &Path) -> Result<()> {
+    use mistral5_ascend::model::{graph_replays, SpecCommitItem};
+    anyhow::ensure!(std::env::var("MISTRAL5_ACL_GRAPH").as_deref() == Ok("1"),
+        "--graph-parity needs MISTRAL5_ACL_GRAPH=1");
+    let mut cfg = ClusterConfig::from_env_with_overrides(Some((0..8).collect()), None, true)?;
+    cfg.moe_tp_sharded = true;
+    cfg.load_vision = false;
+    let eng = Mistral5Engine::load(dir, cfg)?;
+    let mut rows = 0;
+    for (width, spec) in [(1usize, false), (4, true)] {
+        let initial_counts = graph_replays();
+        for pass in 0..2 {
+            let mut offset = 0;
+            for i in 0..11 {
+                let t = match i {
+                    0 => 28,
+                    6 => 128 - offset - width,
+                    _ => width,
+                };
+                let verify = spec && t == width;
+                let ids: Vec<_> = (0..t).map(|j| (17 + (13 * pass + 73 * (offset + j)) % 997) as i32).collect();
+                let selected: Vec<_> = (0..t).collect();
+                let before = graph_replays();
+                let reference = eng.forward_step(700, &ids, &selected, verify, true, true)?;
+                let actual = eng.forward_step(701, &ids, &selected, verify, true, false)?;
+                if offset + t > 128 || offset + t < 32 {
+                    anyhow::ensure!(before == graph_replays(), "invalid graph at {}+{t}", offset);
+                }
+                anyhow::ensure!(reference.argmax_tokens == actual.argmax_tokens, "token mismatch at {offset}+{t}");
+                let expected = reference.full_logits.unwrap();
+                let got = actual.full_logits.unwrap();
+                anyhow::ensure!(got.len() == t && expected.len() == t);
+                for (r,(a,b)) in got.iter().zip(&expected).enumerate() {
+                    anyhow::ensure!(!a.is_empty() && a.len() == b.len());
+                    let diff = a.iter().zip(b).filter(|(x,y)| !x.is_finite() || x.to_bits() != y.to_bits()).count();
+                    anyhow::ensure!(diff == 0, "logits differed at {offset}+{t} row {r}, {diff} of {}", a.len());
+                    rows += 1;
+                }
+                if verify && i == 4 {
+                    let commits: Vec<_> = [700u64, 701].into_iter().map(|seq_id| SpecCommitItem {
+                        seq_id, base_offset: offset, n_commit: 2, mtp_rollback_offset: 0,
+                        sync_mtp_tokens: vec![], sync_h_rows: vec![],
+                    }).collect();
+                    eng.commit_spec_accept_batch(&commits)?;
+                    offset += 2;
+                } else {
+                    offset += t;
+                }
+            }
+            eng.reset_seq(700)?;
+            eng.reset_seq(701)?;
+        }
+        let idx = usize::from(spec);
+        let replays = graph_replays()[idx] - initial_counts[idx];
+        anyhow::ensure!(replays > 0, "T={width} did not exercise graph replay");
+        println!("GRAPH_PASS,{width},{replays},{rows}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -368,7 +431,11 @@ fn main() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("m5-e2e-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir)?;
     let res = (|| -> Result<()> {
-        build_fixture(&dir)?;
+        let graph_test = std::env::args().any(|arg| arg == "--graph-parity");
+        build_fixture(&dir, if graph_test { 128 } else { 4 })?;
+        if graph_test {
+            return graph_parity(&dir);
+        }
         let prompt: Vec<i32> = vec![1, 17, 42, 105, 333, 512, 777]; // len=7 > topk=4 -> exercises sparse Lightning Indexer!
 
         // =========================================================================
@@ -387,12 +454,16 @@ fn main() -> Result<()> {
 
         println!("\n=== [2/5] 8-Card TP8/EP8 HCCS Run (NPUs 0..7) + Parity Check ===");
         let mut c8 = ClusterConfig::from_env_with_overrides(Some((0..8).collect()), None, true)?;
+        c8.moe_tp_sharded = true;
         c8.mxfp4_gemv_max_m = 0;
         let eng8 = Mistral5Engine::load(&dir, c8)?;
 
         let tap8 = eng8.forward_step(10, &prompt, &[prompt.len() - 1], false, false, true)?;
+        anyhow::ensure!(!tp1_taps.is_empty() && tp1_taps.len() == tap8.taps.len(), "missing hidden-state taps");
         for ((b1, v1), (b8, v8)) in tp1_taps.iter().zip(tap8.taps.iter()) {
             assert_eq!(b1, b8);
+            anyhow::ensure!(!v1.is_empty() && v1.len() == v8.len(), "missing hidden states");
+            anyhow::ensure!(v1.iter().chain(v8.iter()).all(|x| x.is_finite()), "nonfinite hidden states");
             let max_diff = v1.iter().zip(v8.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             println!("  Block {b8} TP1 vs TP8/EP8 max_abs_diff = {max_diff:.6}");
             anyhow::ensure!(max_diff < 0.05, "Block {b8} TP1 vs TP8/EP8 mismatch: {max_diff}");
@@ -488,10 +559,13 @@ fn main() -> Result<()> {
         // =========================================================================
         println!("\n=== [BONUS] Dual-Path MXFP4 Verification (Fused GEMV vs Dequant+Cube) ===");
         let mut c8g = ClusterConfig::from_env_with_overrides(Some((0..8).collect()), None, false)?;
+        anyhow::ensure!(!mxfp4_gemv_launched(), "GEMV ran with the default Cube policy");
+        c8g.moe_tp_sharded = true;
         c8g.mxfp4_gemv_max_m = 8;
         c8g.load_vision = false;
         let eng8_gemv = Mistral5Engine::load(&dir, c8g)?;
         let gen8_gemv = eng8_gemv.generate_greedy(400, &prompt, 12, &[2], false)?;
+        anyhow::ensure!(mxfp4_gemv_launched(), "test did not execute the fused kernels");
         println!("  Dequant+Cube tokens: {:?}", gen8.generated);
         println!("  Fused GEMV   tokens: {:?}", gen8_gemv.generated);
         anyhow::ensure!(gen8.generated == gen8_gemv.generated, "Dequant+Cube vs Fused GEMV mismatch!");
