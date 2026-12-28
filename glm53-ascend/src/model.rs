@@ -14,6 +14,9 @@
 
 #[path = "../../ascend_kernels/logits.rs"]
 mod logits;
+#[path = "../../ascend_kernels/worker_start.rs"]
+mod worker_start;
+use worker_start::{Report, Starting};
 
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::cluster::{ClusterMaster, ClusterStepCmd, ClusterStepResp, ClusterWorker, ModelFingerprint};
@@ -3014,7 +3017,7 @@ impl Glm53Engine {
         let local_world = mode.local_world_size();
         if ndev < local_world {
             bail!(
-                "GLM-5.3 ({}) requires {local_world} local Ascend 910B1 NPUs per node, detected {ndev}",
+                "GLM-5.3 ({}) requires {local_world} local Ascend 910B NPUs per node, detected {ndev}",
                 mode.name()
             );
         }
@@ -3035,7 +3038,7 @@ impl Glm53Engine {
         // - Multi-node ClusterPerf (DP1/TP16/EP16): single shared 16-card RoCE HCCL communicator via HcclCommInitRootInfo
         // - Multi-node ClusterThroughput (DP2/TP8/EP16): 16-card RoCE EP communicator + intra-node 8-card HCCS TP8 per node!
         let (ep_comms, tp_comms): (Vec<Arc<HcclHandle>>, Vec<Arc<HcclHandle>>) = if !mode.is_multinode() {
-            tracing::info!("Initializing single-node HCCL communicators ({mode:?}) across 8x Ascend 910B1...");
+            tracing::info!("Initializing single-node HCCL communicators ({mode:?}) across 8x Ascend 910B...");
             let ep: Vec<Arc<HcclHandle>> = HcclHandle::init_all(&local_devs)?
                 .into_iter()
                 .map(Arc::new)
@@ -3120,7 +3123,15 @@ impl Glm53Engine {
 
         let (phase1_tx, phase1_rx) = mpsc::channel::<Result<(usize, usize, bool)>>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(usize, usize, bool)>>();
-        let mut workers = Vec::with_capacity(local_world);
+        let mut workers = Starting::new(local_world, || {
+            // Some workers may be waiting on the KV plan, others on a command.
+            for tx in &phase2_txs {
+                let _ = tx.send(Err(anyhow::anyhow!("cancelled KV allocation")));
+            }
+            for tx in &cmd_txs {
+                let _ = tx.send(WorkerCmd::Shutdown);
+            }
+        });
 
         let eager_arena_bytes = 960 * 1024 * 1024usize;
         let graph_arena_bytes = 256 * 1024 * 1024usize;
@@ -3143,8 +3154,8 @@ impl Glm53Engine {
             let tp_comm = Arc::clone(&tp_comms[local_rank]);
             let dp_rank = mode.dp_rank(global_rank);
             let tp_rank = mode.tp_rank(global_rank);
-            let phase1_tx_c = phase1_tx.clone();
-            let init_tx_c = init_tx.clone();
+            let mut phase1_tx_c = Report::new(&phase1_tx, global_rank);
+            let mut init_tx_c = Report::new(&init_tx, global_rank);
 
             let handle = std::thread::Builder::new()
                 .name(format!("glm53-n{node_rank}-npu{local_rank}-r{global_rank}"))
@@ -3158,7 +3169,7 @@ impl Glm53Engine {
                         // Phase 1: measure local free HBM on this card and report to coordinator for
                         // cluster-wide uniform KV block count agreement before allocating KV pool!
                         let (free_b, _total_b) = ctx.mem_info()?;
-                        let _ = phase1_tx_c.send(Ok((local_rank, free_b, has_mtp)));
+                        phase1_tx_c.send(Ok((local_rank, free_b, has_mtp)));
 
                         let (num_blocks, agreed_mtp) = p2_rx
                             .recv()
@@ -3226,12 +3237,12 @@ impl Glm53Engine {
 
                     let mut worker = match res {
                         Ok(w) => {
-                            let _ = init_tx_c.send(Ok((global_rank, w.kv.num_blocks, w.kv.mtp_kv_nope.is_some())));
+                            init_tx_c.send(Ok((global_rank, w.kv.num_blocks, w.kv.mtp_kv_nope.is_some())));
                             w
                         }
                         Err(e) => {
-                            let _ = phase1_tx_c.send(Err(anyhow::anyhow!("{e:#}")));
-                            let _ = init_tx_c.send(Err(e));
+                            phase1_tx_c.send(Err(anyhow::anyhow!("{e:#}")));
+                            init_tx_c.send(Err(e));
                             return;
                         }
                     };
@@ -3330,12 +3341,7 @@ impl Glm53Engine {
                 }
                 p
             }
-            Err(e) => {
-                for tx in &phase2_txs {
-                    let _ = tx.send(Err(anyhow::anyhow!("{e:#}")));
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
 
         let mut num_kv_blocks = agreed_blocks;
@@ -3345,6 +3351,7 @@ impl Glm53Engine {
             num_kv_blocks = nb;
             mtp_enabled = hm;
         }
+        let workers = workers.finish();
         tracing::info!(
             "GLM-5.3 Engine node {}/{} initialized ({}, world={}, kv_blocks={}, mtp={}) in {:.2}s",
             cluster.node_rank,

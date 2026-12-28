@@ -1,0 +1,7 @@
+family,stage,exit_code,loads,expected,confirmed_unloads,free_bytes_first,free_bytes_third,free_bytes_last
+mistral,scratch,0,12,injected error,0,63936958464,63936958464,65038716928
+mistral,shared,0,1,injected error,8,,,
+mistral,lookup,0,1,injected error,8,,,
+mistral,workspace,0,1,injected error,0,,,
+mistral,weight,0,1,injected error,0,,,
+mistral,success,0,1,ok,0,,,

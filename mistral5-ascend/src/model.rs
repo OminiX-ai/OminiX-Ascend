@@ -2,6 +2,10 @@
 //! (`NemoChonk-Flash-422B-A24B-Preview`) — 52-Block Wide-Residual Hybrid GDP + DSA +
 //! Latent MXFP4 MoE + Depth-3 Sequential MTP Speculative Decoding.
 
+#[path = "../../ascend_kernels/worker_start.rs"]
+mod worker_start;
+use worker_start::{Report, Starting};
+
 use anyhow::{bail, Result};
 use half::bf16;
 use std::collections::HashMap;
@@ -1783,17 +1787,21 @@ impl Mistral5Engine {
         let has_mtp = cluster.load_mtp && cfg.params.mtp.is_some() && index_arc.contains("mtp_linear.weight");
         let has_vision = cluster.load_vision && cfg.params.vision_encoder.is_some() && index_arc.contains("vision_encoder.patch_conv.weight");
 
-        let mut txs = Vec::with_capacity(n_local);
-        let mut handles = Vec::with_capacity(n_local);
-        let mut init_rxs = Vec::with_capacity(n_local);
+        anyhow::ensure!(comms_list.len() == n_local, "wrong number of local rank communicators");
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..n_local)
+            .map(|_| mpsc::sync_channel::<WorkerCmd>(4))
+            .unzip();
+        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let mut workers = Starting::new(n_local, || {
+            // No forward commands are issued until every rank has loaded.
+            for tx in &txs {
+                let _ = tx.send(WorkerCmd::Shutdown);
+            }
+        });
 
-        for (lr, comms) in comms_list.into_iter().enumerate() {
+        for (lr, (comms, rx)) in comms_list.into_iter().zip(rxs).enumerate() {
             let dev_id = cluster.devices[lr];
-            let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(4);
-            let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
-            txs.push(tx);
-            init_rxs.push(init_rx);
-
+            let mut ready = Report::new(&init_tx, lr);
             let cfg_c = Arc::clone(&cfg);
             let idx_c = Arc::clone(&index_arc);
             let emb_c = Arc::clone(&host_embed);
@@ -1850,11 +1858,11 @@ impl Mistral5Engine {
 
                     let mut eng = match res {
                         Ok(e) => {
-                            let _ = init_tx.send(Ok(()));
+                            ready.send(Ok(()));
                             e
                         }
                         Err(e) => {
-                            let _ = init_tx.send(Err(e));
+                            ready.send(Err(e));
                             return;
                         }
                     };
@@ -2127,12 +2135,14 @@ impl Mistral5Engine {
                         }
                     }
                 })?;
-            handles.push(h);
+            workers.push(h);
         }
 
-        for rx in init_rxs {
-            rx.recv()??;
+        drop(init_tx);
+        for _ in 0..n_local {
+            init_rx.recv()??;
         }
+        let handles = workers.finish();
         // Release raw shard mmaps asynchronously so host memory frees cleanly
         let stale = index_arc.take_all_shards();
         thread::spawn(move || drop(stale));

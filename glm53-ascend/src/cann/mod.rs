@@ -2,6 +2,8 @@ pub mod aiv_ops;
 pub mod ffi;
 #[path = "../../../ascend_kernels/aicore.rs"]
 mod aicore;
+#[path = "../../../ascend_kernels/device_init.rs"]
+mod device_init;
 #[path = "../../../ascend_kernels/w4a16/runtime.rs"]
 mod w4a16;
 #[path = "../../../ascend_kernels/heads/runtime.rs"]
@@ -353,54 +355,21 @@ unsafe impl Send for DeviceCtx {}
 impl DeviceCtx {
     pub fn new(device_id: i32, workspace_bytes: usize) -> Result<Self> {
         check_acl(unsafe { aclrtSetDevice(device_id) }, "aclrtSetDevice")?;
-        let mut stream: AclrtStream = ptr::null_mut();
-        check_acl(unsafe { aclrtCreateStream(&mut stream) }, "aclrtCreateStream")?;
         let disable_aux = std::env::var("GLM53_DISABLE_AUX").map(|v| v == "1").unwrap_or(false);
-        let mut aux_stream: AclrtStream = ptr::null_mut();
-        if disable_aux {
-            aux_stream = stream;
-        } else {
-            check_acl(unsafe { aclrtCreateStream(&mut aux_stream) }, "aclrtCreateStream(aux)")?;
-        }
-        let mut ev_fork: AclrtEvent = ptr::null_mut();
-        let mut ev_join: AclrtEvent = ptr::null_mut();
-        // ACL_EVENT_SYNC (0x1) with CreateEventExWithFlag enables natural multi-layer reuse inside AclGraph!
-        check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_fork, 0x0000_0001) }, "aclrtCreateEventExWithFlag(fork)")?;
-        check_acl(unsafe { aclrtCreateEventExWithFlag(&mut ev_join, 0x0000_0001) }, "aclrtCreateEventExWithFlag(join)")?;
-        let mut ev_tbo: [AclrtEvent; 6] = [ptr::null_mut(); 6];
-        for ev in &mut ev_tbo {
-            check_acl(
-                unsafe { aclrtCreateEventExWithFlag(ev, 0x0000_0001) },
-                "aclrtCreateEventExWithFlag(tbo)",
-            )?;
-        }
-        let mut ws: *mut c_void = ptr::null_mut();
-        if workspace_bytes > 0 {
-            check_acl(
-                unsafe { aclrtMalloc(&mut ws, workspace_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
-                "aclrtMalloc(workspace)",
-            )?;
-        }
         // 128 MiB aux workspace supports full concurrent Attention + W4A8 MoE on `aux_stream` during TBO!
         let aux_ws_bytes = 128 * 1024 * 1024;
-        let mut aux_ws: *mut c_void = ptr::null_mut();
-        check_acl(
-            unsafe { aclrtMalloc(&mut aux_ws, aux_ws_bytes, ACL_MEM_MALLOC_HUGE_FIRST) },
-            "aclrtMalloc(aux_workspace)",
-        )?;
-        let empty_bf16_0 = Tensor::empty(device_id, &[0], DType::BF16)?;
-        let custom_aiv = CustomAivKernels::load()?;
         let shared_aiv = ominix_aiv::AivKernels::load().map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(Self {
+        let custom_aiv = CustomAivKernels::load()?;
+        let mut ctx = Self {
             device_id,
-            stream,
-            aux_stream,
-            ev_fork,
-            ev_join,
-            ev_tbo,
-            workspace_ptr: ws,
+            stream: ptr::null_mut(),
+            aux_stream: ptr::null_mut(),
+            ev_fork: ptr::null_mut(),
+            ev_join: ptr::null_mut(),
+            ev_tbo: [ptr::null_mut(); 6],
+            workspace_ptr: ptr::null_mut(),
             workspace_cap: workspace_bytes,
-            aux_workspace_ptr: aux_ws,
+            aux_workspace_ptr: ptr::null_mut(),
             aux_workspace_cap: aux_ws_bytes,
             workspace_gen: 0,
             arena_ptr: ptr::null_mut(),
@@ -410,7 +379,7 @@ impl DeviceCtx {
             graph_arena_cap: 0,
             graph_arena_off: 0,
             use_graph_arena: false,
-            empty_bf16_0: Some(empty_bf16_0),
+            empty_bf16_0: None,
             eager_pinned: None,
             eager_pinned_off: 0,
             custom_aiv,
@@ -420,7 +389,9 @@ impl DeviceCtx {
             enable_restore_add: std::env::var_os("OMINIX_RESTORE_DISABLE").is_none(),
             mixed_w4: w4a16::Kernel::load(DType::F16, device_id),
             shared_aiv,
-        })
+        };
+        ctx.init_streams_and_workspace(disable_aux)?;
+        Ok(ctx)
     }
 
     /// Fork `aux_stream` to wait on current point of `main_stream` (capturable in `AclGraph`).

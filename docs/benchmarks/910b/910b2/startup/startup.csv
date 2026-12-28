@@ -1,0 +1,13 @@
+family,stage,exit_code,loads,expected,free_bytes_first,free_bytes_third,free_bytes_last
+deepseek,scratch,0,12,injected error,65038237696,65038237696,65038237696
+deepseek,lookup,0,1,injected error,,,
+deepseek,workspace,0,1,injected error,,,
+deepseek,weight,0,1,injected error,,,
+deepseek,kv,0,1,injected error,,,
+deepseek,success,0,1,ok,,,
+glm,scratch,0,12,injected error,65004118016,65004118016,65032134656
+glm,lookup,0,1,injected error,,,
+glm,workspace,0,1,injected error,,,
+glm,weight,0,1,injected error,,,
+glm,kv,0,1,injected error,,,
+glm,success,0,1,ok,,,

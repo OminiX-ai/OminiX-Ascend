@@ -1,5 +1,8 @@
 #[path = "../../ascend_kernels/logits.rs"]
 mod logits;
+#[path = "../../ascend_kernels/worker_start.rs"]
+mod worker_start;
+use worker_start::{Report, Starting};
 
 use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
@@ -27,7 +30,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
 
 /// Static batch-size buckets captured as full 40-layer `AclGraph`s for decode/verify (`FULL_DECODE_ONLY`).
@@ -462,9 +465,81 @@ struct CmdChannel {
     done_cv: Condvar,
 }
 
+// Only used during startup. A rank which cannot load its image or weights
+// must release its peers before they issue the first local warmup collective.
+struct WarmupGate {
+    remaining: Mutex<Option<usize>>,
+    changed: Condvar,
+}
+
+impl WarmupGate {
+    fn new(n: usize) -> Self {
+        Self {
+            remaining: Mutex::new(Some(n)),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> Result<()> {
+        let mut left = self.remaining.lock().unwrap();
+        if let Some(n) = left.as_mut() {
+            *n -= 1;
+            if *n == 0 {
+                self.changed.notify_all();
+            }
+        }
+        let left = self
+            .changed
+            .wait_while(left, |n| matches!(n,Some(v) if *v>0))
+            .unwrap();
+        anyhow::ensure!(left.is_some(), "local rank failed before HCCL warmup");
+        Ok(())
+    }
+
+    fn cancel(&self) {
+        let mut left = self.remaining.lock().unwrap();
+        // Once released, every rank must call the same collectives.
+        if *left != Some(0) {
+            *left = None;
+            self.changed.notify_all();
+        }
+    }
+}
+
+impl CmdChannel {
+    fn shutdown(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.0 += 1;
+        st.1 = Some(WorkerCmd::Shutdown);
+        self.cv.notify_all();
+    }
+}
+
+#[test]
+fn cancelled_warmup_releases_all_arrivals() {
+    for failed in [true, false] {
+        let gate = Arc::new(WarmupGate::new(8));
+        let workers = (0..7)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || gate.wait().is_ok())
+            })
+            .collect::<Vec<_>>();
+        if failed {
+            gate.cancel();
+        } else {
+            gate.wait().unwrap();
+            gate.cancel();
+        }
+        for w in workers {
+            assert_ne!(w.join().unwrap(), failed);
+        }
+    }
+}
+
 /// Handle for an in-flight asynchronous DSpark MTP commit + propose command running across all NPUs.
 /// Allows the scheduler CPU thread to run detokenization, `<think>` splitting, SSE streaming,
-/// and APC prefix-block sealing concurrently while the Ascend 910B1 NPUs execute DSpark!
+/// and APC prefix-block sealing concurrently while the Ascend 910B NPUs execute DSpark!
 pub struct DsparkPending {
     gen: u64,
     key: DsparkGraphKey,
@@ -621,7 +696,7 @@ impl DeepSeekV41Engine {
         let _ = rayon::current_num_threads();
         let ndev = AclRuntime::device_count()? as usize;
         let local_n = mode.local_world_size();
-        anyhow::ensure!(ndev >= local_n, "Need {local_n} Ascend 910B1 NPUs, found {ndev}");
+        anyhow::ensure!(ndev >= local_n, "Need {local_n} Ascend 910B NPUs, found {ndev}");
 
         let local_devices: Vec<i32> = (0..local_n as i32).collect();
         let mut cluster_master: Option<ClusterMaster> = None;
@@ -778,19 +853,27 @@ impl DeepSeekV41Engine {
         let rope_max_pos = (target_max_len.min(MAX_GRAPH_BT_COLS * KV_BLOCK_SIZE - 128) + 128)
             .max(131_072 + 128);
 
-        let phase1_done = Arc::new((
-            Mutex::new(Vec::<Result<(usize, (usize, usize, usize), (usize, usize))>>::new()),
-            Condvar::new(),
-        ));
+        let (phase1_tx, phase1_rx) = mpsc::channel();
+        let warm = Arc::new(WarmupGate::new(local_n));
         let kv_plan_gate = Arc::new((
             Mutex::new(None::<Result<(usize, usize, usize, usize, usize, Vec<Arc<RamLongKvPool>>)>>),
             Condvar::new(),
         ));
-        let phase2_done = Arc::new((Mutex::new(Vec::<Result<(usize, usize, usize)>>::new()), Condvar::new()));
+        let (phase2_tx, phase2_rx) = mpsc::channel();
 
         let node_rank = cluster.node_rank;
         let local_dp_ranks = mode.local_dp_ranks(node_rank);
-        let mut workers = Vec::with_capacity(local_n);
+        let mut workers = Starting::new(local_n, || {
+            // Workers may be waiting at any of these points when a peer fails.
+            warm.cancel();
+            let mut plan = kv_plan_gate.0.lock().unwrap();
+            if plan.is_none() {
+                *plan = Some(Err(anyhow::anyhow!("cancelled KV allocation")));
+                kv_plan_gate.1.notify_all();
+            }
+            drop(plan);
+            cmd.shutdown();
+        });
         let ep_iter = ep_comms.into_iter();
         let tp_iter = tp_comms.into_iter();
         let dspark_ep_iter = dspark_ep_comms.into_iter();
@@ -808,9 +891,10 @@ impl DeepSeekV41Engine {
             let eng_c = Arc::clone(&engram_tables);
             let cmd_c = Arc::clone(&cmd);
             let sync_c = Arc::clone(&sync);
-            let p1_c = Arc::clone(&phase1_done);
+            let mut p1_c = Report::new(&phase1_tx, global_rank);
+            let warm_c = Arc::clone(&warm);
             let kv_gate_c = Arc::clone(&kv_plan_gate);
-            let p2_c = Arc::clone(&phase2_done);
+            let mut p2_c = Report::new(&phase2_tx, global_rank);
             let model_dir_c = model_dir_owned.clone();
             let load_vision_on_rank = enable_vision && local_rank == 0 && node_rank == 0;
             let handle = std::thread::Builder::new()
@@ -906,17 +990,19 @@ impl DeepSeekV41Engine {
                         }
                         let dt_aicpu = t_aicpu.elapsed().as_secs_f64();
                         let t_bar = Instant::now();
-                        sync_c.barrier_all.wait();
                         {
                             let s1 = ctx.arena_zeros(&[16], DType::BF16)?;
                             let r_ep = ctx.arena_zeros(&[16 * (mode.ep_size() as i64)], DType::BF16)?;
+                            let rtp = ctx.arena_zeros(&[16 * (mode.tp_size() as i64)], DType::BF16)?;
+                            let draft = dspark_ep_comm_opt.as_ref().map(|comm| {
+                                ctx.arena_zeros(&[16 * comm.world_size as i64], DType::BF16)
+                            }).transpose()?;
+                            warm_c.wait()?;
                             ep_comm.all_gather(s1.buf.ptr, r_ep.buf.ptr, 16, DType::BF16, ctx.stream)?;
                             ep_comm.reduce_scatter_sum(r_ep.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
-                            let rtp = ctx.arena_zeros(&[16 * (mode.tp_size() as i64)], DType::BF16)?;
                             tp_comm.all_gather(s1.buf.ptr, rtp.buf.ptr, 16, DType::BF16, ctx.stream)?;
                             tp_comm.reduce_scatter_sum(rtp.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
-                            if let Some(ref d_comm) = dspark_ep_comm_opt {
-                                let rd = ctx.arena_zeros(&[16 * (d_comm.world_size as i64)], DType::BF16)?;
+                            if let (Some(d_comm), Some(rd)) = (&dspark_ep_comm_opt, &draft) {
                                 d_comm.all_gather(s1.buf.ptr, rd.buf.ptr, 16, DType::BF16, ctx.stream)?;
                                 d_comm.reduce_scatter_sum(rd.buf.ptr, s1.buf.ptr, 16, DType::BF16, ctx.stream)?;
                             }
@@ -944,19 +1030,11 @@ impl DeepSeekV41Engine {
 
                     let (mut ctx, weights, rope, vision_enc, dt_weights, dt_arena, dt_aicpu, dt_hccl_warm) = match phase1_res {
                         Ok((ctx, weights, rope, vision_enc, free_b, rec_blocks, rec_ram, dw, da, dai, dhw)) => {
-                            let mut g = p1_c.0.lock().unwrap();
-                            g.push(Ok((free_b, rec_blocks, rec_ram)));
-                            if g.len() == local_n {
-                                p1_c.1.notify_all();
-                            }
+                            p1_c.send(Ok((free_b, rec_blocks, rec_ram)));
                             (ctx, weights, rope, vision_enc, dw, da, dai, dhw)
                         }
                         Err(e) => {
-                            let mut g = p1_c.0.lock().unwrap();
-                            g.push(Err(e));
-                            if g.len() == local_n {
-                                p1_c.1.notify_all();
-                            }
+                            p1_c.send(Err(e));
                             return;
                         }
                     };
@@ -998,19 +1076,11 @@ impl DeepSeekV41Engine {
                                 );
                             }
                             let nb = (kv.num_swa_blocks, kv.num_c1_blocks, kv.num_c2_blocks);
-                            let mut g = p2_c.0.lock().unwrap();
-                            g.push(Ok(nb));
-                            if g.len() == local_n {
-                                p2_c.1.notify_all();
-                            }
+                            p2_c.send(Ok(nb));
                             kv
                         }
                         Err(e) => {
-                            let mut g = p2_c.0.lock().unwrap();
-                            g.push(Err(e));
-                            if g.len() == local_n {
-                                p2_c.1.notify_all();
-                            }
+                            p2_c.send(Err(e));
                             return;
                         }
                     };
@@ -1051,28 +1121,14 @@ impl DeepSeekV41Engine {
         let mut local_min_c2 = usize::MAX;
         let mut local_min_ram_c1 = usize::MAX;
         let mut local_min_ram_c2 = usize::MAX;
-        {
-            let mut g = phase1_done.0.lock().unwrap();
-            while g.len() < local_n {
-                g = phase1_done.1.wait(g).unwrap();
-            }
-            for r in g.drain(..) {
-                let (free_b, (rec_swa, rec_c1, rec_c2), (rec_rc1, rec_rc2)) = match r {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let mut kg = kv_plan_gate.0.lock().unwrap();
-                        *kg = Some(Err(anyhow::anyhow!("Phase 1 init failed")));
-                        kv_plan_gate.1.notify_all();
-                        return Err(e);
-                    }
-                };
-                local_min_free = local_min_free.min(free_b);
-                local_min_swa = local_min_swa.min(rec_swa);
-                local_min_c1 = local_min_c1.min(rec_c1);
-                local_min_c2 = local_min_c2.min(rec_c2);
-                local_min_ram_c1 = local_min_ram_c1.min(rec_rc1);
-                local_min_ram_c2 = local_min_ram_c2.min(rec_rc2);
-            }
+        for _ in 0..local_n {
+            let (free_b, (rec_swa, rec_c1, rec_c2), (rec_rc1, rec_rc2)) = phase1_rx.recv()??;
+            local_min_free = local_min_free.min(free_b);
+            local_min_swa = local_min_swa.min(rec_swa);
+            local_min_c1 = local_min_c1.min(rec_c1);
+            local_min_c2 = local_min_c2.min(rec_c2);
+            local_min_ram_c1 = local_min_ram_c1.min(rec_rc1);
+            local_min_ram_c2 = local_min_ram_c2.min(rec_rc2);
         }
         let local_min_blocks = (local_min_swa, local_min_c1, local_min_c2);
         let local_ram_c2 = if local_min_ram_c2 == usize::MAX {
@@ -1108,28 +1164,18 @@ impl DeepSeekV41Engine {
                 kv_plan_gate.1.notify_all();
                 ((s, c1, c2), agreed_ram_c1, agreed_ram_c2)
             }
-            Err(e) => {
-                let mut kg = kv_plan_gate.0.lock().unwrap();
-                *kg = Some(Err(anyhow::anyhow!("{e:#}")));
-                kv_plan_gate.1.notify_all();
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
 
         // Wait for Phase 2 KV allocation across all 8 local NPUs
         let (mut num_swa_blocks, mut num_c1_blocks, mut num_c2_blocks) = agreed_blocks;
-        {
-            let mut g = phase2_done.0.lock().unwrap();
-            while g.len() < local_n {
-                g = phase2_done.1.wait(g).unwrap();
-            }
-            for r in g.drain(..) {
-                let (ns, nc1, nc2) = r?;
-                num_swa_blocks = num_swa_blocks.min(ns);
-                num_c1_blocks = num_c1_blocks.min(nc1);
-                num_c2_blocks = num_c2_blocks.min(nc2);
-            }
+        for _ in 0..local_n {
+            let (ns, nc1, nc2) = phase2_rx.recv()??;
+            num_swa_blocks = num_swa_blocks.min(ns);
+            num_c1_blocks = num_c1_blocks.min(nc1);
+            num_c2_blocks = num_c2_blocks.min(nc2);
         }
+        let workers = workers.finish();
         let num_kv_blocks = num_c1_blocks.min(num_c2_blocks * 2);
         let retained_shards = store.take_all_shards();
         drop(store);
@@ -2179,12 +2225,7 @@ impl Drop for DeepSeekV41Engine {
                 let _ = m.collect_resps();
             }
         }
-        {
-            let mut st = self.cmd.state.lock().unwrap();
-            st.0 += 1;
-            st.1 = Some(WorkerCmd::Shutdown);
-            self.cmd.cv.notify_all();
-        }
+        self.cmd.shutdown();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }

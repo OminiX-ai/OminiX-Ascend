@@ -96,6 +96,8 @@ Testing on B2 with text-only DeepSeek showed a 1.403× replay gain over native g
 
 The fixed 6,144-channel GLM add and normalization path is enabled for the two supported B2 mixed quantization layouts. Its isolated median improved by 4.16%. The 9-shape engine medians changed by less than 0.15%.
 
+DeepSeek, GLM and Mistral now use common startup cleanup for device resources and local worker threads. All 18 process checks completed on B2. Use shared AIV commit `7e60dd9` or later to release the shared image on symbol resolution failures.
+
 ## 4. Architecture target
 
 ```text
@@ -186,7 +188,7 @@ The fixed 6,144-channel GLM add and normalization path is enabled for the two su
    - [x] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
    - [x] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [x] Measure 6,144-channel GLM residual normalization inside the quantized graph.
-   - [ ] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
+   - [x] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
    - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
    - [ ] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
    - [ ] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
@@ -353,6 +355,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. All 572 quantized GLM residual tests matched the generic kernel. Verified the exact outputs of four fresh engines in each of TP8 and DP2. Keep the generic entry point for all other layouts and the opt-out path. Catch missing AIV symbols at build test time and release partially resolved GLM vector images.
 
+- 2026-12-28. Checked the pre-collective path, KV allocation, AIV lookups, workspace and scratch allocation on one eight-device 910B2 machine. Mistral confirmed eight unloads for each partial registration case. The unmodified synthetic Mistral test matched all 1,118,208 logits across the compared graph replays. In-flight HCCL failures and distributed recovery are outside this check.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -415,6 +419,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - The query experiment is in `docs/benchmarks/910b/910b2/projections/query_*.csv`. The measurement package includes the isolated source transformation, build and validation checks.
 - `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/` contains separate operator, shape and token-level comparisons.
 - `docs/benchmarks/910b/910b2/glm_residual/` includes the operator counts and per-engine digests.
+- `ascend_kernels/worker_start.rs` and `ascend_kernels/device_init.rs` implement the shared cleanup. `docs/benchmarks/910b/910b2/startup/` records the process results.
 
 ## 11. Session boot checklist
 
