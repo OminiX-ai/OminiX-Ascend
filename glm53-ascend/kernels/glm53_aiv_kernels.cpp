@@ -1315,3 +1315,66 @@ extern "C" __global__ __aicore__ void glm53_top1_bf16(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix::argmax_rows<20480>(logits, out, int(rows), int(cols));
 }
+
+#include "../../ascend_kernels/expert_pack.h"
+
+extern "C" __global__ __aicore__ void glm53_expert_pack(
+    GM_ADDR w, GM_ADDR exp, GM_ADDR table, GM_ADDR out, GM_ADDR sc, int64_t batch, int64_t n, int64_t k) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_int4::repack<false>(w, exp, table, out, sc, batch, n, k);
+}
+
+extern "C" __global__ __aicore__ void glm53_expert_scales(
+    GM_ADDR, GM_ADDR scales, GM_ADDR lookup, GM_ADDR, GM_ADDR out,
+    int64_t matrices, int64_t n, int64_t k)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int R = 64, C = 16, Tile = R * C;
+    const int cols = k / 128;
+    if (matrices <= 0 || n < R || n % R || k % 128 || cols < C || cols % C) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> lut, order, raw, tmp, offset;
+    pipe.InitBuffer(lut, 65536 * 2);
+    pipe.InitBuffer(order, Tile * 4);
+    pipe.InitBuffer(raw, Tile * 2);
+    pipe.InitBuffer(tmp, Tile * 4);
+    pipe.InitBuffer(offset, Tile * 4);
+    auto mapping = lut.Get<uint16_t>();
+    auto indices = order.Get<uint32_t>();
+    auto data = raw.Get<uint16_t>();
+    auto values = tmp.Get<float>();
+    auto pos = offset.Get<int32_t>();
+    GlobalTensor<uint16_t> weights, src, dst;
+    GlobalTensor<uint32_t> perm;
+    weights.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(lookup));
+    perm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(lookup));
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(scales));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(out));
+    DataCopy(indices, perm[1152], Tile);
+    DataCopy(mapping, weights[2 * (1152 + Tile)], 65536);
+    const DataCopyParams read{R, 1, uint16_t(cols / 16 - 1), 0};
+    const DataCopyParams write{C, 4, 0, uint16_t(n / 16 - 4)};
+    const int nx = cols / C, ny = n / R;
+    for (int t = GetBlockIdx(); t < matrices * nx * ny; t += GetBlockNum()) {
+        const int row = t / nx % ny * R;
+        const int col = t % nx * C;
+        const int64_t matrix = int64_t(t / nx / ny) * n * cols;
+        DataCopy(data, src[matrix + row * cols + col], read);
+        PipeBarrier<PIPE_ALL>();
+        Cast(values, raw.Get<int16_t>(), RoundMode::CAST_NONE, Tile);
+        PipeBarrier<PIPE_V>();
+        Adds(values, values, 32768.f, Tile);
+        PipeBarrier<PIPE_V>();
+        Muls(values, values, 2.f, Tile);
+        PipeBarrier<PIPE_V>();
+        Cast(pos, values, RoundMode::CAST_RINT, Tile);
+        PipeBarrier<PIPE_V>();
+        Gather(data, mapping, offset.Get<uint32_t>(), 0u, Tile);
+        PipeBarrier<PIPE_V>();
+        auto result = tmp.Get<uint16_t>();
+        Gather(result, data, indices, 0u, Tile);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(dst[matrix + col * n + row], result, write);
+        PipeBarrier<PIPE_ALL>();
+    }
+}

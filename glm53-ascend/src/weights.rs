@@ -210,6 +210,7 @@ impl StagingSlot {
 impl Drop for StagingSlot {
     fn drop(&mut self) {
         let _ = unsafe { aclrtSetDevice(self.dev_buf.device_id) };
+        let _ = self.sync_if_needed();
         if !self.ev.is_null() {
             let _ = unsafe { aclrtDestroyEvent(self.ev) };
         }
@@ -296,12 +297,14 @@ fn format_cast_dev_ptr_to_nz(
 
 struct StagingUploader {
     slots: [StagingSlot; 2],
+    pack_table: Option<DeviceBuf>,
     cur: usize,
 }
 
 impl StagingUploader {
     fn new(device_id: i32, dev_bytes: usize, pin_bytes: usize) -> Result<Self> {
         Ok(Self {
+            pack_table: None,
             slots: [
                 StagingSlot::new(device_id, dev_bytes, pin_bytes)?,
                 StagingSlot::new(device_id, dev_bytes, pin_bytes)?,
@@ -808,6 +811,85 @@ fn load_mla_kv_b_absorbed(
     Ok((w_uk, w_uv))
 }
 
+#[path = "../../ascend_kernels/expert_loader.rs"]
+mod expert_loader;
+
+fn expert_table() -> Vec<u32> {
+    let mut lut = expert_loader::order();
+    expert_loader::push_pairs(
+        &mut lut,
+        (0u16..256).map(|b| {
+            let pair = b ^ 0x88;
+            (pair & 15) | ((pair >> 4) << 8)
+        }),
+    );
+    lut.extend((0..1024).map(|i| (i / 64 + i % 64 * 16) * 2));
+    // Signed int16 lookup after adding 32768. Keep half::f16 rounding
+    // and NaN handling identical for every possible BF16 input pattern.
+    expert_loader::push_pairs(
+        &mut lut,
+        (0..=u16::MAX).map(|i| f16::from_f32(bf16::from_bits(i ^ 0x8000).to_f32()).to_bits()),
+    );
+    assert_eq!(lut.len(), 1152 + 1024 + 32768);
+    lut
+}
+
+fn pack_int4_experts(
+    store: &SafeTensorsStore,
+    layer: usize,
+    start: usize,
+    count: usize,
+    cfg: &Glm53Config,
+    ctx: &DeviceCtx,
+    staging: &mut StagingUploader,
+) -> Result<W4A16GroupedExperts> {
+    let mut load = |names: &[&str], rows: usize, k: usize| {
+        let shape = expert_loader::Projection {
+            count,
+            n: names.len() * rows,
+            k,
+            scale_kernel: Some(ctx.custom_aiv.fn_expert_scales),
+        };
+        let weights = rows * (k / 2);
+        let scales = rows * (k / 128) * 2;
+        shape.load(staging, ctx, |i, packed, group_scales| {
+            for (j, &name) in names.iter().enumerate() {
+                let key = format!("model.layers.{layer}.mlp.experts.{}.{name}", start + i);
+                store.with_tensor(&format!("{key}.weight_packed"), |m, src| {
+                    anyhow::ensure!(
+                        m.dtype == "I32" && m.shape == [rows, k / 8] && src.len() == weights,
+                        "invalid packed expert weight {key}"
+                    );
+                    packed[j * weights..(j + 1) * weights].copy_from_slice(src);
+                    Ok(())
+                })?;
+                store.with_tensor(&format!("{key}.weight_scale"), |m, src| {
+                    anyhow::ensure!(
+                        m.dtype == "BF16" && m.shape == [rows, k / 128] && src.len() == scales,
+                        "invalid BF16 group scale {key}"
+                    );
+                    group_scales[j * scales..(j + 1) * scales].copy_from_slice(src);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    };
+    let h = cfg.hidden_size;
+    let i = cfg.moe_intermediate_size;
+    let (w13_packed, w13_scale) = load(&["gate_proj", "up_proj"], i, h)?;
+    let (w2_packed, w2_scale) = load(&["down_proj"], h, i).inspect_err(|_| {
+        // The first projection may still be queued on the same stream.
+        let _ = ctx.sync();
+    })?;
+    Ok(W4A16GroupedExperts {
+        w13_packed,
+        w13_scale,
+        w2_packed,
+        w2_scale,
+    })
+}
+
 /// Unpack one expert's `compressed-tensors` `weight_packed` (`I32 [N, K/8]`, unsigned 0..15 with -8 offset)
 /// AND transpose `[N, K] -> [K, N]` AND repack 8×INT4 LSB-first two's-complement directly into
 /// `dst_packed [K, dst_n_words]` at word column offset `dst_word_off` (`N/8` words wide)!
@@ -865,8 +947,7 @@ fn unpack_transpose_repack_expert(
     }
 }
 
-/// Load all 32 local EP8 routed experts for MoE layer `layer_idx` in parallel on 192 CPU cores
-/// into page-locked buffers and stream async H2D!
+/// Load a routed layer on this EP rank. Keep the host converter for other layouts.
 fn load_routed_experts_w4a16(
     store: &SafeTensorsStore,
     layer_idx: usize,
@@ -880,6 +961,14 @@ fn load_routed_experts_w4a16(
     let e_start = ep_rank * e_local;
     let h = cfg.hidden_size; // 6144
     let inter = cfg.moe_intermediate_size; // 2048
+    // The group-128 scale tiles cover 16 full groups. Preserve the
+    // general host path on other layouts.
+    if h == 6144 && inter == 2048 {
+        let scale = format!("model.layers.{layer_idx}.mlp.experts.{e_start}.gate_proj.weight_scale");
+        if store.with_tensor(&scale, |meta, _| Ok(meta.dtype == "BF16"))? {
+            return pack_int4_experts(store, layer_idx, e_start, e_local, cfg, ctx, st);
+        }
+    }
     let inter2 = 2 * inter; // 4096
     let g_h = h / 128; // 48
     let g_i = inter / 128; // 16

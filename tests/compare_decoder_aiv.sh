@@ -65,3 +65,5 @@ python3 -u "$here/compare_lm_head_aiv.py" "$shared" "$out/candidate" \
     --device "$device" --trials "$trials" | tee "$out/lm_head.csv"
 python3 -u "$here/compare_recv_metadata_aiv.py" "$out/candidate" \
     --device "$device" --trials "$trials" | tee "$out/recv_metadata.csv"
+python3 -u "$here/compare_expert_pack_aiv.py" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/expert_pack.csv"

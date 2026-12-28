@@ -1824,3 +1824,11 @@ extern "C" __global__ __aicore__ void dsv41_recv_metadata(
         PipeBarrier<PIPE_ALL>();
     }
 }
+
+#include "../../ascend_kernels/expert_pack.h"
+
+extern "C" __global__ __aicore__ void dsv41_expert_pack(
+    GM_ADDR w, GM_ADDR exp, GM_ADDR table, GM_ADDR out, GM_ADDR sc, int64_t batch, int64_t n, int64_t k) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_int4::repack<true>(w, exp, table, out, sc, batch, n, k);
+}

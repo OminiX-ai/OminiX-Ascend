@@ -34,6 +34,8 @@ On B2, all 16 measured AllToAllV prefill shapes improved, with 16,677,120 exact 
 
 Eight B2 DeepSeek HTTP processes completed 1,232 requests. TP8 shared single-client throughput rose 8.37% and DP2 shared concurrency 64 rose 10.30%. TP8 shared concurrency 32 fell 3.89%. All 48 deterministic chat checks matched. A separate GLM-5.4 text pilot passed all 26 helper, eight attention and six prompt checks. Both graph trials on each prompt generated the same tokens as eager execution.
 
+On B2, device-side expert conversion for DeepSeek, DSpark and GLM matched 692,104,200,192 bytes of packed matrices and scales across all 119 routed layers. Every measured layer improved. Median CPU-to-device speedups were 9.99× on DeepSeek and 4.87× on the quantized GLM fixture.
+
 ## 4. Architecture target
 
 ```text
@@ -92,7 +94,7 @@ Eight B2 DeepSeek HTTP processes completed 1,232 requests. TP8 shared single-cli
    - [x] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
    - [x] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
    - [ ] Profile H3 output preparation, decode and file writing on B2.
-   - [ ] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
+   - [x] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
    - [ ] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
    - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
    - [ ] Check GLM-5.4 speculative decoding and text across the 128 and 2,048-token boundaries in the isolated pilot.
@@ -195,6 +197,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Keep first-token latency and both orderings beside each aggregate HTTP rate. Exclude DP2 shared concurrency eight from paired conclusions because prefix hits differ.
 - 2026-12-27. Use an experimental, quantized text copy to evaluate GLM-5.4. Its FP8 weights exceed the total HBM on one eight-card host. The original checkpoint and the deployed services stay unchanged.
 
+- 2026-12-27. Use 64 MiB staging batches and double-buffered vector tiles after checking 20 cached input configurations and 168 kernel configurations. Use the original host loader for alternate shapes. Compare all four output tensors on every rank before accepting conversion times.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -226,6 +230,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `mistral5-ascend/src/{model.rs,cann/mod.rs}`, `mistral5-ascend/kernels/mistral5_aiv_kernels.cpp` and `tests/compare_mistral_cache_aiv.py` cover single-token attention. Timings are in `docs/benchmarks/910b/910b2/mistral_cache.csv`.
 - `ascend_kernels/{lm_head.h,logits.rs}`, the two decoder engines and `deepseek-v41-ascend/src/dspark.rs` implement BF16 winner selection and compact collectives. See `tests/compare_{lm_head,markov,recv_metadata}_aiv.py` and `docs/benchmarks/910b/910b2/{deepseek_exchange,deepseek_threshold,deepseek_markov,head_check,head_replay}.csv`.
 - `docs/benchmarks/910b/910b2/http-and-glm54.md` covers the eight fresh server runs, chat checks and the initial GLM-5.4 loop pilot.
+- `ascend_kernels/expert_{loader.rs,pack.h}`, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/expert_weights.md` cover group-32 MXFP4 and group-128 INT4 conversion.
 
 ## 11. Session boot checklist
 

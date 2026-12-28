@@ -750,6 +750,7 @@ impl StagingSlot {
 impl Drop for StagingSlot {
     fn drop(&mut self) {
         let _ = unsafe { aclrtSetDevice(self.dev_buf.device_id) };
+        let _ = self.sync_if_needed();
         if !self.ev.is_null() {
             let _ = unsafe { aclrtDestroyEvent(self.ev) };
         }
@@ -844,6 +845,7 @@ fn format_cast_dev_ptr_to_nz(
 /// with ZERO heap `Vec` alloc/free storms and ZERO synchronous PCIe stalls!
 struct StagingUploader {
     slots: [StagingSlot; 2],
+    pack_table: Option<DeviceBuf>,
     cur: usize,
     prof_sync: f64,
     prof_fill: f64,
@@ -854,6 +856,7 @@ struct StagingUploader {
 impl StagingUploader {
     fn new(device_id: i32, slot0_dev_bytes: usize, slot1_dev_bytes: usize, pin_bytes: usize) -> Result<Self> {
         Ok(Self {
+            pack_table: None,
             slots: [
                 StagingSlot::new(device_id, slot0_dev_bytes, pin_bytes)?,
                 StagingSlot::new(device_id, slot1_dev_bytes, pin_bytes)?,
@@ -1634,6 +1637,103 @@ fn load_w4a8_routed_experts(
     })
 }
 
+#[path = "../../ascend_kernels/expert_loader.rs"]
+mod expert_loader;
+
+fn expert_table() -> Vec<u32> {
+    let mut lut = expert_loader::order();
+    // Four base-64 counters per FP32 value. These sums are exact for
+    // all 16 bytes of a group. Bin zero has no effect on the error.
+    for half in 0..2 {
+        for byte in 0..256 {
+            let mut count = 0u32;
+            for mag in [byte & 7, byte >> 4 & 7] {
+                if mag > 0 && (mag - 1) / 4 == half {
+                    count += 1 << (6 * ((mag - 1) % 4));
+                }
+            }
+            lut.push((count as f32).to_bits());
+        }
+    }
+    let t = mxfp4_to_int4_tables();
+    lut.extend(t.err2_mag.iter().flatten().map(|x| x.to_bits()));
+    // Compact four exponent bytes per input row, then transpose [64,4].
+    lut.extend((0..256).map(|b| (b / 4 * 32 + b % 4) * 2));
+    lut.extend((0..256).map(|b| (b / 64 + b % 64 * 4) * 2));
+    for map in &t.q_nib {
+        expert_loader::push_pairs(
+            &mut lut,
+            (0..256).map(|b| u16::from(map[b & 15]) | (u16::from(map[b >> 4]) << 8)),
+        );
+    }
+    for &step in &t.cands {
+        expert_loader::push_pairs(
+            &mut lut,
+            e8m0_lut()
+                .iter()
+                .map(|&s| bf16::from_f32(s * step).to_bits()),
+        );
+    }
+    assert_eq!(lut.len(), 4160);
+    lut
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_mx_experts(
+    store: &SafeTensorsStore,
+    prefix: &str,
+    e_start: usize,
+    count: usize,
+    hidden: usize,
+    inter: usize,
+    ctx: &DeviceCtx,
+    staging: &mut StagingUploader,
+) -> Result<W4A16GroupExperts> {
+    let mut load = |names: &[&str], rows: usize, k: usize| {
+        let shape = expert_loader::Projection {
+            count,
+            n: names.len() * rows,
+            k,
+            scale_kernel: None,
+        };
+        let weights = rows * (k / 2);
+        let scales = rows * (k / 32);
+        shape.load(staging, ctx, |i, values, exponents| {
+            for (j, &name) in names.iter().enumerate() {
+                let key = format!("{prefix}.ffn.experts.{}.{name}", e_start + i);
+                store.with_tensor(&format!("{key}.weight"), |m, src| {
+                    anyhow::ensure!(
+                        m.dtype == "I8" && m.shape == [rows, k / 2] && src.len() == weights,
+                        "invalid MXFP4 weight {key}"
+                    );
+                    values[j * weights..(j + 1) * weights].copy_from_slice(src);
+                    Ok(())
+                })?;
+                store.with_tensor(&format!("{key}.scale"), |m, src| {
+                    anyhow::ensure!(
+                        m.shape == [rows, k / 32] && src.len() == scales,
+                        "invalid E8M0 scale {key}"
+                    );
+                    exponents[j * scales..(j + 1) * scales].copy_from_slice(src);
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    };
+    let (w13_packed, w13_scale) = load(&["w1", "w3"], inter, hidden)?;
+    let (w2_packed, w2_scale) = load(&["w2"], hidden, inter).inspect_err(|_| {
+        // The first projection may still be queued on the same stream.
+        let _ = ctx.sync();
+    })?;
+    Ok(W4A16GroupExperts {
+        w13_packed,
+        w13_scale,
+        w2_packed,
+        w2_scale,
+    })
+}
+
 /// Load `n_local` native `1214` MXFP4 (`E2M1` + `F8_E8M0` group-32) routed experts for one layer onto one NPU,
 /// repacking in parallel on CPU directly into pinned MSE-optimal Group-32 `INT4Pack` (`I32` ND) + `BF16` scales
 /// for `aclnnGroupedMatmulV5` (zero `FormatCast`, 100% async ping-pong DMA!).
@@ -1938,7 +2038,7 @@ fn load_dspark(
     vocab_len: usize,
     ctx: &mut DeviceCtx,
     staging: &mut StagingUploader,
-    routed_scratches: &mut [RoutedHostScratch; 2],
+    routed_scratches: &mut [RoutedHostScratch],
 ) -> Result<DsparkWeights> {
     let tc = &cfg.text_config;
     let embed = if store.contains("mtp.0.embed.weight") {
@@ -2142,9 +2242,13 @@ fn load_dspark(
         // DSpark routed experts (16 local experts):
         // - Native `1214` (`I8` MXFP4 + `.scale`): keep compact Group-32 W4A16 (`aclnnGroupedMatmulV5`), saving 2.27 GiB/card HBM!
         // - `1017-w4a8` (`BF16`): BF16 NZ via ping-pong `routed_scratches` PinnedBuf.
-        let scratch = &mut routed_scratches[stage & 1];
         let is_mxfp4_dspark = store.contains(&format!("{p}.ffn.experts.{e_start}.w1.scale"));
-        let routed_experts = if is_mxfp4_dspark {
+        let routed_experts = if is_mxfp4_dspark && routed_scratches.is_empty() {
+            DsparkRoutedExperts::W4A16Group32(pack_mx_experts(
+                store, &p, e_start, n_local_experts, tc.hidden_size,
+                tc.moe_intermediate_size, ctx, staging,
+            )?)
+        } else if is_mxfp4_dspark {
             DsparkRoutedExperts::W4A16Group32(load_w4a16_g32_routed_experts(
                 store,
                 shards,
@@ -2154,9 +2258,10 @@ fn load_dspark(
                 tc.hidden_size,
                 tc.moe_intermediate_size,
                 ctx,
-                scratch,
+                &mut routed_scratches[stage & 1],
             )?)
         } else {
+            let scratch = routed_scratches.get_mut(stage & 1).context("missing DSpark host buffers")?;
             scratch.sync_if_needed()?;
             {
                 use rayon::prelude::*;
@@ -2385,24 +2490,27 @@ pub fn load_rank_weights(
     // Detect routed expert checkpoint format: `1017-w4a8` (`weight_scale`) vs native `1214` (`scale` MXFP4)
     let is_w4a16_routed = !store.contains(&format!("layers.0.ffn.experts.{e_start}.w1.weight_scale"));
 
-    // Ping-pong all-pinned routed host scratches shared across BOTH 40L routed + 3L DSpark BF16!
+    // The tiled packer uses the existing dense loader slots. Only the
+    // host converters need separate page-locked buffers for entire layers.
     let shards_snap = store.snapshot_shards();
-    let (min_w13_bytes, min_w2_bytes) = if load_mtp && !is_w4a16_routed {
-        let ds_local = tc.dspark_n_routed_experts / dspark_ep_size;
-        (
-            ds_local * tc.hidden_size * (2 * tc.moe_intermediate_size) * 2,
-            ds_local * tc.moe_intermediate_size * tc.hidden_size * 2,
-        )
-    } else {
-        (0, 0)
-    };
+    let ds_local = tc.dspark_n_routed_experts / dspark_ep_size;
+    let ds_start = dspark_ep_rank * ds_local;
+    let host_draft = load_mtp && (0..tc.num_nextn_predict_layers).any(|stage| {
+        !store.contains(&format!("mtp.{stage}.ffn.experts.{ds_start}.w1.scale"))
+    });
     let t_rs = std::time::Instant::now();
-    let mut routed_scratches = [
-        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes, is_w4a16_routed)?,
-        RoutedHostScratch::new(ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size, min_w13_bytes, min_w2_bytes, is_w4a16_routed)?,
-    ];
+    let mut routed_scratches = Vec::new();
+    if !is_w4a16_routed || host_draft || tc.hidden_size != 5120 || tc.moe_intermediate_size != 2304 {
+        let bytes = if host_draft { ds_local * tc.hidden_size * tc.moe_intermediate_size * 2 } else { 0 };
+        for _ in 0..2 {
+            routed_scratches.push(RoutedHostScratch::new(
+                ctx.device_id, n_local_experts, tc.hidden_size, tc.moe_intermediate_size,
+                2 * bytes, bytes, is_w4a16_routed,
+            )?);
+        }
+    }
     if prof {
-        eprintln!("[LOAD-PROF r0] 2x RoutedHostScratch::new: {:.2}s", t_rs.elapsed().as_secs_f64());
+        eprintln!("[LOAD-PROF r0] Routed host setup: {:.2}s", t_rs.elapsed().as_secs_f64());
     }
 
     let mut t_non_routed = 0.0f64;
@@ -2595,7 +2703,15 @@ pub fn load_rank_weights(
         let shared_experts = load_w8a8_shared_experts(store, &format!("{p}.ffn.shared_experts"), ctx, &mut staging)?;
         t_non_routed += t_l0.elapsed().as_secs_f64();
         let t_r0 = std::time::Instant::now();
-        let routed_experts = if is_w4a16_routed {
+        let routed_experts = if routed_scratches.is_empty() {
+            RoutedExpertsWeights::W4A16Group32(
+                pack_mx_experts(
+                    store, &p, e_start, n_local_experts, tc.hidden_size,
+                    tc.moe_intermediate_size, ctx, &mut staging,
+                )
+                .with_context(|| format!("rank {global_rank} layer {i} MXFP4 AIV packing"))?,
+            )
+        } else if is_w4a16_routed {
             RoutedExpertsWeights::W4A16Group32(
                 load_w4a16_g32_routed_experts(
                     store,
