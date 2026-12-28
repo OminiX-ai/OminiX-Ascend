@@ -1,0 +1,15 @@
+run,q,region,rows,changed_rows,changed_greedy,values,changed_values,peak
+probe42,1,dense,65,0,0,10067200,0,0.0
+probe42,1,sparse,67,0,0,10376960,0,0.0
+probe42,2,dense,128,0,0,19824640,0,0.0
+probe42,2,mixed,2,2,1,309760,301213,1.125
+probe42,2,sparse,134,0,0,20753920,0,0.0
+probe42,3,dense,189,0,0,29272320,0,0.0
+probe42,3,mixed,6,6,2,929280,895108,1.125
+probe42,3,sparse,201,0,0,31130880,0,0.0
+probe42,4,dense,248,0,0,38410240,0,0.0
+probe42,4,mixed,12,12,3,1858560,1790802,2.0
+probe42,4,sparse,268,0,0,41507840,0,0.0
+probe42,5,dense,305,85,0,47238400,12757981,2.78125
+probe42,5,mixed,20,20,3,3097600,2984980,1.9375
+probe42,5,sparse,335,334,8,51884800,49732422,2.1875

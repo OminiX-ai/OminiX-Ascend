@@ -48,6 +48,8 @@ DeepSeek and GLM now stream compatible FP8 weights to the AIV for row quantizati
 
 The EP8 decoder counts real rows in each sequence-parallel slice and keeps fixed-size collectives. On 910B2 the two DeepSeek runs compared 9,246 complete logit rows. In the reverse-order run the padded cases had a median paired ratio of 1.041× on TP8 and 1.093× on DP2. Full DP2 cases cost about 1% more.
 
+The GLM-5.4 pilot matched greedy generation in all 60 boundary runs with up to three drafts after splitting at 2,048 tokens. At width five the teacher-forced experiment found 419 divergent rows even outside the transition.
+
 ## 4. Architecture target
 
 ```text
@@ -115,12 +117,13 @@ The EP8 decoder counts real rows in each sequence-parallel slice and keeps fixed
    - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
    - [x] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
    - [x] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
-   - [ ] Localize GLM-5.4 speculative differences at the sparse boundary.
+   - [x] Localize GLM-5.4 speculative differences at the sparse boundary.
    - [ ] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
    - [ ] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
    - [ ] Verify engine loading and greedy outputs after combining W8A8, BF16 and embedding changes.
    - [ ] Check the two-batch graph path with counted packets and an idle replica.
    - [ ] Repeat the HTTP comparison with per-request stream digests.
+   - [ ] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -233,6 +236,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. The W4A16 short expansion ignores out-of-range IDs for padding. The original packet path remains on known full slices. All 238 packet tests and 1,195,322,880 model scores matched. The test with both capture orders includes eleven empty-replica cases. All 65 combined DeepSeek library tests passed on aarch64.
 
+- 2026-12-27. Keep one attention mode per GLM-5.4 verification group in the pilot. The comparison covered 306,662,400 logits and 200 generation runs, including direct controls. Continue to default to greedy and cap the optional draft length at three.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -271,6 +276,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/expert_loader.rs`, GLM kernel wrappers, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/{expert_weights,glm54-draft}.md` cover GLM expert scale handling and text validation.
 - `ascend_kernels/fp8_{weights.h,loader.rs}`, both FP8 loader integrations, `tests/compare_fp8_aiv.py` and `docs/benchmarks/910b/910b2/fp8_projections.md` cover FP8 conversion.
 - `ascend_kernels/router_topk.h`, DeepSeek graph buffers, `tests/compare_live_aiv.py` and `docs/benchmarks/910b/910b2/live_padding.md` cover active packet counts.
+- `docs/benchmarks/910b/910b2/glm54-draft.md` links the teacher-forced probe, per-region totals and matched-length comparison on both expert scale types.
 
 ## 11. Session boot checklist
 
