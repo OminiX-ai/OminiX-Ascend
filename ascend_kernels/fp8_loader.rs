@@ -1,0 +1,276 @@
+//! Upload block-scaled FP8 rows, apply the decoder's per-output INT8 rule
+//! and pack the transpose directly into the CANN INT8 matrix layout.
+use super::{
+    check_acl, check_aclnn, fp8_e4m3_lut, DType, DeviceBuf, DeviceCtx, SafeTensorsStore,
+    StagingUploader, Tensor, W8A8Linear,
+};
+use crate::cann::ffi::{
+    aclnnNpuFormatCastCalculateSizeAndFormat, aclrtLaunchKernelWithHostArgs, AclrtFuncHandle,
+    ACL_FORMAT_FRACTAL_NZ,
+};
+use anyhow::{ensure, Result};
+use rayon::prelude::*;
+use std::{ffi::c_void, ptr};
+
+pub(super) struct Slice<'a> {
+    pub prefixes: &'a [&'a str],
+    pub n_start: usize,
+    pub n: usize,
+    pub k_start: usize,
+    pub k: usize,
+}
+
+fn supported(n: usize, k: usize) -> bool {
+    n > 0 && n <= 65536 && n % 32 == 0 && k > 0 && k <= 6144 && k % 128 == 0
+}
+
+// Build the view from CANN's actual descriptor instead of assuming a
+// layout for a different accelerator or generation of the toolkit.
+fn output(ctx: &DeviceCtx, n: usize, k: usize) -> Result<Option<Tensor>> {
+    let mut w = Tensor::empty(ctx.device_id, &[k as i64, n as i64], DType::I8)?;
+    let mut ptr = ptr::null_mut();
+    let mut len = 0;
+    let mut format = ACL_FORMAT_FRACTAL_NZ;
+    {
+        let desc = w.to_acl()?;
+        check_aclnn(
+            unsafe {
+                aclnnNpuFormatCastCalculateSizeAndFormat(
+                    desc.0,
+                    ACL_FORMAT_FRACTAL_NZ,
+                    DType::I8.to_acl(),
+                    &mut ptr,
+                    &mut len,
+                    &mut format,
+                )
+            },
+            "FP8 target format",
+        )?;
+    }
+    ensure!(!ptr.is_null(), "missing FP8 target layout");
+    let shape = unsafe {
+        let v = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        libc::free(ptr.cast());
+        v
+    };
+    if format != ACL_FORMAT_FRACTAL_NZ || shape != [(n / 32) as i64, (k / 16) as i64, 16, 32] {
+        return Ok(None);
+    }
+    w.storage_shape = shape;
+    w.format = format;
+    Ok(Some(w))
+}
+
+fn launch<const N: usize>(ctx: &DeviceCtx, f: AclrtFuncHandle, mut args: [u64; N]) -> Result<()> {
+    check_acl(
+        unsafe {
+            aclrtLaunchKernelWithHostArgs(
+                f,
+                48,
+                ctx.stream,
+                ptr::null_mut(),
+                args.as_mut_ptr().cast::<c_void>(),
+                std::mem::size_of_val(&args),
+                ptr::null_mut(),
+                0,
+            )
+        },
+        "aclrtLaunchKernelWithHostArgs(FP8 weight)",
+    )
+}
+
+fn table(ctx: &DeviceCtx) -> Result<DeviceBuf> {
+    let data = fp8_e4m3_lut();
+    let buf = DeviceBuf::alloc(ctx.device_id, std::mem::size_of_val(data))?;
+    buf.copy_from_host(data)?;
+    Ok(buf)
+}
+
+impl Slice<'_> {
+    pub fn try_load(
+        &self,
+        store: &SafeTensorsStore,
+        ctx: &DeviceCtx,
+        st: &mut StagingUploader,
+        e8m0: Option<&[f32; 256]>,
+    ) -> Result<Option<W8A8Linear>> {
+        let Self {
+            prefixes,
+            n_start,
+            n,
+            k_start,
+            k,
+        } = *self;
+        if prefixes.is_empty() || prefixes.len() > 2 || !supported(n, k) {
+            return Ok(None);
+        }
+        let (group, suffix, dtype) = if e8m0.is_some() {
+            (32, "scale", "F8_E8M0")
+        } else {
+            (128, "weight_scale", "F32")
+        };
+        if k_start % group != 0 {
+            return Ok(None);
+        }
+        let offset = n_start % group;
+        let rows = (n + offset).div_ceil(group);
+        let cols = k / group;
+        let pitch = cols.next_multiple_of(8);
+        let count = prefixes.len();
+        let m = n * count;
+        let bytes = m * k;
+        let step = rows * pitch * 4;
+        let len = bytes + step * count;
+        // Projection sizes in the native checkpoints fit the same two
+        // bounded slots as the INT4 projections.
+        if len > 128 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let slot = &mut st.slots[st.cur];
+        slot.sync_if_needed()?;
+        slot.ensure_pin(len)?;
+        slot.ensure_dev(len)?;
+        let input = &mut slot.pin_buf.as_mut_slice()[..len];
+        let (weights, scales) = input.split_at_mut(bytes);
+        for (i, prefix) in prefixes.iter().enumerate() {
+            let w = format!("{prefix}.weight");
+            let s = format!("{prefix}.{suffix}");
+            if !store.contains(&s) {
+                return Ok(None);
+            }
+            let Some((nr, nc)) = store.with_tensor(&w, |meta, x| {
+                if meta.dtype != "F8_E4M3" || meta.shape.len() != 2 {
+                    return Ok(None);
+                }
+                let (nr, nc) = (meta.shape[0], meta.shape[1]);
+                ensure!(
+                    n_start <= nr
+                        && n <= nr - n_start
+                        && k_start <= nc
+                        && k <= nc - k_start
+                        && nr.checked_mul(nc) == Some(x.len()),
+                    "invalid FP8 slice {w}"
+                );
+                let dst = &mut weights[i * n * k..(i + 1) * n * k];
+                if nc == k {
+                    dst.copy_from_slice(&x[n_start * k..(n_start + n) * k]);
+                } else {
+                    dst.par_chunks_exact_mut(k)
+                        .enumerate()
+                        .for_each(|(j, row)| {
+                            let start = (j + n_start) * nc + k_start;
+                            row.copy_from_slice(&x[start..start + k]);
+                        });
+                }
+                Ok(Some((nr, nc)))
+            })?
+            else {
+                return Ok(None);
+            };
+            let dst = &mut scales[i * step..(i + 1) * step];
+            dst.fill(0);
+            if !store.with_tensor(&s, |meta, x| {
+                if meta.dtype != dtype || meta.shape != [nr.div_ceil(group), nc.div_ceil(group)] {
+                    return Ok(false);
+                }
+                let span = meta.shape[1];
+                let unit = if e8m0.is_some() { 1 } else { 4 };
+                ensure!(
+                    meta.shape[0]
+                        .checked_mul(span)
+                        .and_then(|v| v.checked_mul(unit))
+                        == Some(x.len()),
+                    "invalid scales {s}"
+                );
+                for r in 0..rows {
+                    let at = (r + n_start / group) * span + k_start / group;
+                    for c in 0..cols {
+                        let value = match e8m0 {
+                            Some(lut) => lut[x[at + c] as usize],
+                            None => f32::from_le_bytes(
+                                x[4 * (at + c)..4 * (at + c + 1)].try_into().unwrap(),
+                            ),
+                        };
+                        // Leave unusual scales and subnormal arithmetic to the host.
+                        if value != 0.0 && !(1e-25..=1e25).contains(&value) {
+                            return Ok(false);
+                        }
+                        let d = 4 * (r * pitch + c);
+                        dst[d..d + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                Ok(true)
+            })? {
+                return Ok(None);
+            }
+        }
+        let Some(weight_nz) = output(ctx, m, k)? else {
+            return Ok(None);
+        };
+        let weight_scale = Tensor::empty(ctx.device_id, &[m as i64], DType::F32)?;
+        if st.fp8_table.is_none() {
+            st.fp8_table = Some(table(ctx)?);
+        }
+        let lut = st.fp8_table.as_ref().unwrap().ptr as u64;
+        let dev = slot.dev_buf.ptr as u64;
+        let queued = (|| -> Result<()> {
+            slot.dev_buf
+                .copy_from_host_async(&slot.pin_buf.as_mut_slice()[..len], ctx.stream)?;
+            for i in 0..count {
+                let start = dev + (i * n * k) as u64;
+                let mul = dev + (bytes + i * step) as u64;
+                let sc = weight_scale.buf.ptr as u64 + (4 * i * n) as u64;
+                launch(
+                    ctx,
+                    ctx.custom_aiv.fn_fp8_to_i8,
+                    [
+                        start,
+                        mul,
+                        lut,
+                        sc,
+                        n as u64,
+                        k as u64,
+                        group as u64,
+                        offset as u64,
+                    ],
+                )?;
+            }
+            launch(
+                ctx,
+                ctx.custom_aiv.fn_fp8_pack_nz,
+                [dev, weight_nz.buf.ptr as u64, m as u64, k as u64],
+            )?;
+            slot.mark_in_flight(ctx)
+        })();
+        if let Err(error) = queued {
+            ctx.sync()?;
+            return Err(error);
+        }
+        st.cur ^= 1;
+        Ok(Some(W8A8Linear {
+            weight_nz,
+            weight_scale,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn weight_tile_limits() {
+        for (n, k) in [(32, 128), (576, 6144), (5120, 2304), (2048, 6144)] {
+            assert!(supported(n, k));
+        }
+        for (n, k) in [
+            (0, 128),
+            (32, 0),
+            (63, 128),
+            (96, 641),
+            (32, 6272),
+            (65568, 128),
+        ] {
+            assert!(!supported(n, k));
+        }
+    }
+}

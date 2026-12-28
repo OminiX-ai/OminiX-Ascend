@@ -44,6 +44,8 @@ A corrected GLM text fixture matched 91,165,096 bytes in four TP8 processes at a
 
 On B2, GLM expert scales now follow their stored dtype. Both inputs matched the CPU unpacker for every expert layer and MTP. Three drafts improved GLM-5.4 warm decode by 69% in a five-prompt BF16-scale test. The FP16 test exposed two mismatches at the same position. Keep strict greedy as the default for the standalone text pilot.
 
+DeepSeek and GLM now stream compatible FP8 weights to the AIV for row quantization and NZ packing. TP8 and TP4 matched 94,560,104,448 bytes against the CPU paths on eight 910B2s. The median ratio for individual conversions was 1.70× to 2.67×.
+
 ## 4. Architecture target
 
 ```text
@@ -107,13 +109,14 @@ On B2, GLM expert scales now follow their stored dtype. Both inputs matched the 
    - [x] Test GLM-5.4 loop components in an isolated text-only pilot.
    - [x] Check GLM-5.4 speculative decoding and text across the 128 and 2,048-token boundaries in the isolated pilot.
    - [x] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
-   - [ ] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
+   - [x] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
    - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
    - [x] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
    - [x] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
    - [ ] Localize GLM-5.4 speculative differences at the sparse boundary.
    - [ ] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
    - [ ] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
+   - [ ] Verify engine loading and greedy outputs after combining W8A8, BF16 and embedding changes.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -222,6 +225,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. The 40 scale tile checks passed. The FP16 and BF16 checks each matched 378,695,319,552 bytes across 76 layers. Median CPU to AIV ratios were 4.64× and 4.54×.
 - 2026-12-27. Ran the GLM-5.4 command line on three chat questions. The BF16-scale sweep ran five greedy references and 100 graph generations. Three drafts matched 20/20 on BF16 scales and 24/26 on FP16 scales.
 
+- 2026-12-27. The 748-case FP8 sweep selected a 16-bit intermediate and padded 1,024-byte transpose. The two model ELFs passed 340 independent checks. The four real-tensor comparisons matched all 1,292 projections and their scales. Some small index projections had higher device overhead.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -258,6 +263,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py` and `docs/benchmarks/910b/910b2/router.md` cover the shortened final merge and width tests.
 - `docs/benchmarks/910b/910b2/glm-engine.md` links the corrected fixture, per-process checks and 64 generation trials.
 - `ascend_kernels/expert_loader.rs`, GLM kernel wrappers, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/{expert_weights,glm54-draft}.md` cover GLM expert scale handling and text validation.
+- `ascend_kernels/fp8_{weights.h,loader.rs}`, both FP8 loader integrations, `tests/compare_fp8_aiv.py` and `docs/benchmarks/910b/910b2/fp8_projections.md` cover FP8 conversion.
 
 ## 11. Session boot checklist
 

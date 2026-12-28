@@ -846,6 +846,7 @@ fn format_cast_dev_ptr_to_nz(
 struct StagingUploader {
     slots: [StagingSlot; 2],
     pack_table: Option<DeviceBuf>,
+    fp8_table: Option<DeviceBuf>,
     cur: usize,
     prof_sync: f64,
     prof_fill: f64,
@@ -857,6 +858,7 @@ impl StagingUploader {
     fn new(device_id: i32, slot0_dev_bytes: usize, slot1_dev_bytes: usize, pin_bytes: usize) -> Result<Self> {
         Ok(Self {
             pack_table: None,
+            fp8_table: None,
             slots: [
                 StagingSlot::new(device_id, slot0_dev_bytes, pin_bytes)?,
                 StagingSlot::new(device_id, slot1_dev_bytes, pin_bytes)?,
@@ -1189,6 +1191,10 @@ fn load_w8a8_linear(
     })?;
 
     if is_fp8 {
+        let slice = fp8_loader::Slice { prefixes: &[prefix], n_start: r0, n: rn, k_start: 0, k: k_full };
+        if let Some(linear) = slice.try_load(store, ctx, staging, Some(e8m0_lut()))? {
+            return Ok(linear);
+        }
         let fp8_s_name = format!("{prefix}.scale");
         let (q_i8, q_sc) = store.with_tensor(&w_name, |_wm, w_bytes| {
             store.with_tensor(&fp8_s_name, |sm, s_bytes| {
@@ -1262,7 +1268,18 @@ fn load_w8a8_shared_experts(
         Ok((meta.shape[1], meta.shape[0], meta.dtype == "F8_E4M3"))
     })?;
     let n_full = n_half * 2;
-    let (w13_nz, w13_scale) = if is_fp8 {
+    let w13_device = if is_fp8 {
+        let slice = fp8_loader::Slice {
+            prefixes: &[&format!("{prefix}.w1"), &format!("{prefix}.w3")],
+            n_start: 0, n: n_half, k_start: 0, k,
+        };
+        slice.try_load(store, ctx, staging, Some(e8m0_lut()))?
+    } else {
+        None
+    };
+    let (w13_nz, w13_scale) = if let Some(linear) = w13_device {
+        (linear.weight_nz, linear.weight_scale)
+    } else if is_fp8 {
         let (q1, s1) = store.with_tensor(&format!("{prefix}.w1.weight"), |_wm, wb| {
             store.with_tensor(&format!("{prefix}.w1.scale"), |sm, sb| {
                 Ok(dequant_fp8_e8m0_to_w8a8(wb, sb, k, sm.shape[1], n_half / sm.shape[0], k / sm.shape[1], 0, n_half))
@@ -1636,6 +1653,9 @@ fn load_w4a8_routed_experts(
         w2_scale_bias,
     })
 }
+
+#[path = "../../ascend_kernels/fp8_loader.rs"]
+mod fp8_loader;
 
 #[path = "../../ascend_kernels/expert_loader.rs"]
 mod expert_loader;

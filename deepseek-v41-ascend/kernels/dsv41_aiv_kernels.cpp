@@ -1826,9 +1826,22 @@ extern "C" __global__ __aicore__ void dsv41_recv_metadata(
 }
 
 #include "../../ascend_kernels/expert_pack.h"
+#include "../../ascend_kernels/fp8_weights.h"
 
 extern "C" __global__ __aicore__ void dsv41_expert_pack(
     GM_ADDR w, GM_ADDR exp, GM_ADDR table, GM_ADDR out, GM_ADDR sc, int64_t batch, int64_t n, int64_t k) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix_int4::repack<true>(w, exp, table, out, sc, batch, n, k);
+}
+
+extern "C" __global__ __aicore__ void fp8_to_i8(
+    GM_ADDR data, GM_ADDR scales, GM_ADDR lookup, GM_ADDR dest_scales, int64_t rows, int64_t cols,
+    int64_t group, int64_t first) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_fp8::quantize(data, scales, lookup, dest_scales, rows, cols, group, first);
+}
+extern "C" __global__ __aicore__ void fp8_pack_nz(
+    GM_ADDR src, GM_ADDR dst, int64_t rows, int64_t cols) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_fp8::pack_bytes<1024, true>(src, dst, rows, cols);
 }

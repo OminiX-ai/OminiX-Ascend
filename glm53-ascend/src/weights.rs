@@ -298,6 +298,7 @@ fn format_cast_dev_ptr_to_nz(
 struct StagingUploader {
     slots: [StagingSlot; 2],
     pack_table: Option<DeviceBuf>,
+    fp8_table: Option<DeviceBuf>,
     cur: usize,
 }
 
@@ -305,6 +306,7 @@ impl StagingUploader {
     fn new(device_id: i32, dev_bytes: usize, pin_bytes: usize) -> Result<Self> {
         Ok(Self {
             pack_table: None,
+            fp8_table: None,
             slots: [
                 StagingSlot::new(device_id, dev_bytes, pin_bytes)?,
                 StagingSlot::new(device_id, dev_bytes, pin_bytes)?,
@@ -654,6 +656,13 @@ fn load_w8a8_linear_slice(
     ctx: &mut DeviceCtx,
     st: &mut StagingUploader,
 ) -> Result<W8A8Linear> {
+    let slice = fp8_loader::Slice {
+        prefixes: &[prefix],
+        n_start, n: n_len, k_start, k: k_len,
+    };
+    if let Some(linear) = slice.try_load(store, ctx, st, None)? {
+        return Ok(linear);
+    }
     let (q_nk, sc_n) = dequant_fp8_slice_to_i8_per_channel(store, prefix, n_start, n_len, k_start, k_len)
         .with_context(|| format!("dequant_fp8({prefix})"))?;
     let weight_nz = st.upload_to_nz_via_pinned::<i8, _>(
@@ -685,6 +694,13 @@ fn load_w8a8_fused_gu(
     ctx: &mut DeviceCtx,
     st: &mut StagingUploader,
 ) -> Result<W8A8Linear> {
+    let slice = fp8_loader::Slice {
+        prefixes: &[gate_prefix, up_prefix],
+        n_start, n: n_len, k_start: 0, k: k_len,
+    };
+    if let Some(linear) = slice.try_load(store, ctx, st, None)? {
+        return Ok(linear);
+    }
     let (qg, scg) = dequant_fp8_slice_to_i8_per_channel(store, gate_prefix, n_start, n_len, 0, k_len)?;
     let (qu, scu) = dequant_fp8_slice_to_i8_per_channel(store, up_prefix, n_start, n_len, 0, k_len)?;
     let n2 = 2 * n_len;
@@ -810,6 +826,9 @@ fn load_mla_kv_b_absorbed(
     )?;
     Ok((w_uk, w_uv))
 }
+
+#[path = "../../ascend_kernels/fp8_loader.rs"]
+mod fp8_loader;
 
 #[path = "../../ascend_kernels/expert_loader.rs"]
 mod expert_loader;
