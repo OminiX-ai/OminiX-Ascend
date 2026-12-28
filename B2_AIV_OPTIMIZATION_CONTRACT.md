@@ -66,6 +66,8 @@ The C1/C2 fused decode write agreed on all 100 cache checks. Median graph speedu
 
 The GLM-5.4 text experiment retained all first-pass entries and reduced each second-pass cache from 68 pages to nine. On B2, all 49 generation pairs matched through 8,209 input tokens and all 26,443,776 compared attention output bytes matched. The 28 extra caches use 232.3125 MiB less per device in this configuration. This is an isolated, single-request experiment.
 
+Two continuous device-zero captures cover 119,717 compute calls after 38,876 overlapping mixed-task pairs were combined. Native W8A8 accounts for 37.2% of summed compute duration in the first GLM TP8 window. Timing comparisons use separate unprofiled runs.
+
 ## 4. Architecture target
 
 ```text
@@ -145,7 +147,7 @@ The GLM-5.4 text experiment retained all first-pass entries and reduced each sec
    - [x] Test the fused C1/C2 cache write across BF16 exponents and against model replay.
    - [ ] Compare mixed Cube and AIV routed experts with native grouped matmul on real routes and measure both models.
    - [x] Test a bounded second-pass KV window on GLM-5.4 against the full text runner.
-   - [ ] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
+   - [x] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
    - [ ] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
    - [ ] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
@@ -279,6 +281,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-28. Reuse the 128-position visibility window in GLM-5.4's second pass. Nine pages cover one 1,024-token write plus the previous 127 positions. Keep the full reference and reject multi-request use because the test does not implement shared page lifetimes.
 - 2026-12-28. Record AIV and Cube timings on B2 before changing dense W8A8 projection arithmetic. Test the original per-token and per-channel scales and retain the native operator for unverified shapes.
 
+- 2026-12-28. Start profiling before AclGraph capture and select bounded replay windows. Post-capture traces lost operator names and counting both mixed records overstated duration. Preserve raw task totals for audit.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -326,6 +330,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/decode-rotations.md` describes which DeepSeek projections use grouped rotation and how to repeat the comparisons.
 - `deepseek-v41-ascend/kernels/compressor.h` and `tests/compare_compressor_aiv.py` implement and check the C1 and C2 cache write.
 - `docs/benchmarks/910b/910b2/glm54_window/` contains the allocation audit, paired output digests, two attention checks and a standalone verifier.
+- `docs/benchmarks/910b/910b2/profile/` records device-zero kernel, transfer, call-shape and interval summaries.
 
 ## 11. Session boot checklist
 

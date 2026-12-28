@@ -1,0 +1,11 @@
+tag,case,op,group,ranks,reported_bytes,calls,steps,median_us,p95_us,max_us,total_per_step_us
+gp120,0,allreduceAivKernel,2,8,12288,1256,8,14.88,117.76,196.34,5713.15
+gp120,0,allgatherAivKernel,2,8,8,8,8,7.69,9.44,9.44,7.937
+gp120,1,allreduceAivKernel,2,8,49152,1256,8,16.88,192.16,328.52,9343.61
+gp120,1,allgatherAivKernel,2,8,32,8,8,8.65,9.98,9.98,8.648
+gp120,5,allreduceAivKernel,2,8,393216,1256,8,29.09,277.32,538.18,14370.585
+gp120,5,allgatherAivKernel,2,8,256,8,8,11.51,16.24,16.24,11.845
+gp120,6,allreduceAivKernel,2,8,393216,1256,8,27.52,266.18,347.26,11898.015
+gp120,6,allgatherAivKernel,2,8,256,8,8,12.55,17.1,17.1,12.168
+gp120,8,allreduceAivKernel,2,8,49152,1256,8,20.01,179.7,516.6,9163.237
+gp120,8,allgatherAivKernel,2,8,32,8,8,7.3,9.78,9.78,7.635
