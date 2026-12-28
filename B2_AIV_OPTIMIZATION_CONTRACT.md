@@ -42,6 +42,8 @@ Shorter expert sort merges matched all 3,296 selection, width and packet cases o
 
 A corrected GLM text fixture matched 91,165,096 bytes in four TP8 processes at all 78 layers plus MTP. The candidate improved nine of nine replay shapes with a median ratio of 1.023×. Rank 0 weight loading averaged 28.29 s against 95.75 s for the baseline. The 64-layer DP2 stress case is tracked separately.
 
+On B2, GLM expert scales now follow their stored dtype. Both inputs matched the CPU unpacker for every expert layer and MTP. Three drafts improved GLM-5.4 warm decode by 69% in a five-prompt BF16-scale test. The FP16 test exposed two mismatches at the same position. Keep strict greedy as the default for the standalone text pilot.
+
 ## 4. Architecture target
 
 ```text
@@ -107,8 +109,11 @@ A corrected GLM text fixture matched 91,165,096 bytes in four TP8 processes at a
    - [x] Measure expert selection for all 512 widths and check ordered ties after shortening sort merges.
    - [ ] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
    - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
-   - [ ] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
-   - [ ] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
+   - [x] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
+   - [x] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
+   - [ ] Localize GLM-5.4 speculative differences at the sparse boundary.
+   - [ ] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
+   - [ ] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -214,6 +219,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. The early GLM operator fixtures stored FP16 scales that the old fallback interpreted as BF16. Supersede those timings with properly typed BF16 input, including a four-process full-depth check. Keep the 78-layer operator fixture distinct from the 106-pass GLM-5.4 text pilot.
 - 2026-12-27. The GLM TP4/DP2 stress case varied on two fresh baseline processes with deterministic ACL enabled. Isolate the first differing activation and compare collective schedules before considering this mode reproducible.
 
+- 2026-12-27. The 40 scale tile checks passed. The FP16 and BF16 checks each matched 378,695,319,552 bytes across 76 layers. Median CPU to AIV ratios were 4.64× and 4.54×.
+- 2026-12-27. Ran the GLM-5.4 command line on three chat questions. The BF16-scale sweep ran five greedy references and 100 graph generations. Three drafts matched 20/20 on BF16 scales and 24/26 on FP16 scales.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -249,6 +257,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/{http-and-glm54.md,glm54_text.csv}` include the text boundary probes and speculative trials.
 - `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py` and `docs/benchmarks/910b/910b2/router.md` cover the shortened final merge and width tests.
 - `docs/benchmarks/910b/910b2/glm-engine.md` links the corrected fixture, per-process checks and 64 generation trials.
+- `ascend_kernels/expert_loader.rs`, GLM kernel wrappers, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/{expert_weights,glm54-draft}.md` cover GLM expert scale handling and text validation.
 
 ## 11. Session boot checklist
 

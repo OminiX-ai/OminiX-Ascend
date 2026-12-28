@@ -57,7 +57,7 @@ pub(super) struct Projection {
     pub count: usize,
     pub n: usize,
     pub k: usize,
-    /// The group-128 format converts BF16 scales separately. The group-32
+    /// The group-128 format transposes 16-bit scales separately. The group-32
     /// format needs its E8M0 scales in the MXFP4 group conversion itself.
     pub scale_kernel: Option<AclrtFuncHandle>,
 }

@@ -1324,26 +1324,22 @@ extern "C" __global__ __aicore__ void glm53_expert_pack(
     ominix_int4::repack<false>(w, exp, table, out, sc, batch, n, k);
 }
 
-extern "C" __global__ __aicore__ void glm53_expert_scales(
-    GM_ADDR, GM_ADDR scales, GM_ADDR lookup, GM_ADDR, GM_ADDR out,
-    int64_t matrices, int64_t n, int64_t k)
+// Use the checkpoint's scale type. FP16 inputs only need a transpose.
+// BF16 inputs retain the same conversion table as the host loader.
+template<bool Convert>
+__aicore__ inline void glm53_transpose_scales(
+    GM_ADDR scales, GM_ADDR lookup, GM_ADDR out, int64_t matrices, int64_t n, int64_t k)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int R = 64, C = 16, Tile = R * C;
     const int cols = k / 128;
     if (matrices <= 0 || n < R || n % R || k % 128 || cols < C || cols % C) return;
     TPipe pipe;
     TBuf<TPosition::VECCALC> lut, order, raw, tmp, offset;
-    pipe.InitBuffer(lut, 65536 * 2);
     pipe.InitBuffer(order, Tile * 4);
     pipe.InitBuffer(raw, Tile * 2);
     pipe.InitBuffer(tmp, Tile * 4);
-    pipe.InitBuffer(offset, Tile * 4);
-    auto mapping = lut.Get<uint16_t>();
     auto indices = order.Get<uint32_t>();
     auto data = raw.Get<uint16_t>();
-    auto values = tmp.Get<float>();
-    auto pos = offset.Get<int32_t>();
     GlobalTensor<uint16_t> weights, src, dst;
     GlobalTensor<uint32_t> perm;
     weights.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(lookup));
@@ -1351,7 +1347,11 @@ extern "C" __global__ __aicore__ void glm53_expert_scales(
     src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(scales));
     dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(out));
     DataCopy(indices, perm[1152], Tile);
-    DataCopy(mapping, weights[2 * (1152 + Tile)], 65536);
+    if constexpr (Convert) {
+        pipe.InitBuffer(lut, 65536 * 2);
+        pipe.InitBuffer(offset, Tile * 4);
+        DataCopy(lut.Get<uint16_t>(), weights[2 * (1152 + Tile)], 65536);
+    }
     const DataCopyParams read{R, 1, uint16_t(cols / 16 - 1), 0};
     const DataCopyParams write{C, 4, 0, uint16_t(n / 16 - 4)};
     const int nx = cols / C, ny = n / R;
@@ -1361,20 +1361,41 @@ extern "C" __global__ __aicore__ void glm53_expert_scales(
         const int64_t matrix = int64_t(t / nx / ny) * n * cols;
         DataCopy(data, src[matrix + row * cols + col], read);
         PipeBarrier<PIPE_ALL>();
-        Cast(values, raw.Get<int16_t>(), RoundMode::CAST_NONE, Tile);
-        PipeBarrier<PIPE_V>();
-        Adds(values, values, 32768.f, Tile);
-        PipeBarrier<PIPE_V>();
-        Muls(values, values, 2.f, Tile);
-        PipeBarrier<PIPE_V>();
-        Cast(pos, values, RoundMode::CAST_RINT, Tile);
-        PipeBarrier<PIPE_V>();
-        Gather(data, mapping, offset.Get<uint32_t>(), 0u, Tile);
-        PipeBarrier<PIPE_V>();
+        if constexpr (Convert) {
+            auto values = tmp.Get<float>();
+            auto pos = offset.Get<int32_t>();
+            auto mapping = lut.Get<uint16_t>();
+            Cast(values, raw.Get<int16_t>(), RoundMode::CAST_NONE, Tile);
+            PipeBarrier<PIPE_V>();
+            Adds(values, values, 32768.f, Tile);
+            PipeBarrier<PIPE_V>();
+            Muls(values, values, 2.f, Tile);
+            PipeBarrier<PIPE_V>();
+            Cast(pos, values, RoundMode::CAST_RINT, Tile);
+            PipeBarrier<PIPE_V>();
+            Gather(data, mapping, offset.Get<uint32_t>(), 0u, Tile);
+            PipeBarrier<PIPE_V>();
+        }
         auto result = tmp.Get<uint16_t>();
         Gather(result, data, indices, 0u, Tile);
         PipeBarrier<PIPE_ALL>();
         DataCopy(dst[matrix + col * n + row], result, write);
         PipeBarrier<PIPE_ALL>();
     }
+}
+
+extern "C" __global__ __aicore__ void glm53_expert_scales(
+    GM_ADDR, GM_ADDR scales, GM_ADDR lookup, GM_ADDR, GM_ADDR out,
+    int64_t matrices, int64_t n, int64_t k)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    glm53_transpose_scales<true>(scales, lookup, out, matrices, n, k);
+}
+
+extern "C" __global__ __aicore__ void glm53_expert_scales_f16(
+    GM_ADDR, GM_ADDR scales, GM_ADDR lookup, GM_ADDR, GM_ADDR out,
+    int64_t matrices, int64_t n, int64_t k)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    glm53_transpose_scales<false>(scales, lookup, out, matrices, n, k);
 }

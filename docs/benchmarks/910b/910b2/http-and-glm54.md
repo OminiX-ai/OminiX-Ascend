@@ -49,3 +49,5 @@ In each group, trial 0 ran eagerly, trials 1â€“2 with graph replay and trials 3â
 | Median, tokens/s | | 14.64 | 19.94 | 29.97 | 28.37 |
 
 These five examples reached the output cap. Decode counts 127 tokens and excludes both prefill and the initial draft. The last column counts all 128 and includes those costs. Combining elapsed time across these examples gives 17.44 tokens/s with warm replay and 27.40 with warm replay plus MTP, including prefill. The three-token cases returned the requested word at 127, 128, 129, 2,047, 2,048, 2,049, 2,176 and 2,559 input tokens. At 2,047 and above these short calls were slightly slower with speculation. The pilot omits network time, simultaneous requests, prompt tokenization and detokenization.
+
+[Draft-length sweep and scale sensitivity](glm54-draft.md) reports the larger test, including cases that changed generated tokens.

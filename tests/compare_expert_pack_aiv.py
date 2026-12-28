@@ -120,7 +120,7 @@ def check(dev, fn, mx, shape, trials, pattern=0, scale=None):
                     )
                 sb, rs = mem.output(sc.nbytes, 1)
                 args = [w, mem.input(values), tbl, out, sb, *shape]
-                op = dev.launch(scale, 48, args)
+                op = dev.launch(scale[0], 48, args)
                 op(1)
                 np.testing.assert_array_equal(rs().view(np.uint16), sc.ravel())
             else:
@@ -151,25 +151,32 @@ def check(dev, fn, mx, shape, trials, pattern=0, scale=None):
         run(1)
         verify()
         if not mx and k % 2048 == 0:
-            vals = []
-            for _ in range(trials):
-                start = time.perf_counter()
-                op(16)
-                vals.append((time.perf_counter() - start) * 1e6 / 16)
-            np.testing.assert_array_equal(rs().view(np.uint16), sc.ravel())
-            print(
-                "glm53_scales",
-                *shape,
-                pattern,
-                sc.nbytes,
-                0,
-                trials,
-                16,
-                round(st.median(vals), 3),
-                round(sc.nbytes / st.median(vals) * 1e-3, 3),
-                sep=",",
-                flush=True,
-            )
+            for name, kernel, expected in (
+                ("glm53_scales", scale[0], sc),
+                ("glm53_scales_f16", scale[1], values.transpose(0, 2, 1)),
+            ):
+                op = dev.launch(kernel, 48, args)
+                op(1)
+                np.testing.assert_array_equal(rs().view(np.uint16), expected.ravel())
+                vals = []
+                for _ in range(trials):
+                    start = time.perf_counter()
+                    op(16)
+                    vals.append((time.perf_counter() - start) * 1e6 / 16)
+                np.testing.assert_array_equal(rs().view(np.uint16), expected.ravel())
+                print(
+                    name,
+                    *shape,
+                    pattern,
+                    expected.nbytes,
+                    0,
+                    trials,
+                    16,
+                    round(st.median(vals), 3),
+                    round(expected.nbytes / st.median(vals) * 1e-3, 3),
+                    sep=",",
+                    flush=True,
+                )
         times = []
         it = max(1, min(36, 16000000 // wp.size))
         for _ in range(trials):
@@ -210,7 +217,9 @@ if __name__ == "__main__":
                 continue
             obj = d.load(a.candidate / (label + "_aiv_kernels.elf"))
             fn = d.function(obj, label + "_expert_pack")
-            scale = d.function(obj, "glm53_expert_scales") if not mx else None
+            scale = None
+            if not mx:
+                scale = (d.function(obj, "glm53_expert_scales"), d.function(obj, "glm53_expert_scales_f16"))
             for sh in [(1, 64, 128), (3, 128, 256), (2, 192, 384), (5, 64, 1024), (2, 192, 2048)]:
                 for pat in range(4):
                     check(d, fn, mx, sh, a.trials, pat, scale)

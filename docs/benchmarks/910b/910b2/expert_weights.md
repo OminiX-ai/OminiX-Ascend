@@ -12,3 +12,16 @@ To check the vector code independently on B2, run `tests/compare_decoder_aiv.sh`
 |---|---:|---:|---:|---:|---:|---:|
 | DeepSeek and DSpark | 43 | 313,408,880,640 | 119.24 | 12.02 | 9.99× | 43 |
 | GLM fixture and draft | 76 | 378,695,319,552 | 77.56 | 15.84 | 4.87× | 76 |
+
+## Both GLM scale encodings
+
+The original host fallback read every input scale as BF16. On an FP16 fixture this silently changed the magnitude. The corrected loader selects by the recorded dtype. It converts BF16 to FP16 by the existing lookup table, transposes FP16 unchanged and rejects inconsistent types within the same rank's bank. The CPU fallback checks the shape, byte count and alignment of every expert view.
+
+[Independent tile checks](glm_scale_tiles.csv) contain 40 cases on 910B2, including eight FP16 cases. Cases cover nontrivial byte patterns, ordinary and extreme scales as well as packed weights. The [full comparison](glm_scale_layers.csv) uses the original host unpacker with explicit FP16 passthrough as the reference. It checks gate/up, down and both scale matrices on every rank of layers 3 through 78. In each comparison both paths receive exactly the same input. The two scale encodings can give different generated text.
+
+| Expert scale input | Bytes matched | Sum of slowest CPU ranks (s) | Sum of slowest AIV ranks (s) | Median layer ratio | Faster layers |
+|---|---:|---:|---:|---:|---:|
+| FP16, sv35f | 378,695,319,552 | 73.98 | 16.18 | 4.64× | 76 / 76 |
+| BF16, sv35b | 378,695,319,552 | 72.43 | 15.94 | 4.54× | 76 / 76 |
+
+The timings exclude readback. See the [loop text checks](glm54-draft.md) for the effect of draft length within each scale format.

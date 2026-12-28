@@ -4,9 +4,9 @@
 //! - Direct mmap reading of all 141 safetensors shards.
 //! - Non-expert FP8 E4M3FN block-128 linears -> 256-entry LUT dequant + per-channel INT8 W8A8 `FRACTAL_NZ`
 //!   (and exact BF16 absorption split `w_uk [H_local, 192, 512]` / `w_uv [H_local, 512, 256]` for `kv_b_proj`).
-//! - Routed MoE `compressed-tensors` symmetric group-128 INT4 experts -> 192-core cache-tiled CPU
-//!   unpack + transpose + bit-exact CANN INT4Pack (`[32, K, N/8] I32` + `[32, K/128, N] BF16` scales)
-//!   uploaded asynchronously via double-buffered page-locked `PinnedBuf` staging!
+//! - Routed MoE group-128 INT4 experts with BF16 or FP16 input scales. Transpose
+//!   and convert to CANN INT4Pack on AIV with FP16 output scales for W4A16.
+//!   Layouts outside the native tile sizes use the checked host path.
 //! - Vocab-sharded `embed_tokens` + `lm_head` AND TP-sharded `shared_experts` (saves ~4.0 GiB/card HBM!).
 
 use crate::cann::ffi::{
@@ -834,6 +834,30 @@ fn expert_table() -> Vec<u32> {
     lut
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpertScale {
+    Bf16,
+    F16,
+}
+
+impl ExpertScale {
+    fn parse(dtype: &str) -> Result<Self> {
+        match dtype {
+            "BF16" => Ok(Self::Bf16),
+            "F16" => Ok(Self::F16),
+            _ => bail!("unsupported group-128 expert scale type {dtype}"),
+        }
+    }
+
+    fn to_fp16(self, bits: u16) -> u16 {
+        match self {
+            Self::Bf16 => f16::from_f32(bf16::from_bits(bits).to_f32()).to_bits(),
+            Self::F16 => bits,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pack_int4_experts(
     store: &SafeTensorsStore,
     layer: usize,
@@ -842,13 +866,17 @@ fn pack_int4_experts(
     cfg: &Glm53Config,
     ctx: &DeviceCtx,
     staging: &mut StagingUploader,
+    kind: ExpertScale,
 ) -> Result<W4A16GroupedExperts> {
     let mut load = |names: &[&str], rows: usize, k: usize| {
         let shape = expert_loader::Projection {
             count,
             n: names.len() * rows,
             k,
-            scale_kernel: Some(ctx.custom_aiv.fn_expert_scales),
+            scale_kernel: Some(match kind {
+                ExpertScale::Bf16 => ctx.custom_aiv.fn_expert_scales,
+                ExpertScale::F16 => ctx.custom_aiv.fn_expert_scales_f16,
+            }),
         };
         let weights = rows * (k / 2);
         let scales = rows * (k / 128) * 2;
@@ -865,8 +893,8 @@ fn pack_int4_experts(
                 })?;
                 store.with_tensor(&format!("{key}.weight_scale"), |m, src| {
                     anyhow::ensure!(
-                        m.dtype == "BF16" && m.shape == [rows, k / 128] && src.len() == scales,
-                        "invalid BF16 group scale {key}"
+                        ExpertScale::parse(&m.dtype)? == kind && m.shape == [rows, k / 128] && src.len() == scales,
+                        "inconsistent group scale {key}, expected {kind:?} [{rows}, {}]", k / 128
                     );
                     group_scales[j * scales..(j + 1) * scales].copy_from_slice(src);
                     Ok(())
@@ -893,7 +921,7 @@ fn pack_int4_experts(
 /// Unpack one expert's `compressed-tensors` `weight_packed` (`I32 [N, K/8]`, unsigned 0..15 with -8 offset)
 /// AND transpose `[N, K] -> [K, N]` AND repack 8×INT4 LSB-first two's-complement directly into
 /// `dst_packed [K, dst_n_words]` at word column offset `dst_word_off` (`N/8` words wide)!
-/// Also transposes `weight_scale` (`BF16 [N, K/128]`) -> `dst_scale [K/128, dst_n_cols]` at col offset `dst_col_off`.
+/// Also transposes `weight_scale` (`BF16` or `F16 [N, K/128]`) -> `dst_scale [K/128, dst_n_cols]` at col offset `dst_col_off`.
 ///
 /// Zero heap allocations! Runs purely in L1 cache (8×8 nibble block transpose) across rayon threads!
 #[inline]
@@ -947,6 +975,37 @@ fn unpack_transpose_repack_expert(
     }
 }
 
+// Validate the layout before viewing the mmap as typed words. A checkpoint
+// with mixed scale types within a local expert bank cannot use a single cast.
+fn with_host_expert(
+    store: &SafeTensorsStore,
+    key: &str,
+    n: usize,
+    k: usize,
+    kind: ExpertScale,
+    load: impl FnOnce(&[i32], &[u16]),
+) -> Result<()> {
+    store.with_tensor(&format!("{key}.weight_packed"), |m, raw| {
+        anyhow::ensure!(
+            m.dtype == "I32" && m.shape == [n, k / 8] && raw.len() == n * k / 2,
+            "invalid packed weight {key}"
+        );
+        // Every bit pattern is valid for i32 and u16. Reject partial words.
+        let (a, weights, b) = unsafe { raw.align_to::<i32>() };
+        anyhow::ensure!(a.is_empty() && b.is_empty(), "misaligned weight {key}");
+        store.with_tensor(&format!("{key}.weight_scale"), |m, raw| {
+            anyhow::ensure!(
+                ExpertScale::parse(&m.dtype)? == kind && m.shape == [n, k / 128] && raw.len() == n * k / 64,
+                "invalid scale {key}, expected {kind:?} [{n}, {}]", k / 128
+            );
+            let (a, scales, b) = unsafe { raw.align_to::<u16>() };
+            anyhow::ensure!(a.is_empty() && b.is_empty(), "misaligned scale {key}");
+            load(weights, scales);
+            Ok(())
+        })
+    })
+}
+
 /// Load a routed layer on this EP rank. Keep the host converter for other layouts.
 fn load_routed_experts_w4a16(
     store: &SafeTensorsStore,
@@ -961,19 +1020,17 @@ fn load_routed_experts_w4a16(
     let e_start = ep_rank * e_local;
     let h = cfg.hidden_size; // 6144
     let inter = cfg.moe_intermediate_size; // 2048
-    // The group-128 scale tiles cover 16 full groups. Preserve the
-    // general host path on other layouts.
+    let scale = format!("model.layers.{layer_idx}.mlp.experts.{e_start}.gate_proj.weight_scale");
+    let kind = store.with_tensor(&scale, |meta, _| ExpertScale::parse(&meta.dtype))?;
     if h == 6144 && inter == 2048 {
-        let scale = format!("model.layers.{layer_idx}.mlp.experts.{e_start}.gate_proj.weight_scale");
-        if store.with_tensor(&scale, |meta, _| Ok(meta.dtype == "BF16"))? {
-            return pack_int4_experts(store, layer_idx, e_start, e_local, cfg, ctx, st);
-        }
+        return pack_int4_experts(store, layer_idx, e_start, e_local, cfg, ctx, st, kind);
     }
+    anyhow::ensure!(h % 128 == 0 && inter % 128 == 0, "invalid group-128 expert shape {h}x{inter}");
     let inter2 = 2 * inter; // 4096
     let g_h = h / 128; // 48
     let g_i = inter / 128; // 16
 
-    // Load & pack w13 ([32, 6144, 512] I32) + w13_scale ([32, 48, 4096] BF16)
+    // Load & pack w13 ([32, 6144, 512] I32) + w13_scale ([32, 48, 4096] FP16)
     let w13_words_per_e = h * (inter2 / 8); // 6144 * 512
     let w13_sc_per_e = g_h * inter2;        // 48 * 4096
     let mut w13_sc_host = vec![0u16; e_local * w13_sc_per_e];
@@ -995,17 +1052,11 @@ fn load_routed_experts_w4a16(
                         ("gate_proj", 0usize, 0usize),
                         ("up_proj", inter / 8, inter),
                     ] {
-                        let wp_name = format!("model.layers.{layer_idx}.mlp.experts.{eg}.{proj}.weight_packed");
-                        let ws_name = format!("model.layers.{layer_idx}.mlp.experts.{eg}.{proj}.weight_scale");
-                        store.with_tensor(&wp_name, |_, wp_b| {
-                            let wp = unsafe { std::slice::from_raw_parts(wp_b.as_ptr() as *const i32, wp_b.len() / 4) };
-                            store.with_tensor(&ws_name, |_, ws_b| {
-                                let ws = unsafe { std::slice::from_raw_parts(ws_b.as_ptr() as *const u16, ws_b.len() / 2) };
-                                unpack_transpose_repack_expert(
-                                    wp, ws, inter, h, dst_e, inter2 / 8, word_off, sc_e, inter2, col_off,
-                                );
-                                Ok(())
-                            })
+                        let key = format!("model.layers.{layer_idx}.mlp.experts.{eg}.{proj}");
+                        with_host_expert(store, &key, inter, h, kind, |wp, ws| {
+                            unpack_transpose_repack_expert(
+                                wp, ws, inter, h, dst_e, inter2 / 8, word_off, sc_e, inter2, col_off,
+                            );
                         })?;
                     }
                     Ok(())
@@ -1021,12 +1072,12 @@ fn load_routed_experts_w4a16(
         |dst| {
             dst.par_iter_mut()
                 .zip(w13_sc_host.par_iter())
-                .for_each(|(d, &s)| *d = f16::from_f32(bf16::from_bits(s).to_f32()).to_bits());
+                .for_each(|(d, &s)| *d = kind.to_fp16(s));
             Ok(())
         },
     )?;
 
-    // Load & pack w2 ([32, 2048, 768] I32) + w2_scale ([32, 16, 6144] BF16)
+    // Load & pack w2 ([32, 2048, 768] I32) + w2_scale ([32, 16, 6144] FP16)
     let w2_words_per_e = inter * (h / 8); // 2048 * 768
     let w2_sc_per_e = g_i * h;            // 16 * 6144
     let mut w2_sc_host = vec![0u16; e_local * w2_sc_per_e];
@@ -1044,17 +1095,9 @@ fn load_routed_experts_w4a16(
                 .try_for_each(|(el, dst_e)| -> Result<()> {
                     let eg = e_start + el;
                     let sc_e = unsafe { std::slice::from_raw_parts_mut(sc_p.as_ptr().add(el * w2_sc_per_e), w2_sc_per_e) };
-                    let wp_name = format!("model.layers.{layer_idx}.mlp.experts.{eg}.down_proj.weight_packed");
-                    let ws_name = format!("model.layers.{layer_idx}.mlp.experts.{eg}.down_proj.weight_scale");
-                    store.with_tensor(&wp_name, |_, wp_b| {
-                        let wp = unsafe { std::slice::from_raw_parts(wp_b.as_ptr() as *const i32, wp_b.len() / 4) };
-                        store.with_tensor(&ws_name, |_, ws_b| {
-                            let ws = unsafe { std::slice::from_raw_parts(ws_b.as_ptr() as *const u16, ws_b.len() / 2) };
-                            unpack_transpose_repack_expert(
-                                wp, ws, h, inter, dst_e, h / 8, 0, sc_e, h, 0,
-                            );
-                            Ok(())
-                        })
+                    let key = format!("model.layers.{layer_idx}.mlp.experts.{eg}.down_proj");
+                    with_host_expert(store, &key, h, inter, kind, |wp, ws| {
+                        unpack_transpose_repack_expert(wp, ws, h, inter, dst_e, h / 8, 0, sc_e, h, 0);
                     })
                 })
         },
@@ -1068,7 +1111,7 @@ fn load_routed_experts_w4a16(
         |dst| {
             dst.par_iter_mut()
                 .zip(w2_sc_host.par_iter())
-                .for_each(|(d, &s)| *d = f16::from_f32(bf16::from_bits(s).to_f32()).to_bits());
+                .for_each(|(d, &s)| *d = kind.to_fp16(s));
             Ok(())
         },
     )?;
@@ -1375,6 +1418,20 @@ impl RankWeights {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_scale_uses_declared_type() {
+        assert!(ExpertScale::parse("F32").is_err());
+        let fp = ExpertScale::parse("F16").unwrap();
+        let bf = ExpertScale::parse("BF16").unwrap();
+        assert_eq!(fp.to_fp16(0x3c00), 0x3c00);
+        assert_eq!(bf.to_fp16(0x3f80), 0x3c00);
+        assert_ne!(bf.to_fp16(0x3c00), fp.to_fp16(0x3c00));
+        for bits in 0..=u16::MAX {
+            assert_eq!(fp.to_fp16(bits), bits);
+            assert_eq!(bf.to_fp16(bits), f16::from_f32(bf16::from_bits(bits).to_f32()).to_bits());
+        }
+    }
 
     #[test]
     fn test_fp8_e4m3_lut_exact() {
