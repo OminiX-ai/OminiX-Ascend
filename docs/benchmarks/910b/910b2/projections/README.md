@@ -88,6 +88,35 @@ shapes stays below one. Keep native W8A8 on these projections.
 Run `python3 check_selections.py` here to check the process order,
 output digests and ratios.
 
+## Combining the query projection and rotation
+
+For a 256-channel query, one mixed kernel can send the first 192 channels
+to the Cube and rotate the last 64 channels on the two vector subblocks.
+The [operator comparison](query_operators.csv) matched 187,038,720 bytes
+across 144 cases. Only one case ran faster. At one row with eight heads
+and fixed weights, two launches took 5.33 µs and the mixed launch took
+9.33 µs. With 16 heads the same comparison was 6.93 vs 12.39 µs.
+
+The [graph comparison](query_graphs.csv) used the same executable for three
+paths. Path 0 ran separate operators and kept the temporary buffer until
+attention finished. Path 1 used the mixed kernel when eligible. Path 5 ran
+the separate operators and returned the temporary storage earlier. Each
+[decode case](query_pairs.csv) has 24 measured trials per path, with three
+replays per trial. Trial order rotates and reverses. The TP8 run used 78
+text layers and MTP. The DP2 run used 64 text layers. Both tests used the
+GLM‑5.3 runtime with converted GLM‑5.4 weights. [Output digests](query_checks.csv)
+matched the reference for each configuration.
+
+| Mode | Faster mixed cases | Median speed ratio | One token at position 17, separate → mixed |
+|---|---:|---:|---:|
+| TP8 | 3/9 | 0.9951× | 22.186 → 22.695 ms |
+| DP2/TP4 | 1/9 | 0.9932× | 28.233 → 28.574 ms |
+
+Keep the separate kernels. Returning scratch earlier had no consistent
+effect on latency. The prefill rows in the data include shapes outside
+the 64-row kernel limit. See `reproduction/glm/query/run.sh` in the
+measurement package for the private build and both experiments.
+
 ## Reproduction
 
 On an idle 910B2 with the CANN environment active, use a free device index.

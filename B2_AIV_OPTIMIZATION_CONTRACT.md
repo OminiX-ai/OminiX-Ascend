@@ -90,6 +90,8 @@ Offline checks reconstruct the speech, video, image and Mistral results from the
 
 Selecting only the short GLM W8A8 attention projections kept all eight 91,165,096-byte outputs identical on B2. Across nine TP8 replay shapes the three medians were 0.9852×, 0.9871× and 0.9973×. Native W8A8 remains enabled.
 
+The GLM query experiment matched 187,038,720 operator output bytes. Combining the query projection and rotary suffix was faster in one of 144 microbenchmarks and four of 18 decode comparisons. The separate kernels remain enabled.
+
 ## 4. Architecture target
 
 ```text
@@ -339,6 +341,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Share the two native W8A8 controls across the three selective replacements in the 78-layer fixture. The full process order was 0, 3, 12, 1, 1, 12, 3, 0. Do not count a reference process more than once.
 
+- 2026-12-28. Test a single mixed query projection and rotation against the separate kernels. Retain the latter. One-row TP8 latency increased from 22.186 to 22.695 ms with the mixed path. Earlier scratch reuse did not consistently help.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -398,6 +402,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/routed_w4/check_prefill.py` verifies timing order, per-case summaries and the combined projection checks.
 - `docs/benchmarks/910b/README.md` links measured inputs, limitations and instructions for recalculating paired results. `check_models.py` checks the media and Mistral evidence.
 - `docs/benchmarks/910b/910b2/projections/check_selections.py` checks shared controls and recomputes the selective projection ratios.
+- The query experiment is in `docs/benchmarks/910b/910b2/projections/query_*.csv`. The measurement package includes the isolated source transformation, build and validation checks.
 
 ## 11. Session boot checklist
 
