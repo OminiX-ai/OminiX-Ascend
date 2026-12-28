@@ -80,6 +80,8 @@ All 6,240 real expert tensors passed the panel layout comparison across the eigh
 
 The 910B2 panel kernels now synchronize accumulator reuse and vary the strip length by input width. The five all-rank comparisons covered 1,448,496 projections and 925,618,503,680 matching bytes. Replaying 640 measured DeepSeek prefill distributions with test operands reduced the sum of the two projection times by 33.7% against ACLNN and by 6.3% against the first panels. GLM DP2/TP4 decoding improved with the new schedule on all nine 64-layer cases. Its three prefill cases slowed by a median of 1.2% against the first panels.
 
+DeepSeek TP8 now retains up to three residual rows per worker. A four-process test generated identical 455-token outputs. The 445 steady-state steps rose from 42.50 to 49.14 tokens/s with no draft generation. A separate pair matched 22,624,000 vocabulary scores and all 525 DSpark candidates. The 48-size collective test matched 10,758,389,760 bytes per candidate on 910B2.
+
 ## 4. Architecture target
 
 ```text
@@ -166,7 +168,7 @@ The 910B2 panel kernels now synchronize accumulator reuse and vary the strip len
    - [x] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
    - [x] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
    - [x] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
-   - [ ] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
+   - [x] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
    - [ ] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
    - [ ] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
@@ -317,6 +319,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-28. Use 1,024-row strips where the inner dimension is divisible by 1,024 and the activation tile remains in L1. Keep 768 for the 2,304 input. Each 256-row prefill tile uses shorter L1 pages and a single L0A slot. Explicit matrix and fixpipe ordering protects the accumulator. Discard the exploratory narrow output schedule that failed during an isolated test.
 - 2026-12-28. Keep kernel, engine, and text loop ratios separate. A 78-layer GLM-5.4-derived checkpoint exercises the GLM engine, while the text pilot follows all 106 passes.
 
+- 2026-12-28. Choose replication from the allocated row count and agree across all ranks before any capture. All eight workers need panel weights and deterministic HCCL AIV reductions with the default algorithm. DSV41_REPLICATED_DISABLE restores the original order. Six-row cases varied between runs, so five-draft verification keeps sequence parallelism.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -371,6 +375,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `tests/compare_glm_dispatch_one.py` checks one-token selection and replication using the GLM vector image. The per-shape report and service-independent greedy timings are in `docs/benchmarks/910b/910b2/direct_glm/dispatch*.csv`.
 - `docs/benchmarks/910b/910b2/expert_weights.md` and `routed_w4/panel_load.csv` record the direct panel conversion checks and timings.
 - `docs/benchmarks/910b/910b2/routed_w4/{selected,all_route_summary}.csv` record rotating layer weights and the full DeepSeek route replay.
+- `deepseek-v41-ascend/src/model.rs` selects fixed-address graph buffers for small TP8 buckets. `docs/benchmarks/910b/910b2/deepseek_tp8/` contains the collective and generation comparisons.
 
 ## 11. Session boot checklist
 

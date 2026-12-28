@@ -26,6 +26,7 @@ use half::bf16;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Instant;
 
@@ -400,6 +401,8 @@ pub(crate) struct SharedSync {
     pub(crate) dp_tp_barriers: Vec<Arc<Barrier>>,
     /// Per-local-rank flag indicating whether an AclGraph capture is needed on this step.
     pub(crate) graph_capture_flags: Mutex<Vec<bool>>,
+    /// All eight workers must agree before using a different collective sequence.
+    replicated_decode: AtomicBool,
     /// One-time startup lock serializing CANN custom AICPU `.so` registration (`SMLA + QLI + QSLI`).
     aicpu_init_lock: Mutex<()>,
     /// Per-local-rank vocab-parallel logits/top-1 results collected at step end.
@@ -739,6 +742,16 @@ impl DeepSeekV41Engine {
             barrier_all: Barrier::new(local_n),
             dp_tp_barriers,
             graph_capture_flags: Mutex::new(vec![false; local_n]),
+            replicated_decode: AtomicBool::new(
+                mode == ParallelPlan::perf()
+                    && cfg.text_config.hidden_size == 5120
+                    && cfg.text_config.n_routed_experts == 384
+                    && cfg.text_config.num_experts_per_tok == 6
+                    && std::env::var_os("DSV41_REPLICATED_DISABLE").is_none()
+                    && std::env::var("HCCL_OP_EXPANSION_MODE").as_deref() == Ok("AIV")
+                    && std::env::var("HCCL_DETERMINISTIC").as_deref() == Ok("true")
+                    && std::env::var_os("HCCL_ALGO").is_none(),
+            ),
             aicpu_init_lock: Mutex::new(()),
             logit_shards: Mutex::new(vec![None; local_n]),
             dspark_draft_results: Mutex::new(vec![None; mode.dp_size()]),
@@ -819,6 +832,16 @@ impl DeepSeekV41Engine {
                             load_mtp,
                             &mut ctx,
                         )?;
+                        // One ineligible worker keeps the whole instance on
+                        // sequence parallelism. Phase 1 completes on every rank
+                        // before the first capture or replay can start.
+                        if !weights.layers.iter().all(|layer| {
+                            matches!(&layer.routed_experts, RoutedExpertsWeights::W4A16Group32(w)
+                                if w.w13_packed.shape == [48, 36, 5120, 16]
+                                && w.w2_packed.shape == [48, 40, 2304, 16])
+                        }) {
+                            sync_c.replicated_decode.store(false, Ordering::Release);
+                        }
                         drop(store_c);
                         let vision_enc = if load_vision_on_rank {
                             let tv = Instant::now();
@@ -2180,6 +2203,18 @@ struct DecodeGraphKey {
     use_qli_c2: bool,
     use_qli_c1: bool,
     use_tbo: bool,
+}
+
+/// Keep a small residual stream on every rank to avoid the sequence
+/// gathers and router all-gather. The attention and expert weights stay
+/// sharded. Both branches use a deterministic BF16 collective.
+fn replicate_bucket(mode: ParallelPlan, key: DecodeGraphKey, allowed: bool) -> bool {
+    allowed
+        && mode == ParallelPlan::perf()
+        && !key.use_tbo
+        && matches!(key.b_cap, 1 | 2 | 4 | 8)
+        && (1..=6).contains(&key.q_len)
+        && key.b_cap * key.q_len <= 3
 }
 
 /// Persistent fixed-address NPU input/output buffers for one static decode/verify bucket `(b_cap, q_len)`.
@@ -4057,6 +4092,7 @@ fn run_moe_ep_zerosync<F>(
     ep_comm: &HcclHandle,
     active_rows: Option<i64>,
     local_count: Option<&Tensor>,
+    replicated: bool,
     n_routed_experts: usize,
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
@@ -4071,7 +4107,13 @@ where
     let ep_rank = ep_comm.rank as i64;
     let n_experts = n_routed_experts as i64;
     let n_local_experts = n_experts / ep_size;
-    let t_ep = t_local * ep_size;
+    // Replicas already own the complete batch. A packed W4A8 all-gather
+    // into a buffer sized for one replica would be invalid.
+    anyhow::ensure!(
+        !replicated || (ep_size == 8 && layer.routed_experts.is_w4a16()),
+        "replicated decode requires EP8 W4A16 experts"
+    );
+    let t_ep = if replicated { t_local } else { t_local * ep_size };
     let h = x_norm_sp.shape[1];
     let k = num_experts_per_tok as i64;
     let num_pairs = t_ep * k;
@@ -4222,14 +4264,21 @@ where
                 }),
             )?;
 
-            let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
-            ep_comm.all_gather(
-                pack_sp.buf.ptr,
-                pack_ep.buf.ptr,
-                (t_local * pack_bytes) as u64,
-                DType::I8,
-                ctx.stream,
-            )?;
+            // The gate and its inputs are identical on all eight ranks.
+            // Each worker can dispatch locally to its own expert shard.
+            let pack_ep = if replicated {
+                pack_sp
+            } else {
+                let pack_ep = ctx.arena_alloc(&[t_ep, pack_bytes], DType::I8)?;
+                ep_comm.all_gather(
+                    pack_sp.buf.ptr,
+                    pack_ep.buf.ptr,
+                    (t_local * pack_bytes) as u64,
+                    DType::I8,
+                    ctx.stream,
+                )?;
+                pack_ep
+            };
 
             // With one sequence-parallel row per rank, skip trailing TP
             // padding when the EP all-gather is the same contiguous group.
@@ -4255,13 +4304,17 @@ where
         }
     }
 
-    ep_comm.reduce_scatter_sum(
-        routed_ep.buf.ptr,
-        ffn_out_sp.buf.ptr,
-        (t_local * h) as u64,
-        DType::BF16,
-        ctx.stream,
-    )?;
+    if replicated {
+        ep_comm.all_reduce_sum(routed_ep.buf.ptr, ffn_out_sp.buf.ptr, (t_local * h) as u64, DType::BF16, ctx.stream)?;
+    } else {
+        ep_comm.reduce_scatter_sum(
+            routed_ep.buf.ptr,
+            ffn_out_sp.buf.ptr,
+            (t_local * h) as u64,
+            DType::BF16,
+            ctx.stream,
+        )?;
+    }
     ctx.join_aux()?;
     ops::inplace_add(ctx, ffn_out_sp, &shared_out_sp, 1.0)?;
     Ok(())
@@ -4543,11 +4596,36 @@ where
 // Path 1: Native 40-Layer AclGraph Decode (`FULL_DECODE_ONLY`, Zero-Sync!)
 // ---------------------------------------------------------------------------
 
+/// Return the unpadded view consumed by attention, the draft context or
+/// the language model head. All storage belongs to the graph arena.
+fn decode_rows(
+    ctx: &DeviceCtx,
+    tp: &HcclHandle,
+    local: &Tensor,
+    gathered: &Tensor,
+    rows: i64,
+    replicated: bool,
+) -> Result<Tensor> {
+    let width = local.shape[1];
+    if replicated {
+        debug_assert_eq!(local.shape[0], rows);
+        return Ok(local.borrowed_view(&[rows, width]));
+    }
+    tp.all_gather(
+        local.buf.ptr,
+        gathered.buf.ptr,
+        (local.shape[0] * width) as u64,
+        DType::BF16,
+        ctx.stream,
+    )?;
+    Ok(gathered.borrowed_view(&[rows, width]))
+}
+
 /// Recordable 40-layer + final-norm + LM-head + top-1 decode body.
 /// Uses ONLY `gbuf.*`, `weights.*`, `rope.*`, `kv.*`, and `ctx.graph_arena` — ZERO host calls!
 #[allow(clippy::too_many_arguments)]
 fn run_decode_graph_body(
-    _rank: usize,
+    replicated: bool,
     key: DecodeGraphKey,
     cfg: &ModelConfig,
     mode: ParallelPlan,
@@ -4565,7 +4643,8 @@ fn run_decode_graph_body(
     let ql = key.q_len as i64;
     let tl = gbuf.t_local_ep as i64;
     let tp_size = mode.tp_size();
-    let t_dp_pad = tl * (tp_size as i64);
+    debug_assert!(!replicated || (bc <= 8 && tl == bc && mode == ParallelPlan::perf()));
+    let t_dp_pad = if replicated { bc } else { tl * tp_size as i64 };
     let h = tc.hidden_size as i64; // 5120
     let hc = tc.hc_mult as i64; // 4
     let n_local_heads = (tc.num_attention_heads / tp_size) as i64;
@@ -4603,7 +4682,8 @@ fn run_decode_graph_body(
 
     // 1. Sequence-Parallel Embedding (`[tl, 4, 5120]`) + initial `pre_mix_sp` (`[tl, 4]`)
     let mut emb_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
-    let mask = needs_padding_count(key, mode.dp_size(), ep_comm.world_size, tp_comm.rank, tl as usize, 0);
+    let input_rank = if replicated { 0 } else { tp_comm.rank };
+    let mask = needs_padding_count(key, mode.dp_size(), ep_comm.world_size, input_rank, tl as usize, 0);
     let active = gbuf.token_ids_sp.slice_dim0(tl, 1);
     ops::embedding(ctx, &weights.embed, &gbuf.token_ids_sp.slice_dim0(0, tl), &mut emb_sp)?;
 
@@ -4636,7 +4716,9 @@ fn run_decode_graph_body(
 
     let x_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
     let mut o_b_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
-    ops::zero_tensor(ctx, &mut o_b_pad)?;
+    if !replicated {
+        ops::zero_tensor(ctx, &mut o_b_pad)?;
+    }
     let o_b_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
     let mut ffn_out_sp = ctx.arena_alloc(&[tl, h], DType::BF16)?;
 
@@ -4705,14 +4787,7 @@ fn run_decode_graph_body(
             )?;
         }
 
-        tp_comm.all_gather(
-            x_norm_sp.buf.ptr,
-            x_norm_pad.buf.ptr,
-            (tl * h) as u64,
-            DType::BF16,
-            ctx.stream,
-        )?;
-        let x_norm = x_norm_pad.borrowed_view(&[bc, h]);
+        let x_norm = decode_rows(ctx, tp_comm, &x_norm_sp, &x_norm_pad, bc, replicated)?;
 
         // 2c. Q & SWA KV projections (overlapped across `main_stream` + `aux_stream`, single-launch KV norm+RoPE+scatter!)
         let (cos_cur, sin_cur, nsin_cur) = if role.compress_ratio > 0 {
@@ -5100,13 +5175,17 @@ fn run_decode_graph_body(
         let o_a_flat = o_a_3d.borrowed_view(&[bc, n_local_groups * (tc.o_lora_rank as i64)]);
         let mut o_b_partial = o_b_pad.borrowed_view(&[bc, h]);
         ops::matmul(ctx, &o_a_flat, &layer.wo_b_nz, &mut o_b_partial)?;
-        tp_comm.reduce_scatter_sum(
-            o_b_pad.buf.ptr,
-            o_b_sp.buf.ptr,
-            (tl * h) as u64,
-            DType::BF16,
-            ctx.stream,
-        )?;
+        if replicated {
+            tp_comm.all_reduce_sum(o_b_pad.buf.ptr, o_b_sp.buf.ptr, (tl * h) as u64, DType::BF16, ctx.stream)?;
+        } else {
+            tp_comm.reduce_scatter_sum(
+                o_b_pad.buf.ptr,
+                o_b_sp.buf.ptr,
+                (tl * h) as u64,
+                DType::BF16,
+                ctx.stream,
+            )?;
+        }
 
         // 2i+2j. Join Attention `mhc_pre_sinkhorn_v2` on `aux_stream`, then run SINGLE-PASS fused
         //        `mhc_post(attn) + collapse(next_pre) + ffn_rms_norm + dynamic_quant(I8)`!
@@ -5139,6 +5218,7 @@ fn run_decode_graph_body(
             ep_comm,
             (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(bc),
             mask.then_some(&active),
+            replicated,
             tc.n_routed_experts,
             tc.num_experts_per_tok,
             tc.routed_scaling_factor as f32,
@@ -5229,28 +5309,14 @@ fn run_decode_graph_body(
         ops::matmul(ctx, &aux_cat_sp, &dspark.main_proj_nz, &mut main_proj_sp)?;
         ops::rms_norm(ctx, &main_proj_sp, &dspark.main_norm, eps, &mut main_x_sp, &mut rstd_m)?;
         let main_x_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
-        tp_comm.all_gather(
-            main_x_sp.buf.ptr,
-            main_x_pad.buf.ptr,
-            (tl * h) as u64,
-            DType::BF16,
-            ctx.stream,
-        )?;
-        let main_x_bc = main_x_pad.borrowed_view(&[bc, h]);
+        let main_x_bc = decode_rows(ctx, tp_comm, &main_x_sp, &main_x_pad, bc, replicated)?;
         ops::inplace_copy_acl(ctx, &ctx_out.to_acl()?, &main_x_bc.to_acl()?)?;
         ctx.arena_reset_to(loop_mark);
     }
 
     // 4. Final Delayed mHC Collapse + Final RMSNorm already produced in `x_norm_sp` by Layer 39's fused mHC post!
     let y_norm_pad = ctx.arena_alloc(&[t_dp_pad, h], DType::BF16)?;
-    tp_comm.all_gather(
-        x_norm_sp.buf.ptr,
-        y_norm_pad.buf.ptr,
-        (tl * h) as u64,
-        DType::BF16,
-        ctx.stream,
-    )?;
-    let y_norm = y_norm_pad.borrowed_view(&[bc, h]);
+    let y_norm = decode_rows(ctx, tp_comm, &x_norm_sp, &y_norm_pad, bc, replicated)?;
 
     // Leave the BF16 head product live in graph scratch until readout.
     let v_len = weights.vocab_shard_len as i64;
@@ -6694,6 +6760,9 @@ fn run_rank_decode_graphed(
         use_tbo,
     };
 
+    // This choice remains fixed for the lifetime of the buffer and
+    // all graph keys sharing its (b_cap, q_len) pair.
+    let replicated = replicate_bucket(mode, key, sync.replicated_decode.load(Ordering::Acquire));
     // Allocate persistent fixed-address bucket buffers once per `(b_cap, q_len)`
     let buf_key = (b_cap, q_len);
     if !graph_mgr.bufs.contains_key(&buf_key) {
@@ -6701,7 +6770,7 @@ fn run_rank_decode_graphed(
             ctx,
             b_cap,
             q_len,
-            tp_size,
+            if replicated { 1 } else { tp_size },
             tc.head_dim,
             tc.hidden_size,
             weights.dspark.is_some(),
@@ -6721,7 +6790,10 @@ fn run_rank_decode_graphed(
     sync.barrier_all.wait();
 
     let gbuf = graph_mgr.bufs.get_mut(&buf_key).unwrap();
-    gbuf.upload_step_inputs(pb, tp_rank, kv.max_seqs, key, ctx.stream)?;
+    // Every worker has the same batch. Stage the live tokens and both
+    // Engram inputs on each rank, including the ranks that held padding.
+    let input_rank = if replicated { 0 } else { tp_rank };
+    gbuf.upload_step_inputs(pb, input_rank, kv.max_seqs, key, ctx.stream)?;
 
     // Run the dynamic-seqlen metadata kernels EAGERLY into `gbuf.*` (< 0.1 ms total!)
     if key.use_tbo {
@@ -6842,7 +6914,7 @@ fn run_rank_decode_graphed(
             )?
         } else {
             run_decode_graph_body(
-                global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                replicated, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
             )?
         };
         &first_logits
@@ -6881,7 +6953,7 @@ fn run_rank_decode_graphed(
                 )
             } else {
                 run_decode_graph_body(
-                    global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
+                    replicated, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
                 )
             }
         })
@@ -6892,7 +6964,7 @@ fn run_rank_decode_graphed(
         sync.barrier_all.wait();
         if global_rank == 0 {
             tracing::info!(
-                "Captured 40-layer AclGraph {:?} in {:.1}ms (total cached={})",
+                "Captured 40-layer AclGraph {:?} in {:.1}ms (total cached={}, replicated={replicated})",
                 key,
                 t_cap.elapsed().as_secs_f64() * 1000.0,
                 graph_mgr.graphs.len()
@@ -8072,6 +8144,7 @@ fn run_rank_step_eager(
                 ep_comm,
                 (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(t),
                 None,
+                false,
                 tc.n_routed_experts,
                 tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,
@@ -8234,6 +8307,40 @@ mod lm_head_tests {
 #[cfg(test)]
 mod padding_count_tests {
     use super::*;
+
+    #[test]
+    fn replicated_rows_follow_the_bucket_and_match_the_live_prefix() {
+        for &cap in &DECODE_BUCKETS {
+            for q_len in 1..=6 {
+                let rows = cap * q_len;
+                let key = DecodeGraphKey {
+                    b_cap: cap,
+                    q_len,
+                    has_c2: true,
+                    use_qli_c2: false,
+                    use_qli_c1: false,
+                    use_tbo: false,
+                };
+                let perf = ParallelPlan::perf();
+                assert!(!replicate_bucket(perf, key, false));
+                assert!(!replicate_bucket(ParallelPlan::throughput(), key, true));
+                assert!(!replicate_bucket(perf, DecodeGraphKey { use_tbo: true, ..key }, true));
+                assert_eq!(replicate_bucket(perf, key, true), rows <= 3);
+                if !replicate_bucket(perf, key, true) {
+                    continue;
+                }
+                let min = DECODE_BUCKETS.iter().copied().take_while(|&b| b < cap).last().unwrap_or(0) + 1;
+                for b in min..=cap {
+                    let live = b * q_len;
+                    let [n, _] = local_live_counts(live, rows, rows, 0, false);
+                    assert_eq!(n as usize, live);
+                    if live < rows {
+                        assert!(needs_padding_count(key, 1, 8, 0, rows, 0));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn local_counts_cover_every_bucket_and_dummy_replica() {
