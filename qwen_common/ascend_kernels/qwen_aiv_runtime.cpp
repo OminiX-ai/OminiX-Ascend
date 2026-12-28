@@ -75,7 +75,10 @@ void QwenAivRuntime::release() {
     fn_flash_decode_gqa_f16_ = nullptr;
     fn_tts_next_emb_f16_ = nullptr;
     fn_norm_gemv_i8_f16_ = nullptr;
+    fn_cp_gemv_1024_ = nullptr;
+    fn_cp_gemv_proj_ = nullptr;
     fn_qk_rope_flashdecode_f16_ = nullptr;
+    fn_qk_rope_flashdecode_f16_cp_ = nullptr;
     fn_argmax48_embed_f16_ = nullptr;
     fn_cp_sample_proj_accum_f16_ = nullptr;
     fn_snake_beta_f32_ = nullptr;
@@ -138,7 +141,10 @@ bool QwenAivRuntime::init() {
     ok &= load_fn("qwen_fused_flash_decode_gqa_f16", fn_flash_decode_gqa_f16_);
     ok &= load_fn("qwen_fused_tts_next_emb_f16", fn_tts_next_emb_f16_);
     ok &= load_fn("qwen_fused_norm_gemv_i8_f16", fn_norm_gemv_i8_f16_);
+    ok &= load_fn("qwen_cp_gemv_1024", fn_cp_gemv_1024_);
+    ok &= load_fn("qwen_cp_gemv_proj", fn_cp_gemv_proj_);
     ok &= load_fn("qwen_fused_qk_rope_flashdecode_f16", fn_qk_rope_flashdecode_f16_);
+    ok &= load_fn("qwen_fused_qk_rope_flashdecode_f16_cp", fn_qk_rope_flashdecode_f16_cp_);
     ok &= load_fn("qwen_fused_argmax48_embed_f16", fn_argmax48_embed_f16_);
     ok &= load_fn("qwen_fused_cp_sample_proj_accum_f16", fn_cp_sample_proj_accum_f16_);
     ok &= load_fn("qwen_fused_snake_beta_f32", fn_snake_beta_f32_);
@@ -512,7 +518,10 @@ bool QwenAivRuntime::launch_norm_gemv_i8_f16(
     void *x_f16, void *residual_f16, void *res_out_f16, void *gamma_f32, void *norm_out_f16,
     void *w_i8, void *w_scale_f32, void *y_out,
     int32_t N, int32_t K, float eps, int64_t flags) const {
-    if (!ready_ || !fn_norm_gemv_i8_f16_ || N <= 0 || K <= 0) return false;
+    if (!ready_ || !fn_norm_gemv_i8_f16_ || N <= 0 || K <= 0 ||
+        K > 6144 || K % 1024 != 0 || N % 16 != 0) return false;
+    if (K > 2048 && (flags & (GEMV_FLAG_ADD_RESIDUAL | GEMV_FLAG_RMSNORM))) return false;
+    if ((flags & GEMV_FLAG_SWIGLU) && (flags & (GEMV_FLAG_ARGMAX | GEMV_FLAG_OUT_F32))) return false;
     struct Args {
         void *x_f16;
         void *residual_f16;
@@ -531,8 +540,18 @@ bool QwenAivRuntime::launch_norm_gemv_i8_f16(
         static_cast<int64_t>(N), static_cast<int64_t>(K),
         float_to_u64_bits(eps), flags
     };
+    constexpr int64_t norm = GEMV_FLAG_RMSNORM;
+    constexpr int64_t add_norm = GEMV_FLAG_ADD_RESIDUAL | norm;
+    void *kernel = fn_norm_gemv_i8_f16_;
+    if (K == 1024 && (((N == 4096 || N == 2048) && (flags == norm || flags == add_norm)) ||
+                      (N == 3072 && flags == (add_norm | GEMV_FLAG_SWIGLU)))) {
+        kernel = fn_cp_gemv_1024_;
+    } else if (flags == 0 && ((K == 2048 && (N == 1024 || N == 2048)) ||
+                              (K == 3072 && N == 1024))) {
+        kernel = fn_cp_gemv_proj_;
+    }
     return g_cann.aclrtLaunchKernelWithHostArgs(
-               fn_norm_gemv_i8_f16_, 48U, stream, nullptr,
+               kernel, 48U, stream, nullptr,
                &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
@@ -543,7 +562,8 @@ bool QwenAivRuntime::launch_qk_rope_flashdecode_f16(
     void *k_cache_f16, void *v_cache_f16, void *attn_out_f16,
     int32_t B, int32_t n_heads, int32_t n_kv, int32_t head_dim,
     int64_t kv_stride_slots, float eps, float fa_scale) const {
-    if (!ready_ || !fn_qk_rope_flashdecode_f16_ || B <= 0 || n_heads <= 0) return false;
+    if (!ready_ || !fn_qk_rope_flashdecode_f16_ || B <= 0 || n_heads <= 0 ||
+        n_kv <= 0 || n_heads % n_kv != 0 || head_dim != 128 || kv_stride_slots <= 0) return false;
     struct Args {
         void *qkv_f16;
         void *q_norm_w_f32;
@@ -569,8 +589,9 @@ bool QwenAivRuntime::launch_qk_rope_flashdecode_f16(
         kv_stride_slots, float_to_u64_bits(eps), float_to_u64_bits(fa_scale)
     };
     const uint32_t blocks = choose_blocks(B * n_heads, 48U);
+    const bool cp = B == 1 && n_heads == 16 && n_kv == 8 && head_dim == 128 && kv_stride_slots == 17;
     return g_cann.aclrtLaunchKernelWithHostArgs(
-               fn_qk_rope_flashdecode_f16_, blocks, stream, nullptr,
+               cp ? fn_qk_rope_flashdecode_f16_cp_ : fn_qk_rope_flashdecode_f16_, blocks, stream, nullptr,
                &args, sizeof(args), nullptr, 0) == ACL_SUCCESS;
 }
 
@@ -643,7 +664,10 @@ bool QwenAivRuntime::launch_norm_gemm_b_i8_f16(
     void *x_f16, void *residual_f16, void *res_out_f16, void *gamma_f32, void *norm_out_f16,
     void *w_i8, void *w_scale_f32, void *y_out,
     int32_t B, int32_t N, int32_t K, float eps, int64_t flags) const {
-    if (!ready_ || !fn_norm_gemm_b_i8_f16_ || B <= 0 || B > 16 || N <= 0 || K <= 0) return false;
+    if (!ready_ || !fn_norm_gemm_b_i8_f16_ || B <= 0 || B > 16 || N <= 0 ||
+        N % 16 != 0 || K <= 0 || K > 6144 || K % 1024 != 0) return false;
+    if (K > 2048 && (flags & (GEMV_FLAG_ADD_RESIDUAL | GEMV_FLAG_RMSNORM))) return false;
+    if ((flags & GEMV_FLAG_SWIGLU) && (flags & GEMV_FLAG_OUT_F32)) return false;
     struct Args {
         void *x_f16; void *residual_f16; void *res_out_f16; void *gamma_f32; void *norm_out_f16;
         void *w_i8; void *w_scale_f32; void *y_out;

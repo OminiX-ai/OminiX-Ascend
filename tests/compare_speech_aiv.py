@@ -12,20 +12,24 @@ def kernel_pair(dev, bins, op):
     return [dev.function(b, 'qwen_fused_' + op + '_f16') for b in bins]
 
 
-def attention(dev, bins, args, fused):
+def attention(dev, bins, args, fused, cp=False):
     op = 'qk_rope_flashdecode' if fused else 'flash_decode_gqa'
     funcs = kernel_pair(dev, bins, op)
     rng = np.random.default_rng(1313)
     cases = [(1, 16, 8, 128, p) for p in (0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 128, 255, 512, 1023)]
     cases += [(b, 16, 8, 128, p) for b in (2, 4, 8, 16) for p in (1, 15, 63, 129)]
     cases += [(1, 8, 8, 128, 42), (4, 16, 4, 128, 33), (8, 16, 2, 128, 80)]
+    if cp:
+        funcs[1] = dev.function(bins[1], 'qwen_fused_qk_rope_flashdecode_f16_cp')
+        cases = [(1, 16, 8, 128, pos) for pos in range(17)]
+        op += '_cp'
     if not fused:
         cases += [(3, 12, 3, d, 58) for d in (16, 32, 48, 64, 80, 96, 112)]
     for batch, heads, kv, d, pos in cases:
         with Buffers(dev) as buf:
             def fp16(*shape):
                 return rng.standard_normal(shape).astype(np.float16)
-            slots = pos + 4
+            slots = 17 if cp else pos + 4
             qkv = fp16(batch, heads + (2 * kv if fused else 0), d)
             k = fp16(batch, slots, kv, d)
             v = fp16(batch, slots, kv, d)
@@ -147,7 +151,7 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--group', choices=['all', 'flash', 'rope', 'encoder', 'vocoder'], default='all')
+    parser.add_argument('--group', choices=['all', 'cp', 'flash', 'rope', 'encoder', 'vocoder'], default='all')
     args = parser.parse_args()
     header = 'qwen_common/ascend_kernels/qwen_aiv_kernels_elf.h'
     print('kernel,batch,heads,kv_heads,dim,pos,bytes,differences,trials,launches,base_us,new_us,speedup')
@@ -159,6 +163,8 @@ def main():
             vocoder(dev, bins, args)
         if args.group in ('all', 'rope'):
             attention(dev, bins, args, True)
+        if args.group in ('all', 'cp'):
+            attention(dev, bins, args, True, cp=True)
         if args.group in ('all', 'flash'):
             attention(dev, bins, args, False)
 

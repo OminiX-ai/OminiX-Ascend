@@ -15,7 +15,7 @@ echo "Saving builds and results under $out"
 export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 q=qwen_common/ascend_kernels
 mkdir -p "$work/$q"
-cp "$src/$q/weight_quant.h" "$work/$q/"
+cp "$src/$q/weight_quant.h" "$src/$q/cp_gemv.h" "$work/$q/"
 
 # Compile only private copies. The caller's checkout and generated headers
 # are read-only inputs. CANN 9.3.0 is required to reproduce the exact bytes.
@@ -46,6 +46,8 @@ if [[ $group != visual ]]; then
         --device "$device" --trials "$trials" --speech | tee "$out/weight_speech.csv"
     compare speech "$out/reference"
     compare tts_projection "$base"
+    python3 -u "$here/compare_tts_gemv_aiv.py" "$base" "$work" \
+        --device "$device" --trials "$trials" --large | tee "$out/tts_gemv.csv"
 fi
 if [[ $group != speech ]]; then
     cp "$src/$q/ulysses_qkv_pack.h" "$work/$q/"

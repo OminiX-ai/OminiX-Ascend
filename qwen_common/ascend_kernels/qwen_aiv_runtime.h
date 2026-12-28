@@ -201,7 +201,7 @@ public:
 
 
     // ------------------------------------------------------------------------
-    // Kernel 11: 48-Core Overflow-Proof Fold-Add INT8 GEMV (1,556 GB/s HBM2E!)
+    // Kernel 11: INT8 GEMV with optional normalization, SwiGLU or argmax
     // ------------------------------------------------------------------------
     bool launch_norm_gemv_i8_f16(
         aclrtStream stream,
@@ -283,7 +283,10 @@ private:
     void *fn_flash_decode_gqa_f16_ = nullptr;
     void *fn_tts_next_emb_f16_ = nullptr;
     void *fn_norm_gemv_i8_f16_ = nullptr;
+    void *fn_cp_gemv_1024_ = nullptr;
+    void *fn_cp_gemv_proj_ = nullptr;
     void *fn_qk_rope_flashdecode_f16_ = nullptr;
+    void *fn_qk_rope_flashdecode_f16_cp_ = nullptr;
     void *fn_argmax48_embed_f16_ = nullptr;
     void *fn_cp_sample_proj_accum_f16_ = nullptr;
     void *fn_snake_beta_f32_ = nullptr;

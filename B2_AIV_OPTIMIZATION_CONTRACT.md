@@ -22,6 +22,8 @@ All 82 tests in the clean aarch64 workspace passed with the DeepSeek KV address 
 
 The B2 GLM prefix run matched all 91,163,560 bytes in TP8 and 182,327,120 bytes in DP2/TP4 across all four processes per mode. The two DeepSeek vector experiments covered 30 shapes, 2,176 paired timing groups and 19,584 measured forward calls. The vector option beat the original operators on 26 shapes. Each chip type also passed 151 weighted restoration checks.
 
+The second B2 media run matched 4,480,183,554 bytes across 932 cases. Four fresh process groups in baseline–candidate–candidate–baseline order produced identical 14-clip transcripts and nine WAVs. The median warm single stream took 416 ms for a 4.97 s sample, down from 449 ms. Eight-stream generation fell from 610 to 491 ms.
+
 ## 4. Architecture target
 
 ```text
@@ -71,9 +73,10 @@ The B2 GLM prefix run matched all 91,163,560 bytes in TP8 and 182,327,120 bytes 
    - [x] Verify speech weight conversion with real checkpoint bytes on both chips.
    - [x] Check the DeepSeek replay allocator, KV bounds and compressed carry boundaries in Rust.
    - [x] Evaluate B2 vector rank and expert grouping with full graph replays.
-   - [ ] Compare speech GEMV and code predictor changes on B2.
+   - [x] Compare speech GEMV and code predictor changes on B2.
    - [ ] Check buffer lifetimes for the GLM and DeepSeek expert paths and the DSpark top-3 packet.
    - [ ] Test a full-depth GLM text and MTP fixture if device memory permits.
+   - [ ] Compare the Mistral MXFP4 expert layouts on B2 with an independent CPU reference and the existing kernels.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -150,6 +153,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 - 2026-12-27. Retain ACLNN expert restoration. Against the short expert path the two custom variants lost on 8 of 13 and 5 of 7 relevant shapes. Retain only 64-token contexts from these older trials.
 - 2026-12-27. Run the 30-shape B2 sweep after replacing the unsafe synthetic block layout. Check greedy choices and top-three log probabilities before timing each configuration. Record vector, sparse and padding variants separately.
 
+- 2026-12-27. Keep generic speech projections for unsupported shapes. Specialize the fixed code predictor dimensions and the 17-slot decode cache. Refill scales between long SwiGLU tiles and compare those widths with safe slices of the previous implementation.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -174,6 +179,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - Weight loading uses `qwen_common/qwen_{gguf_reader,speech_weights,cann_weight_loader}.h`, `qwen_common/ascend_kernels/weight_quant.h` and `qwen_image21/weight_load_barrier.h`. See `tests/check_weight_loaders.sh`, `tests/compare_weight_quant_aiv.py` and `{weight_quant,weight_upload,speech_load,image_load}.csv`.
 - For address validation see `deepseek-v41-ascend/src/model.rs` and `src/bin/parity_check.rs`. Run `cargo test -p deepseek-v41-ascend --lib kv_address_tests` and `cargo test -p deepseek-v41-ascend --bin dsv41-parity-check replay_blocks`.
 - Run `python3 docs/benchmarks/910b/check_replays.py` to validate `910b2/deepseek_{combine,vector}_graph.csv` and the two `glm_fixture.csv` files. The restoration microbenchmarks are in `moe_combine_experiment.csv`.
+- Speech GEMV and code predictor. `qwen_common/ascend_kernels/{cp_gemv.h,qwen_aiv_kernels.cpp,qwen_aiv_runtime.cpp}`, `tests/compare_tts_gemv_aiv.py` and `docs/benchmarks/910b/910b2/{speech_decode,speech_final,tts_gemv,tts_projection_final}.csv`.
 
 ## 11. Session boot checklist
 

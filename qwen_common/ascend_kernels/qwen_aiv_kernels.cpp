@@ -1836,9 +1836,8 @@ extern "C" __global__ __aicore__ void qwen_fused_tts_next_emb_f16(
 
 // =============================================================================
 // Kernel 11: qwen_fused_norm_gemv_i8_f16
-// 48-Core Zero-Stall Overflow-Proof Fold-Add INT8 GEMV (1,556 GB/s HBM2E!)
-// Preloads scales and defers output write outside the pipelined tile loop
-// (zero PIPE_ALL stalls inside tile loop for all N <= 12288)!
+// Fold the halves of each 2048-wide row in a single weight tile.
+// For larger K use ordered 1024-element partial products.
 // =============================================================================
 extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     GM_ADDR x_f16,
@@ -1872,34 +1871,39 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     const bool emit_norm = (flags & (1LL << 4)) != 0;
     const bool out_f32   = (flags & (1LL << 5)) != 0;
 
+    if ((do_swiglu && (do_argmax || out_f32)) || (K > 2048 && (has_res || do_norm))) return;
+
     const int32_t bid  = static_cast<int32_t>(GetBlockIdx());
     const int32_t bnum = static_cast<int32_t>(GetBlockNum());
 
     constexpr int32_t RT = 16;
     constexpr int32_t KT = 1024;
-    constexpr int32_t MAX_PRELOAD = 256; // covers all N <= 12288 on 48 cores!
-    const int32_t k_chunks = K / KT;
+    constexpr int32_t MAX_PRELOAD = 256;
+    const bool wide = K == 2048;
+    const int32_t width = wide ? K : KT;
+    const int32_t k_chunks = wide ? 1 : K / KT;
 
     TPipe pipe;
     TQue<QuePosition::VECIN, 2> qW;
     TBuf<TPosition::VECCALC> bufX16, bufWf16, bufAcc, bufProd;
-    TBuf<TPosition::VECCALC> bufRed, bufAccF32, bufGateF32, bufTmp16;
+    TBuf<TPosition::VECCALC> bufRed, bufAccF32;
     TBuf<TPosition::VECCALC> bufScale, bufScaleUp, bufOutBuf, bufWork, bufSc;
 
-    pipe.InitBuffer(qW,         2, RT * KT * sizeof(int8_t));      // 32 KB
-    pipe.InitBuffer(bufX16,     K * sizeof(half));                 // <= 12 KB
-    pipe.InitBuffer(bufWf16,    RT * KT * sizeof(half));           // 32 KB (reused as u_xf [K] F32!)
-    pipe.InitBuffer(bufAcc,     RT * KT * sizeof(half));           // 32 KB (reused as u_tmp [K] F32!)
-    pipe.InitBuffer(bufProd,    RT * KT * sizeof(half));           // 32 KB (reused as u_rf [2048] F32!)
-    pipe.InitBuffer(bufRed,     RT * 2 * sizeof(half));            // 64 B
-    pipe.InitBuffer(bufAccF32,  RT * sizeof(float));               // 64 B
-    pipe.InitBuffer(bufGateF32, RT * sizeof(float));               // 64 B
-    pipe.InitBuffer(bufTmp16,   RT * sizeof(float));               // 64 B
-    pipe.InitBuffer(bufScale,   MAX_PRELOAD * sizeof(float));      // 1 KB
-    pipe.InitBuffer(bufScaleUp, MAX_PRELOAD * sizeof(float));      // 1 KB
-    pipe.InitBuffer(bufOutBuf,  MAX_PRELOAD * sizeof(float));      // 1 KB (holds 256 f32 or 512 f16!)
-    pipe.InitBuffer(bufWork,    2048);                             // 2 KB
-    pipe.InitBuffer(bufSc,      64);                               // 64 B -> Total <= 146 KB < 192 KB!
+    // At K=2048 both weight tiles and their FP16 conversion use 128 KiB.
+    // The half-width accumulator and the normalization buffers fit alongside
+    // them in the 192 KiB unified buffer. Reuse the large tiles in phase 1.
+    pipe.InitBuffer(qW,        2, RT * width * sizeof(int8_t));
+    pipe.InitBuffer(bufX16,    K * sizeof(half));
+    pipe.InitBuffer(bufWf16,   RT * width * sizeof(half));
+    pipe.InitBuffer(bufAcc,    RT * KT * sizeof(half));
+    pipe.InitBuffer(bufProd,   K <= 2048 ? K * sizeof(float) : RT * KT * sizeof(half));
+    pipe.InitBuffer(bufRed,    2 * MAX_PRELOAD * sizeof(half));
+    pipe.InitBuffer(bufAccF32, 2 * MAX_PRELOAD * sizeof(float));
+    pipe.InitBuffer(bufScale,   MAX_PRELOAD * sizeof(float));
+    pipe.InitBuffer(bufScaleUp, MAX_PRELOAD * sizeof(float));
+    pipe.InitBuffer(bufOutBuf,  MAX_PRELOAD * sizeof(float));
+    pipe.InitBuffer(bufWork,   2048);
+    pipe.InitBuffer(bufSc,     64);
 
     LocalTensor<half>     xLoc      = bufX16.Get<half>();
     LocalTensor<half>     wf16      = bufWf16.Get<half>();
@@ -1907,12 +1911,9 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     LocalTensor<half>     prod      = bufProd.Get<half>();
     LocalTensor<half>     red       = bufRed.Get<half>();
     LocalTensor<float>    accF32    = bufAccF32.Get<float>();
-    LocalTensor<float>    gateF32   = bufGateF32.Get<float>();
-    LocalTensor<float>    tmpF32    = bufTmp16.Get<float>();
     LocalTensor<float>    scaleAll  = bufScale.Get<float>();
     LocalTensor<float>    scaleUp   = bufScaleUp.Get<float>();
     LocalTensor<half>     outBuf16  = bufOutBuf.Get<half>();
-    LocalTensor<float>    outBuf32  = bufOutBuf.Get<float>();
     LocalTensor<float>    u_work    = bufWork.Get<float>();
     LocalTensor<float>    u_sc      = bufSc.Get<float>();
     LocalTensor<uint32_t> u_sc_u32  = bufSc.Get<uint32_t>();
@@ -1934,11 +1935,11 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     int32_t row_end = row_start + rows_per_core;
     if (row_end > N) row_end = N;
     const int32_t my_rows = row_end - row_start;
-    const int32_t r_tiles = (my_rows + RT - 1) / RT;
+    const int32_t r_tiles = my_rows / RT;
     const bool preload_all = (my_rows <= MAX_PRELOAD);
 
     // -------------------------------------------------------------------------
-    // Phase 1: Optional Residual Add + RMSNorm + Overflow-Proof Dynamic Scaling
+    // Phase 1. Optional residual addition and RMSNorm followed by scaling.
     // -------------------------------------------------------------------------
     GlobalTensor<half> gX;
     gX.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x_f16), K);
@@ -1954,20 +1955,19 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     const int32_t total_tiles = r_tiles * halves * k_chunks;
 
     auto enqueue_tile = [&](int32_t t_idx) __aicore__ {
-        int32_t kc   = t_idx % k_chunks;
-        int32_t rem  = t_idx / k_chunks;
-        int32_t hidx = rem % halves;
-        int32_t rt   = rem / halves;
-        int32_t r0   = rt * RT;
-        int32_t r_cnt = (r0 + RT <= my_rows) ? RT : (my_rows - r0);
+        const int32_t kc   = k_chunks == 1 ? 0 : t_idx % k_chunks;
+        const int32_t rem  = k_chunks == 1 ? t_idx : t_idx / k_chunks;
+        const int32_t hidx = do_swiglu ? (rem & 1) : 0;
+        const int32_t rt   = do_swiglu ? (rem >> 1) : rem;
+        const int32_t r0   = rt * RT;
         int64_t base_row = static_cast<int64_t>(hidx) * N + row_start + r0;
 
         LocalTensor<int8_t> wIn = qW.AllocTensor<int8_t>();
         if (k_chunks == 1) {
-            DataCopy(wIn, gW[base_row * K], r_cnt * KT);
+            DataCopy(wIn, gW[base_row * K], RT * width);
         } else {
             DataCopyParams cp;
-            cp.blockCount = static_cast<uint16_t>(r_cnt);
+            cp.blockCount = static_cast<uint16_t>(RT);
             cp.blockLen   = static_cast<uint16_t>(KT / 32);
             cp.srcStride  = static_cast<uint16_t>((K - KT) / 32);
             cp.dstStride  = 0;
@@ -1976,55 +1976,56 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
         qW.EnQue(wIn);
     };
 
-    // Overlap scale preload AND weight tile #0 DMA with xLoc load + Phase 1 compute!
+    // Small projections can stage their entire per-core scale slice.
     if (preload_all) {
         DataCopy(scaleAll, gS[row_start], my_rows);
         if (do_swiglu) {
             DataCopy(scaleUp, gS[static_cast<int64_t>(N) + row_start], my_rows);
         }
     }
-    PipeBarrier<PIPE_ALL>();
-    enqueue_tile(0);
-
-    LocalTensor<float> u_xf  = bufWf16.Get<float>();
+    // Read all normalization inputs together. This range is disjoint
+    // from the first 2048 floats used for the sum of squares.
+    LocalTensor<half> u_r16 = bufAcc.Get<half>()[8192];
+    LocalTensor<float> u_xf = bufWf16.Get<float>();
     LocalTensor<float> u_tmp = bufAcc.Get<float>();
-    LocalTensor<float> u_rf  = bufProd.Get<float>();
-
-    float amax = 0.0f;
-    Cast(u_xf, xLoc, RoundMode::CAST_NONE, K);
-    PipeBarrier<PIPE_V>();
-
-    if (has_res && K <= 2048) {
+    LocalTensor<float> u_rf = bufProd.Get<float>();
+    if (has_res) {
         GlobalTensor<half> gRes;
         gRes.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(residual_f16), K);
-        LocalTensor<half> u_r16 = bufAcc.Get<half>()[8192];
         DataCopy(u_r16, gRes, K);
-        PipeBarrier<PIPE_ALL>();
-        Cast(u_rf, u_r16, RoundMode::CAST_NONE, K);
-        PipeBarrier<PIPE_V>();
-        Add(u_xf, u_xf, u_rf, K);
-        PipeBarrier<PIPE_V>();
-        Cast(xLoc, u_xf, RoundMode::CAST_RINT, K);
-        PipeBarrier<PIPE_ALL>();
-        if (bid == 0 && res_out_f16 != nullptr) {
-            GlobalTensor<half> gResOut;
-            gResOut.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(res_out_f16), K);
-            DataCopy(gResOut, xLoc, K);
-            PipeBarrier<PIPE_ALL>();
-        }
-        Cast(u_xf, xLoc, RoundMode::CAST_NONE, K);
-        PipeBarrier<PIPE_V>();
     }
-
-    if (do_norm && K <= 2048) {
+    if (do_norm) {
         GlobalTensor<float> gGam;
         gGam.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gamma_f32), K);
         DataCopy(u_rf, gGam, K);
+    }
+    PipeBarrier<PIPE_ALL>();
+    enqueue_tile(0);
+    if (has_res) {
+        Add(xLoc, xLoc, u_r16, K);
+        PipeBarrier<PIPE_V>();
+        if (bid == 0 && res_out_f16 != nullptr) {
+            GlobalTensor<half> gResOut;
+            gResOut.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(res_out_f16), K);
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(gResOut, xLoc, K);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+    Cast(u_xf, xLoc, RoundMode::CAST_NONE, K);
+    PipeBarrier<PIPE_V>();
+    if (do_norm) {
         Mul(u_tmp, u_xf, u_xf, K);
         PipeBarrier<PIPE_V>();
         ReduceSum(u_sc, u_tmp, u_work, K);
+        PipeBarrier<PIPE_V>();
+        Muls(u_sc, u_sc, 1.0f / static_cast<float>(K), 1);
+        PipeBarrier<PIPE_V>();
+        Adds(u_sc, u_sc, eps, 1);
+        PipeBarrier<PIPE_V>();
+        Sqrt(u_sc, u_sc, 1);
         PipeBarrier<PIPE_ALL>();
-        float inv_rms = 1.0f / vec_sqrt_scalar(u_sc, u_sc.GetValue(0) / static_cast<float>(K) + eps);
+        float inv_rms = 1.0f / u_sc.GetValue(0);
         Muls(u_xf, u_xf, inv_rms, K);
         PipeBarrier<PIPE_V>();
         Mul(u_xf, u_xf, u_rf, K);
@@ -2041,19 +2042,20 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
         PipeBarrier<PIPE_V>();
     }
 
-    // Overflow-proof scaling: max(|x|) <= 1/16 -> |sum W_i8 * x| <= 48768 < 65504
+    // With absolute weights <= 127 and K <= 6144, scaling to 1/16
+    // keeps the magnitude of the dot product below 65504.
     Abs(u_tmp, u_xf, K);
     PipeBarrier<PIPE_V>();
     ReduceMax(u_sc, u_tmp, u_work, K, false);
     PipeBarrier<PIPE_ALL>();
-    amax = u_sc.GetValue(0);
+    const float amax = u_sc.GetValue(0);
     const float x_mult = (amax > 0.0f) ? (amax * 16.0f) : 1.0f;
     const float inv_x  = (amax > 0.0f) ? (1.0f / x_mult) : 0.0f;
     Muls(u_xf, u_xf, inv_x, K);
     PipeBarrier<PIPE_V>();
     Cast(xLoc, u_xf, RoundMode::CAST_NONE, K);
     if (preload_all) {
-        // Fold x_mult directly into preloaded scales ONCE -> saves 1 Muls per tile!
+        // Adjust all scales once for this input.
         Muls(scaleAll, scaleAll, x_mult, my_rows);
         if (do_swiglu) {
             Muls(scaleUp, scaleUp, x_mult, my_rows);
@@ -2062,7 +2064,7 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
     PipeBarrier<PIPE_ALL>();
 
     // -------------------------------------------------------------------------
-    // Phase 2: ZERO-STALL 48-Core Double-Buffered Fold-Add INT8 GEMV
+    // Phase 2. Overlap the next weight transfer with the current product.
     // -------------------------------------------------------------------------
     GlobalTensor<half>     gY16;
     GlobalTensor<float>    gY32;
@@ -2080,27 +2082,26 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
 
     float best_val = -3.4e38f;
     int32_t best_idx = 0;
-    int32_t loaded_s_chunk = -1;
+    // Stage the scalar FP16 dot products. Convert and apply scales to a
+    // whole output chunk, preserving the original FP16 reduction tree.
     for (int32_t t = 0; t < total_tiles; ++t) {
-        int32_t kc   = t % k_chunks;
-        int32_t rem  = t / k_chunks;
-        int32_t hidx = rem % halves;
-        int32_t rt   = rem / halves;
-        int32_t r0   = rt * RT;
-        int32_t r_cnt = (r0 + RT <= my_rows) ? RT : (my_rows - r0);
+        const int32_t kc   = k_chunks == 1 ? 0 : t % k_chunks;
+        const int32_t rem  = k_chunks == 1 ? t : t / k_chunks;
+        const int32_t hidx = do_swiglu ? (rem & 1) : 0;
+        const int32_t rt   = do_swiglu ? (rem >> 1) : rem;
+        const int32_t r0   = rt * RT;
         int32_t k_off = kc * KT;
 
-        if (!preload_all && kc == 0 && hidx == 0) {
-            int32_t s_chunk = r0 / MAX_PRELOAD;
-            if (s_chunk != loaded_s_chunk) {
-                int32_t s_base = s_chunk * MAX_PRELOAD;
-                int32_t s_cnt  = my_rows - s_base;
-                if (s_cnt > MAX_PRELOAD) s_cnt = MAX_PRELOAD;
-                DataCopy(scaleAll, gS[row_start + s_base], s_cnt);
-                PipeBarrier<PIPE_ALL>();
-                Muls(scaleAll, scaleAll, x_mult, s_cnt);
-                loaded_s_chunk = s_chunk;
-            }
+        const int32_t s_off = r0 % MAX_PRELOAD;
+        if (!preload_all && s_off == 0 && kc == 0 && hidx == 0) {
+            int32_t count = my_rows - r0;
+            if (count > MAX_PRELOAD) count = MAX_PRELOAD;
+            PipeBarrier<PIPE_ALL>();
+            DataCopy(scaleAll, gS[row_start + r0], count);
+            if (do_swiglu) DataCopy(scaleUp, gS[static_cast<int64_t>(N) + row_start + r0], count);
+            PipeBarrier<PIPE_ALL>();
+            Muls(scaleAll, scaleAll, x_mult, count);
+            if (do_swiglu) Muls(scaleUp, scaleUp, x_mult, count);
         }
 
         if (t + 1 < total_tiles) {
@@ -2108,118 +2109,120 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemv_i8_f16(
         }
 
         LocalTensor<int8_t> wDeq = qW.DeQue<int8_t>();
-        Cast(wf16, wDeq, RoundMode::CAST_NONE, r_cnt * KT);
+        Cast(wf16, wDeq, RoundMode::CAST_NONE, RT * width);
         qW.FreeTensor(wDeq);
         PipeBarrier<PIPE_V>();
 
-        if (kc == 0) {
-            for (int32_t c = 0; c < 8; ++c) {
-                Mul(acc[c * 128], wf16[c * 128], xLoc[k_off + c * 128], 128, r_cnt, mulP);
-            }
-        } else {
-            for (int32_t c = 0; c < 8; ++c) {
-                Mul(prod[c * 128], wf16[c * 128], xLoc[k_off + c * 128], 128, r_cnt, mulP);
+        if (wide) {
+            // Keep the FP16 reduction tree used by the two 1024-wide tiles.
+            BinaryRepeatParams wideMul(1, 1, 1, 128, 128, 0);
+            BinaryRepeatParams wideAdd(1, 1, 1, 64, 128, 128);
+#pragma unroll
+            for (int32_t c = 0; c < 16; ++c) {
+                Mul(wf16[c * 128], wf16[c * 128], xLoc[c * 128], 128, RT, wideMul);
             }
             PipeBarrier<PIPE_V>();
-            Add(acc, acc, prod, r_cnt * KT);
+#pragma unroll
+            for (int32_t c = 0; c < 8; ++c) {
+                Add(acc[c * 128], wf16[c * 128], wf16[(c + 8) * 128], 128, RT, wideAdd);
+            }
+        } else if (kc == 0) {
+#pragma unroll
+            for (int32_t c = 0; c < 8; ++c) {
+                Mul(acc[c * 128], wf16[c * 128], xLoc[k_off + c * 128], 128, RT, mulP);
+            }
+        } else {
+#pragma unroll
+            for (int32_t c = 0; c < 8; ++c) {
+                Mul(prod[c * 128], wf16[c * 128], xLoc[k_off + c * 128], 128, RT, mulP);
+            }
+            PipeBarrier<PIPE_V>();
+            Add(acc, acc, prod, RT * KT);
         }
 
         if (kc == k_chunks - 1) {
             PipeBarrier<PIPE_V>();
+#pragma unroll
             for (int32_t c = 0; c < 4; ++c) {
-                Add(acc[c * 128], acc[c * 128], acc[(c + 4) * 128], 128, r_cnt, foldP);
+                Add(acc[c * 128], acc[c * 128], acc[(c + 4) * 128], 128, RT, foldP);
             }
             PipeBarrier<PIPE_V>();
+#pragma unroll
             for (int32_t c = 0; c < 2; ++c) {
-                Add(acc[c * 128], acc[c * 128], acc[(c + 2) * 128], 128, r_cnt, foldP);
+                Add(acc[c * 128], acc[c * 128], acc[(c + 2) * 128], 128, RT, foldP);
             }
             PipeBarrier<PIPE_V>();
-            Add(acc[0], acc[0], acc[128], 128, r_cnt, foldP);
+            Add(acc[0], acc[0], acc[128], 128, RT, foldP);
             PipeBarrier<PIPE_V>();
-            WholeReduceSum(red, acc, 128, r_cnt, 1, 1, 64);
-            PipeBarrier<PIPE_V>();
-            Cast(accF32, red, RoundMode::CAST_NONE, RT);
-            PipeBarrier<PIPE_V>();
+            WholeReduceSum(red[hidx * MAX_PRELOAD + s_off], acc, 128, RT, 1, 1, 64);
+            if (hidx + 1 != halves || (s_off + RT != MAX_PRELOAD && r0 + RT != my_rows)) continue;
 
-            int32_t s_off = preload_all ? r0 : (r0 - loaded_s_chunk * MAX_PRELOAD);
-            if (hidx == 0) {
-                Mul(accF32, accF32, scaleAll[s_off], RT);
-            } else {
-                Mul(accF32, accF32, scaleUp[s_off], RT);
-            }
+            const int32_t count = s_off + RT;
+            const int32_t begin = row_start + r0 - s_off;
             PipeBarrier<PIPE_V>();
-
+            Cast(accF32, red, RoundMode::CAST_NONE, count);
             if (do_swiglu) {
-                if (hidx == 0) {
-                    Adds(gateF32, accF32, 0.0f, RT);
-                    PipeBarrier<PIPE_V>();
-                } else {
-                    Muls(tmpF32, gateF32, -1.0f, RT);
-                    PipeBarrier<PIPE_V>();
-                    Exp(tmpF32, tmpF32, RT);
-                    PipeBarrier<PIPE_V>();
-                    Adds(tmpF32, tmpF32, 1.0f, RT);
-                    PipeBarrier<PIPE_V>();
-                    Div(tmpF32, gateF32, tmpF32, RT);
-                    PipeBarrier<PIPE_V>();
-                    Mul(tmpF32, tmpF32, accF32, RT);
-                    PipeBarrier<PIPE_V>();
-                    Cast(outBuf16[r0], tmpF32, RoundMode::CAST_RINT, RT);
-                    // ZERO PIPE_ALL stall! Output flushed once at the end!
-                }
-            } else if (do_argmax) {
-                ReduceMax(u_sc, accF32, u_work, r_cnt, true);
+                Cast(accF32[MAX_PRELOAD], red[MAX_PRELOAD], RoundMode::CAST_NONE, count);
+            }
+            PipeBarrier<PIPE_V>();
+            Mul(accF32, accF32, scaleAll, count);
+            if (do_swiglu) {
+                Mul(scaleUp, accF32[MAX_PRELOAD], scaleUp, count);
+                PipeBarrier<PIPE_V>();
+                // The original gate copy adds positive zero.
+                Adds(accF32, accF32, 0.0f, count);
+                PipeBarrier<PIPE_V>();
+                Muls(u_tmp, accF32, -1.0f, count);
+                PipeBarrier<PIPE_V>();
+                Exp(u_tmp, u_tmp, count);
+                PipeBarrier<PIPE_V>();
+                Adds(u_tmp, u_tmp, 1.0f, count);
+                PipeBarrier<PIPE_V>();
+                Div(u_tmp, accF32, u_tmp, count);
+                PipeBarrier<PIPE_V>();
+                Mul(accF32, u_tmp, scaleUp, count);
+            }
+            PipeBarrier<PIPE_V>();
+
+            if (do_argmax) {
+                ReduceMax(u_sc, accF32, u_work, count, true);
                 PipeBarrier<PIPE_ALL>();
-                float v = u_sc.GetValue(0);
-                int32_t local_i = static_cast<int32_t>(u_sc_u32.GetValue(1));
-                if (v > best_val) {
-                    best_val = v;
-                    best_idx = row_start + r0 + local_i;
+                const float value = u_sc.GetValue(0);
+                if (value > best_val) {
+                    best_val = value;
+                    best_idx = begin + static_cast<int32_t>(u_sc_u32.GetValue(1));
                 }
             } else if (out_f32) {
-                if (preload_all) {
-                    Adds(outBuf32[r0], accF32, 0.0f, RT);
-                } else {
-                    PipeBarrier<PIPE_ALL>();
-                    DataCopy(gY32[row_start + r0], accF32, RT);
-                    PipeBarrier<PIPE_ALL>();
-                }
+                if (preload_all) Adds(accF32, accF32, 0.0f, count);
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(gY32[begin], accF32, count);
             } else {
-                if (preload_all) {
-                    Cast(outBuf16[r0], accF32, RoundMode::CAST_RINT, RT);
-                } else {
-                    Cast(outBuf16[0], accF32, RoundMode::CAST_RINT, RT);
-                    PipeBarrier<PIPE_ALL>();
-                    DataCopy(gY16[row_start + r0], outBuf16[0], RT);
-                    PipeBarrier<PIPE_ALL>();
-                }
+                Cast(outBuf16, accF32, RoundMode::CAST_RINT, count);
+                PipeBarrier<PIPE_ALL>();
+                DataCopy(gY16[begin], outBuf16, count);
             }
         }
     }
 
-    PipeBarrier<PIPE_ALL>();
     if (do_argmax) {
         u_sc.SetValue(0, best_val);
         u_sc_u32.SetValue(1, static_cast<uint32_t>(best_idx));
         PipeBarrier<PIPE_ALL>();
         DataCopy(gArg[bid * 8], u_sc_u32, 8);
-    } else if (preload_all) {
-        if (out_f32) {
-            DataCopy(gY32[row_start], outBuf32, my_rows);
-        } else {
-            DataCopy(gY16[row_start], outBuf16, my_rows);
-        }
     }
     PipeBarrier<PIPE_ALL>();
 }
 
 // =============================================================================
-// Kernel 12 (v2): qwen_fused_qk_rope_flashdecode_f16
-// High-throughput vectorized FlashDecode (TILE_S=32, barrier-free disjoint Muls
-// + 5-step log2 vector tree reduction, ReduceMax/ReduceSum, and GQA-2 KV-head
-// sharing for B>=2 cutting KV HBM reads & Casts in HALF!).
+#include "cp_gemv.h"
+
 // =============================================================================
-extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
+// Kernel 12. QK normalization, RoPE, KV writes and flash decoding.
+// For the code predictor, 16 history rows plus the current row always
+// fit into one tile. All other shapes use the general decoder.
+// =============================================================================
+template <bool Short>
+__aicore__ inline void qwen_flash_impl(
     GM_ADDR qkv_f16,
     GM_ADDR q_norm_w_f32,
     GM_ADDR k_norm_w_f32,
@@ -2237,11 +2240,13 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
     uint64_t eps_bits,
     uint64_t scale_bits)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t B        = static_cast<int32_t>(B64);
-    const int32_t n_heads  = static_cast<int32_t>(n_heads64);
-    const int32_t n_kv     = static_cast<int32_t>(n_kv64);
-    const int32_t head_dim = static_cast<int32_t>(head_dim64);
+    if constexpr (Short) {
+        if (B64 != 1 || n_heads64 != 16 || n_kv64 != 8 || head_dim64 != 128 || kv_stride_slots != 17) return;
+    }
+    const int32_t B        = Short ? 1 : static_cast<int32_t>(B64);
+    const int32_t n_heads  = Short ? 16 : static_cast<int32_t>(n_heads64);
+    const int32_t n_kv     = Short ? 8 : static_cast<int32_t>(n_kv64);
+    const int32_t head_dim = Short ? 128 : static_cast<int32_t>(head_dim64);
     if (B <= 0 || n_heads <= 0 || n_kv <= 0 || n_heads % n_kv != 0 || head_dim != 128) {
         return;
     }
@@ -2361,8 +2366,14 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
             Mul(u_tmp, v, v, HD);
             PipeBarrier<PIPE_V>();
             ReduceSum(u_sc, u_tmp, u_work, HD);
+            PipeBarrier<PIPE_V>();
+            Muls(u_sc, u_sc, inv_hd, 1);
+            PipeBarrier<PIPE_V>();
+            Adds(u_sc, u_sc, eps, 1);
+            PipeBarrier<PIPE_V>();
+            Sqrt(u_sc, u_sc, 1);
             PipeBarrier<PIPE_ALL>();
-            float inv_r = 1.0f / vec_sqrt_scalar(u_sc, u_sc.GetValue(0) * inv_hd + eps);
+            float inv_r = 1.0f / u_sc.GetValue(0);
             Muls(v, v, inv_r, HD);
             PipeBarrier<PIPE_V>();
             Mul(v, v, w, HD);
@@ -2494,7 +2505,7 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
     };
 
     // Share KV loads when the per-head version would require multiple waves.
-    const bool use_gqa2_pair = (B * n_heads > bnum && group == 2);
+    const bool use_gqa2_pair = !Short && (B * n_heads > bnum && group == 2);
     if (use_gqa2_pair) {
         const int32_t total_kv_items = B * n_kv;
         for (int32_t item = bid; item < total_kv_items; item += bnum) {
@@ -2503,7 +2514,7 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
             const int32_t h0 = kh * 2;
             const int32_t h1 = h0 + 1;
             const int32_t pos = u_meta.GetValue(b);
-            if (pos < 0 || pos >= kv_stride_slots) continue;
+            if (pos < 0 || pos >= kv_stride_slots || (Short && pos > 16)) continue;
 
             const int64_t qkv_base  = (int64_t)b * qkv_dim;
             const int64_t slot_base = (int64_t)b * kv_stride_slots;
@@ -2598,7 +2609,7 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
         const bool is_kv_writer = ((h % group) == 0);
 
         const int32_t pos = u_meta.GetValue(b);
-        if (pos < 0 || pos >= kv_stride_slots) continue;
+        if (pos < 0 || pos >= kv_stride_slots || (Short && pos > 16)) continue;
 
         const int64_t qkv_base  = (int64_t)b * qkv_dim;
         const int64_t slot_base = (int64_t)b * kv_stride_slots;
@@ -2650,8 +2661,8 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
         PipeBarrier<PIPE_V>();
 
         for (int32_t s0 = 0; s0 < pos; s0 += TILE_S) {
-            int32_t tlen = pos - s0;
-            if (tlen > TILE_S) tlen = TILE_S;
+            int32_t tlen = Short ? pos : pos - s0;
+            if (tlen > (Short ? 16 : TILE_S)) tlen = (Short ? 16 : TILE_S);
             DataCopyParams cp;
             cp.blockCount = static_cast<uint16_t>(tlen);
             cp.blockLen   = static_cast<uint16_t>(HD / 16);
@@ -2666,9 +2677,62 @@ extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
             PipeBarrier<PIPE_V>();
 
             accum_tile(u_qf, u_acc, tlen, m_prev, l_prev);
+            if constexpr (Short) break;
         }
         finalize_head(u_qf, u_acc, pos, m_prev, l_prev, (int64_t)b * q_dim + (int64_t)h * HD);
     }
+}
+
+extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16(
+    GM_ADDR qkv_f16,
+    GM_ADDR q_norm_w_f32,
+    GM_ADDR k_norm_w_f32,
+    GM_ADDR rope_cos_f16,
+    GM_ADDR rope_sin_f16,
+    GM_ADDR pos_i32_dev,
+    GM_ADDR k_cache_f16,
+    GM_ADDR v_cache_f16,
+    GM_ADDR attn_out_f16,
+    int64_t B64,
+    int64_t n_heads64,
+    int64_t n_kv64,
+    int64_t head_dim64,
+    int64_t kv_stride_slots,
+    uint64_t eps_bits,
+    uint64_t scale_bits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    qwen_flash_impl<false>(
+        qkv_f16, q_norm_w_f32, k_norm_w_f32, rope_cos_f16, rope_sin_f16,
+        pos_i32_dev, k_cache_f16, v_cache_f16, attn_out_f16, B64,
+        n_heads64, n_kv64, head_dim64, kv_stride_slots, eps_bits,
+        scale_bits);
+}
+
+extern "C" __global__ __aicore__ void qwen_fused_qk_rope_flashdecode_f16_cp(
+    GM_ADDR qkv_f16,
+    GM_ADDR q_norm_w_f32,
+    GM_ADDR k_norm_w_f32,
+    GM_ADDR rope_cos_f16,
+    GM_ADDR rope_sin_f16,
+    GM_ADDR pos_i32_dev,
+    GM_ADDR k_cache_f16,
+    GM_ADDR v_cache_f16,
+    GM_ADDR attn_out_f16,
+    int64_t B64,
+    int64_t n_heads64,
+    int64_t n_kv64,
+    int64_t head_dim64,
+    int64_t kv_stride_slots,
+    uint64_t eps_bits,
+    uint64_t scale_bits)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    qwen_flash_impl<true>(
+        qkv_f16, q_norm_w_f32, k_norm_w_f32, rope_cos_f16, rope_sin_f16,
+        pos_i32_dev, k_cache_f16, v_cache_f16, attn_out_f16, B64,
+        n_heads64, n_kv64, head_dim64, kv_stride_slots, eps_bits,
+        scale_bits);
 }
 
 // Kernel 13: qwen_fused_argmax48_embed_f16
@@ -3206,11 +3270,16 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemm_b_i8_f16(
     // A residual or normalized input must stay resident. Reloading raw X
     // after preprocessing discards both operations in the B=13..16, K=2048 path.
     constexpr int32_t MAX_X_UB = MAX_B * 2048;
-    // For the two-stream predictor, 16K halves suffice for the inputs.
-    // Spend the rest on a second product tile to fold both rows at once.
-    const int32_t block = B == 2 ? 2 : 1;
+    if ((K > 2048 && (has_res || do_norm)) || (do_swiglu && out_f32)) return;
     const int32_t k_chunks = K / KT;
     const bool x_in_ub = (B * K <= MAX_X_UB);
+    // Two product tiles fit beside 16K resident halves. The streamed
+    // path only needs B * KT halves, even at the largest batch size.
+    const bool pair = (B % 2 == 0) && (B * K <= MAX_X_UB / 2 || !x_in_ub);
+    const int32_t block = pair ? 2 : 1;
+    // The first 8192 halves hold FP32 temporaries during normalization.
+    // Pack residuals into the rest of the product buffer when they fit.
+    const bool load_res = has_res && B * K <= RT * KT * block - 8192;
 
     TPipe pipe;
     TQue<QuePosition::VECIN, 2> qW;
@@ -3312,7 +3381,7 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemm_b_i8_f16(
         DataCopy(scaleAll, gS[row_start], my_rows);
         if (do_swiglu) DataCopy(scaleUp, gS[static_cast<int64_t>(N) + row_start], my_rows);
     }
-    if (has_res && K <= 2048 && B == 2) {
+    if (load_res) {
         DataCopy(bufProd.Get<half>()[8192], gRes, B * K);
     }
     if (do_norm && K <= 2048) {
@@ -3356,11 +3425,11 @@ extern "C" __global__ __aicore__ void qwen_fused_norm_gemm_b_i8_f16(
             Cast(u_xf, xb, RoundMode::CAST_NONE, K);
             PipeBarrier<PIPE_V>();
             if (has_res && K <= 2048) {
-                if (B != 2) {
+                if (!load_res) {
                     DataCopy(u_r16, gRes[(int64_t)b * K], K);
                     PipeBarrier<PIPE_ALL>();
                 }
-                Cast(u_tmp, u_r16[B == 2 ? b * K : 0], RoundMode::CAST_NONE, K);
+                Cast(u_tmp, u_r16[load_res ? b * K : 0], RoundMode::CAST_NONE, K);
                 PipeBarrier<PIPE_V>();
                 Add(u_xf, u_xf, u_tmp, K);
                 PipeBarrier<PIPE_V>();
