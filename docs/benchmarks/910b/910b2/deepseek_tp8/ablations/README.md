@@ -35,3 +35,23 @@ both runs. It checks 175 greedy tokens, 22,624,000 logits and 525 draft IDs.
 The full-logit comparison does not cover the native arm of sp204.
 Use tests/compare_deepseek_columns.py and tests/compare_deepseek_dispatch_one.py
 on the built DeepSeek vector ELF to repeat isolated numerical comparisons.
+
+## Default selection
+
+The [default comparison](default_step.csv) keeps column mHC and direct
+routing disabled for both arms. It compares native grouped matmul with the
+default W4 and short replicated-row paths in the same executable. It uses
+the same seven prompts with vision disabled.
+
+| Work | Calls | Native mean ms | Default mean ms | Total ms saved |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill | 7 | 435.764 | 409.880 | 181.2 |
+| First graph capture | 3 | 271.018 | 248.039 | 68.9 |
+| Steady graph replay | 445 | 26.801 | 19.543 | 3229.8 |
+| All | 455 | 34.703 | 27.055 | 3479.9 |
+
+Decode replay rises from 37.31 to 51.17 tokens/s. The loop including
+prefill and graph capture rises from 28.82 to 36.96 tokens/s. Independent
+pairs show a 1.288× and 1.277× total gain. Capture time alone varies in
+both directions. The two ck261 runs verify all 22,624,000 logits as
+well as greedy tokens and draft IDs for this exact toggle.

@@ -102,6 +102,8 @@ Qwen Image and MiniMax H3 now publish complete AIV handles independently per dev
 
 Both private and shared Euler paths use bounded tail transfers. Use shared library revision `1f84ae1` or later. All 244 release-path length checks preserved the suffix and matched the CPU result for three inputs per length.
 
+With the two extra DeepSeek opt-ins disabled, default mixed W4 and short replicated TP8 rows achieved 51.17 versus 37.31 generated tokens/s in replay. The complete generation loop, with no vision input, reached 36.96 versus 28.82 tokens/s. The comparison excludes HTTP and weight loading.
+
 ## 4. Architecture target
 
 ```text
@@ -365,6 +367,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. The original FP16 and FP32 Euler paths changed suffix elements at 46 and 43 of 61 lengths, respectively. Verified the release images on B2 with 36 private and 155 shared paired checks plus 28 shared reference tests. The private median gains on 14 timed sizes were 0.30% and 0.93%. The main result is bounded writes.
 
+- 2026-12-28. Two native versus default checks matched 22,624,000 logits, 175 greedy outputs and 525 draft IDs. All four process runs matched all 455 generated tokens. Replay accounted for 92.8% of the net time saved, with 431 faster steps out of 445.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -430,6 +434,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/worker_start.rs` and `ascend_kernels/device_init.rs` implement the shared cleanup. `docs/benchmarks/910b/910b2/startup/` records the process results.
 - `tests/test_media_loaders.sh` checks the private loaders. `docs/benchmarks/910b/910b2/startup/media.csv` records synchronized eight-device registration.
 - `tests/compare_euler.py` and `docs/benchmarks/910b/910b2/euler/` cover latent buffers, optional FP16 output and sentinel bytes.
+- `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/default_step.csv` compares the chosen text configuration against native grouped matmul.
 
 ## 11. Session boot checklist
 
