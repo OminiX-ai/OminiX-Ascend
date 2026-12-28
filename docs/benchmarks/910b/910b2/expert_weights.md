@@ -25,3 +25,15 @@ The original host fallback read every input scale as BF16. On an FP16 fixture th
 | BF16, sv35b | 378,695,319,552 | 72.43 | 15.94 | 4.54× | 76 / 76 |
 
 The timings exclude readback. See the [loop text checks](glm54-draft.md) for the effect of draft length within each scale format.
+
+## Direct packing for the 128-channel panels
+
+The mixed W4A16 consumer reads each group of 128 output channels as a contiguous matrix. Each device loader wrote its entire four-dimensional bank directly. The check recovered the original column order by comparing each 64-byte piece of packed weights and each 256-byte piece of scales with the CPU loader's three-dimensional result. All four tensors on all eight ranks matched for every layer.
+
+| Bank | Layers | Exact bytes | CPU sum (s) | AIV sum (s) | Median layer ratio | Faster layers |
+|---|---:|---:|---:|---:|---:|---:|
+| DeepSeek with DSpark, pv117d | 43 | 313,408,880,640 | 116.65 | 10.37 | 11.14× | 43 |
+| GLM FP16 scale input, pv117f | 76 | 378,695,319,552 | 74.72 | 16.10 | 4.86× | 76 |
+| GLM BF16 scale input, pv117b | 76 | 378,695,319,552 | 72.80 | 15.10 | 4.77× | 76 |
+
+Each [per-layer time](routed_w4/panel_load.csv) is the maximum of the eight ranks for one converter. The trials alternate which converter runs first. Timing ends after synchronizing the device and before reading back the results. The sums measure the conversion and transfer work in this experiment. Real model startup also includes other weights, collective initialization and overlapping work. Both GLM runs use the same GLM-5.4-derived fixture and include the separate draft layer.

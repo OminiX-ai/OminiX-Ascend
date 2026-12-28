@@ -76,6 +76,8 @@ On 910B2 the GLM direct expert path now restores routed rows and adds the shared
 
 The 910B2 GLM direct one-token path now combines top-eight selection and expansion for 32 or 16 local experts. All 384 operator cases and 133,664 individual EP8 calls matched. The two applicable TP8 replay shapes improved by 1.59% and 1.07%. Four greedy continuations improved by 0.67% to 1.72%.
 
+All 6,240 real expert tensors passed the panel layout comparison across the eight 910B2 ranks. The median per-layer gain over CPU conversion was 11.14× for DeepSeek with DSpark and 4.86× or 4.77× for GLM with FP16 or BF16 source scales. The check covers 1,070,799,519,744 bytes across three runs.
+
 ## 4. Architecture target
 
 ```text
@@ -305,6 +307,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Use a selected-ID mask and a population count for the compact one-token destination. The two-block schedule reduced the number of launches and left the unused suffix intact. A 16-expert slice was verified in isolation. The full model check used TP8 and 32 local experts.
 
+- 2026-12-28. Check panel offsets against the original three-dimensional CPU layout. All 195 measured layers improved. Record the slowest rank of each layer separately from engine readiness.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -357,6 +361,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/{aicore.rs,build_aicore.rs,heads}`, the two engine build scripts and `tests/compare_head_bmm.{sh,py}`. See `docs/benchmarks/910b/910b2/projections/` for replay coverage, rejected W8 variants and switches.
 - `glm53-ascend/kernels/glm53_aiv_kernels.cpp`, its launchers, `tests/compare_glm_restore_add.py` and `docs/benchmarks/910b/910b2/direct_glm/` cover restoring expert rows and adding the shared branch.
 - `tests/compare_glm_dispatch_one.py` checks one-token selection and replication using the GLM vector image. The per-shape report and service-independent greedy timings are in `docs/benchmarks/910b/910b2/direct_glm/dispatch*.csv`.
+- `docs/benchmarks/910b/910b2/expert_weights.md` and `routed_w4/panel_load.csv` record the direct panel conversion checks and timings.
 
 ## 11. Session boot checklist
 
