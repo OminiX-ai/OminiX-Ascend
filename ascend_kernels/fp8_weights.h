@@ -148,4 +148,49 @@ __aicore__ inline void pack_bytes(GM_ADDR src, GM_ADDR dst, int32_t n, int32_t k
     }
 }
 
+
+// Copy a transposed 16-column strip straight to the 16-bit NZ layout.
+// One extra block separates consecutive rows in UB. No arithmetic
+// touches the input bits, including NaNs and negative zero.
+template<int Width>
+__aicore__ inline void pack_words(GM_ADDR src, GM_ADDR dst, int32_t n, int32_t k) {
+    static_assert(Width % 16 == 0 && Width <= 1024);
+    if (n <= 0 || n % 16 || k <= 0 || k % 16 || k > 16384) return;
+    const int cols = (k + Width - 1) / Width;
+    const int count = (n / 16) * cols;
+    TPipe pipe;
+    TQue<QuePosition::VECIN, 2> input;
+    TQue<QuePosition::VECOUT, 2> output;
+    pipe.InitBuffer(input, 2, 32 * (Width + 16));
+    pipe.InitBuffer(output, 2, 32 * Width);
+    GlobalTensor<uint16_t> x, y;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(src));
+    y.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t *>(dst));
+    for (int j = GetBlockIdx(); j < count; j += GetBlockNum()) {
+        const int col = (j % cols) * Width;
+        const int len = k - col < Width ? k - col : Width;
+        const int64_t base = int64_t(j / cols) * 16 * k;
+        auto tile = input.AllocTensor<uint16_t>();
+        DataCopy(tile, x[base + col], DataCopyParams{16, uint16_t(len / 16), uint16_t((k - len) / 16), 1});
+        input.EnQue(tile);
+        auto raw = input.DeQue<uint16_t>();
+        auto packed = output.AllocTensor<uint16_t>();
+        uint64_t from[16], to[16];
+        const uint64_t a = reinterpret_cast<uint64_t>(raw.GetPhyAddr());
+        const uint64_t b = reinterpret_cast<uint64_t>(packed.GetPhyAddr());
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            from[i] = a + 2 * i * (len + 16);
+            to[i] = b + 32 * i;
+        }
+        const uint8_t reps = uint8_t(len / 16);
+        TransDataTo5HD<uint16_t>(to, from, TransDataTo5HDParams(
+            false, false, reps, reps == 1 ? 0 : 16, reps == 1 ? 0 : 1));
+        input.FreeTensor(raw);
+        output.EnQue(packed);
+        auto result = output.DeQue<uint16_t>();
+        DataCopy(y[base + col * 16], result, len * 16);
+        output.FreeTensor(result);
+    }
+}
 } // namespace ominix_fp8

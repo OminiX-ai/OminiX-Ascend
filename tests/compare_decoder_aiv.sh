@@ -70,6 +70,8 @@ python3 -u "$here/compare_expert_pack_aiv.py" "$out/candidate" \
 for stem in dsv41 glm53; do
     python3 -u "$here/compare_fp8_aiv.py" "$out/candidate/${stem}_aiv_kernels.elf" \
         --device "$device" --trials "$trials" | tee "$out/${stem}_fp8.csv"
+    python3 -u "$here/compare_bf16_nz_aiv.py" "$out/candidate/${stem}_aiv_kernels.elf" \
+        --device "$device" --trials "$trials" | tee "$out/${stem}_bf16_nz.csv"
 done
 python3 -u "$here/compare_live_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
     --device "$device" --trials "$trials" | tee "$out/live.csv"

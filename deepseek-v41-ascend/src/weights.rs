@@ -1052,7 +1052,7 @@ fn load_bf16_linear_nz(
     row_slice: Option<(usize, usize)>,
     col_slice: Option<(usize, usize)>,
 ) -> Result<Tensor> {
-    let (n_full, k_full, r0, rn, c0, cn) = store.with_tensor(name, |meta, _| {
+    let (n_full, k_full, r0, rn, c0, cn, is_bf16) = store.with_tensor(name, |meta, _| {
         if meta.shape.len() != 2 {
             bail!("{name}: expected 2D tensor, got {:?}", meta.shape);
         }
@@ -1060,9 +1060,20 @@ fn load_bf16_linear_nz(
         let kf = meta.shape[1];
         let (r0, rn) = row_slice.unwrap_or((0, nf));
         let (c0, cn) = col_slice.unwrap_or((0, kf));
-        Ok((nf, kf, r0, rn, c0, cn))
+        Ok((nf, kf, r0, rn, c0, cn, meta.dtype == "BF16"))
     })?;
-    if let Some(nz) = fp8_bf16::try_load(store, name, (r0, rn), (c0, cn), 0, ctx, staging)? {
+    if is_bf16 && c0 == 0 && cn == k_full {
+        let packed = store.with_tensor(name, |_, bytes| {
+            anyhow::ensure!(r0 <= n_full && rn <= n_full - r0
+                && n_full.checked_mul(cn).and_then(|v| v.checked_mul(2)) == Some(bytes.len()),
+                "invalid BF16 slice {name}");
+            let src = &bytes[r0 * cn * 2..(r0 + rn) * cn * 2];
+            fp8_loader::transpose_bf16(ctx, staging, src, rn, cn)
+        })?;
+        if let Some(w) = packed {
+            return Ok(w);
+        }
+    } else if let Some(nz) = fp8_bf16::try_load(store, name, (r0, rn), (c0, cn), 0, ctx, staging)? {
         return Ok(nz);
     }
     staging.upload_to_nz_via_pinned::<u16, _>(
@@ -2472,14 +2483,10 @@ pub fn load_rank_weights(
 
     let prof = global_rank == 0 && std::env::var_os("DSV41_PROFILE_LOAD").is_some();
     let t_start = std::time::Instant::now();
-    // Double-buffered HBM + PinnedBuf staging ring (slot0=780 MiB, slot1=580 MiB temp HBM freed before KV alloc;
-    // 2×64 MiB pinned host buffers cover all layer weights with zero Vec alloc/free & full CPU/DMA/FormatCast overlap!)
-    let mut staging = StagingUploader::new(
-        ctx.device_id,
-        780 * 1024 * 1024,
-        580 * 1024 * 1024,
-        64 * 1024 * 1024,
-    )?;
+    // Experts and vocabulary stripes use at most 64 MiB per transfer.
+    // Larger legacy conversions and Engram can still grow a slot on demand.
+    let slot_bytes = 64 * 1024 * 1024;
+    let mut staging = StagingUploader::new(ctx.device_id, slot_bytes, slot_bytes, slot_bytes)?;
     if prof {
         eprintln!("[LOAD-PROF r0] StagingUploader::new: {:.2}s", t_start.elapsed().as_secs_f64());
     }

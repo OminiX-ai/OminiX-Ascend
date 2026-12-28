@@ -500,6 +500,14 @@ fn load_bf16_2d_nz(
             let src_u16: Vec<u16>;
             let slice_u16: &[u16] = match meta.dtype.as_str() {
                 "BF16" => {
+                    let n = meta.shape[0];
+                    anyhow::ensure!(n_start <= n && n_len <= n - n_start
+                        && n.checked_mul(k).and_then(|v| v.checked_mul(2)) == Some(bytes.len()),
+                        "invalid BF16 slice {name}");
+                    let src = &bytes[n_start * k * 2..(n_start + n_len) * k * 2];
+                    if let Some(w) = fp8_loader::transpose_bf16(ctx, st, src, n_len, k)? {
+                        return Ok(w);
+                    }
                     let all = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, bytes.len() / 2) };
                     &all[n_start * k..(n_start + n_len) * k]
                 }
@@ -1332,8 +1340,9 @@ impl RankWeights {
         let dp_rank = mode.dp_rank(global_rank);
         let tp_rank = mode.tp_rank(global_rank);
 
-        // Pin buffer sized for one full routed w13 block (402.65 MiB) -> zero reallocations!
-        let mut st = StagingUploader::new(ctx.device_id, 256 * 1024 * 1024, 416 * 1024 * 1024)?;
+        // Use the same bounded slots for streamed attention and expert weights.
+        let slot_bytes = 64 * 1024 * 1024;
+        let mut st = StagingUploader::new(ctx.device_id, slot_bytes, slot_bytes)?;
 
         // Vocab-sharded embed_tokens `[V_local + 1, 6144]` (extra zero row at index `V_local`) + `lm_head`
         assert_eq!(cfg.vocab_size % tp_size, 0, "vocab_size must be divisible by tp_size");
@@ -1346,18 +1355,33 @@ impl RankWeights {
                 bail!("Expected BF16 embed_tokens, got {}", meta.dtype);
             }
             let row_bytes = h * 2;
-            let src_slice = &bytes[vocab_shard_start * row_bytes..(vocab_shard_start + vocab_shard_len) * row_bytes];
-            st.upload_nd_via_pinned::<u8, _>(
-                ctx,
-                &[(vocab_shard_len + 1) as i64, h as i64],
-                DType::BF16,
-                (vocab_shard_len + 1) * row_bytes,
-                |dst| {
-                    dst[..src_slice.len()].copy_from_slice(src_slice);
-                    dst[src_slice.len()..].fill(0);
-                    Ok(())
-                },
-            )
+            anyhow::ensure!(meta.shape == [cfg.vocab_size, h] && bytes.len() == cfg.vocab_size * row_bytes,
+                "invalid embedding table");
+            let start = vocab_shard_start * row_bytes;
+            let size = vocab_shard_len * row_bytes;
+            let shard = Tensor::empty(ctx.device_id, &[(vocab_shard_len + 1) as i64, h as i64], DType::BF16)?;
+            // Keep the two pinned staging slots bounded. Some ranks spend
+            // much longer copying a complete embedding directly from the mmap.
+            let rows_per_part = (32 * 1024 * 1024 / row_bytes).max(1);
+            for (i, part) in bytes[start..start + size].chunks(rows_per_part * row_bytes).enumerate() {
+                let rows = part.len() / row_bytes;
+                let view = shard.slice_dim0((i * rows_per_part) as i64, rows as i64);
+                let slot = &mut st.slots[st.cur];
+                slot.sync_if_needed()?;
+                slot.ensure_pin(part.len())?;
+                fp8_loader::stage_bf16(&mut slot.pin_buf.as_mut_slice()[..part.len()], part);
+                view.buf.copy_from_host_async(&slot.pin_buf.as_slice()[..part.len()], ctx.stream)?;
+                if let Err(error) = slot.mark_in_flight(ctx) {
+                    ctx.sync()?;
+                    return Err(error);
+                }
+                st.cur ^= 1;
+            }
+            let tail = unsafe { shard.buf.ptr.cast::<u8>().add(size) };
+            check_acl(unsafe {
+                crate::cann::ffi::aclrtMemsetAsync(tail.cast(), row_bytes, 0, row_bytes, ctx.stream)
+            }, "clear GLM embedding padding row")?;
+            Ok(shard)
         })?;
 
         let norm = load_bf16_1d(store, "model.norm.weight", ctx, &mut st)?;

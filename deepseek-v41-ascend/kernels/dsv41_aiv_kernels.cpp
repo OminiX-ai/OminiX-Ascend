@@ -1866,3 +1866,9 @@ extern "C" __global__ __aicore__ void dsv41_fp8_bf16(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     dsv41_weights::convert<256>(weights, scales, lut, dst, n, k, group);
 }
+
+extern "C" __global__ __aicore__ void bf16_pack_nz(
+    GM_ADDR src, GM_ADDR dst, int64_t rows, int64_t cols) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_fp8::pack_words<1024>(src, dst, rows, cols);
+}

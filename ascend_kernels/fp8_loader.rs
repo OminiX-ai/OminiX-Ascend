@@ -334,6 +334,62 @@ impl Slice<'_> {
     }
 }
 
+/// Copy a vocabulary stripe to an idle pinned slot. Split larger
+/// copies across the existing Rayon pool shared by all local ranks.
+pub(super) fn stage_bf16(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    const CHUNK: usize = 512 * 1024;
+    if src.len() < 4 * 1024 * 1024 {
+        dst.copy_from_slice(src);
+    } else {
+        dst.par_chunks_mut(CHUNK)
+            .zip(src.par_chunks(CHUNK))
+            .for_each(|(a, b)| a.copy_from_slice(b));
+    }
+}
+
+/// Upload contiguous BF16 weights in whole NZ tiles. The head and the
+/// markov head can be hundreds of MiB each. Never size an upload slot
+/// for the whole matrix.
+pub(super) fn transpose_bf16(
+    ctx: &DeviceCtx,
+    st: &mut StagingUploader,
+    raw: &[u8],
+    n: usize,
+    k: usize,
+) -> Result<Option<Tensor>> {
+    if n == 0 || n % 16 != 0 || k == 0 || k % 16 != 0 || k > 16384 {
+        return Ok(None);
+    }
+    ensure!(
+        n.checked_mul(k * 2) == Some(raw.len()),
+        "invalid BF16 projection"
+    );
+    let Some(out) = output(ctx, n, k, DType::BF16)? else {
+        return Ok(None);
+    };
+    let rows = (32 * 1024 * 1024 / (k * 2)) & !15;
+    for (i, part) in raw.chunks(rows * k * 2).enumerate() {
+        let len = part.len();
+        let tile_n = len / (k * 2);
+        let slot = &mut st.slots[st.cur];
+        slot.sync_if_needed()?;
+        slot.ensure_pin(len)?;
+        slot.ensure_dev(len)?;
+        stage_bf16(&mut slot.pin_buf.as_mut_slice()[..len], part);
+        let begin = out.buf.ptr as u64 + (i * rows * k * 2) as u64;
+        let job = Upload { st, len, step: 0 };
+        job.enqueue(ctx, |dev, _| {
+            launch(
+                ctx,
+                ctx.custom_aiv.fn_bf16_pack_nz,
+                [dev, begin, tile_n as u64, k as u64],
+            )
+        })?;
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

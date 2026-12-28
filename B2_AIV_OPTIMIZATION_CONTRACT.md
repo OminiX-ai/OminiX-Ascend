@@ -58,6 +58,8 @@ Fifteen MiniMax H3 invocations matched all 75 media files. Both new 19,280,870,4
 
 The shortened GLM-5.4 verification step matched all 186 three-draft graph generations on the two 31-prompt text runs. With FP16 input scales the warm request rate rose from 13.83 to 19.91 tokens/s. With BF16 input scales it rose from 13.73 to 19.58 tokens/s. Each run had five slower replies of three tokens. Compare only against the same scale file.
 
+The BF16 vocabulary loader matched 77,946,224,640 bytes on 320 paired transfers. Median rank speedups ranged from 2.21× to 2.88×. All 960 additional GLM embedding stripe trials matched.
+
 ## 4. Architecture target
 
 ```text
@@ -258,6 +260,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Keep the GLM-5.4 text pilot at direct generation by default. All draft-three results matched their own scale reference, but the two scale types agreed with each other on only 12 of 31 eager generations.
 
+- 2026-12-28. Added a 16-row BF16 transpose directly into NZ and overlapped parallel pinned uploads in the shared loader. Checked the layout against NumPy on 42 shapes. Measured both the individual ranks and the slowest worker in each group.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -301,6 +305,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `glm53-ascend/src/model.rs` sequences the expert reductions and TP gather. `docs/benchmarks/910b/910b2/glm-engine.md` links deterministic order, sender and receiver checks and the standalone burst test.
 - `minimax_h3/h3_device_quant.h`, `h3_dit_upload.h`, `h3_text_encoder.h` and the decoder runtime implement H3 staging and computation. `docs/benchmarks/910b/910b2/h3.md` records the full comparison and host checks.
 - The GLM-5.4 text pilot uses the shortened step in an isolated workspace. See `910b2/glm54-draft.md`, `glm54_clip.csv`, `glm54_clip_summary.csv` and `glm54_paired.csv` for the expanded validation.
+- `docs/benchmarks/910b/910b2/bf16-vocabulary.md` links the rank data and stripe comparisons for DeepSeek and GLM.
 
 ## 11. Session boot checklist
 
