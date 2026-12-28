@@ -26,8 +26,12 @@ def case(dev, router, dispatch, fused, first, local, args, emit):
         choices, read_choices = mem.output(32, 0)
         sizes = (8 * H * 2, 32, local * 8, 16)
 
+        bitmap = args.bitmap and local == 32
+        extra = 32 if bitmap else 0
+        got_sizes = (sizes[0], sizes[1], sizes[2] + extra, sizes[3])
+
         def new(side):
-            vals = [mem.output(size, side) for size in sizes]
+            vals = [mem.output(size, side) for size in (got_sizes if side else sizes)]
             return [v[0] for v in vals], lambda: [v[1]() for v in vals]
 
         (expanded, rowid, counts, masked), old = new(0)
@@ -61,7 +65,7 @@ def case(dev, router, dispatch, fused, first, local, args, emit):
 
         def run():
             launch(
-                dev, fused, blocks, [logits, bias, xp, *outputs, first, local, scale]
+                dev, fused, blocks, [logits, bias, xp, *outputs, first, local, scale | (int(bitmap) << 32)]
             )
 
         graphs = []
@@ -119,7 +123,7 @@ def case(dev, router, dispatch, fused, first, local, args, emit):
             )
 
             def check(g):
-                for ptr, size in zip(outputs, sizes):
+                for ptr, size in zip(outputs, got_sizes):
                     dev.call(
                         "aclrtMemset",
                         c.c_void_p(ptr),
@@ -134,6 +138,9 @@ def case(dev, router, dispatch, fused, first, local, args, emit):
                     bad = np.flatnonzero(a[:m] != b[:m])
                     assert not len(bad), (first, local, kind, number, len(bad), bad[:3])
                 assert np.all(y[0][live * H * 2 :] == 0xA5)
+                if bitmap:
+                    present = sum(1 << int(i - first) for i in take)
+                    assert y[2][local * 8 :].view("u8").tolist() == [present, 0, 0, 0]
 
             for g in graphs[1:]:
                 check(g)
@@ -179,6 +186,7 @@ def main():
     p.add_argument("--blocks", type=int, nargs="+", default=[2])
     p.add_argument("--local", type=int, nargs="+", default=[32, 16])
     p.add_argument("--all", action="store_true")
+    p.add_argument("--bitmap", action="store_true", help="also verify the 32-expert bitmap")
     args = p.parse_args()
     if min(args.repeat, args.trials) < 1 or args.random < 0:
         p.error("Need positive timing counts and a nonnegative random case count")

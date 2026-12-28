@@ -104,6 +104,8 @@ Both private and shared Euler paths use bounded tail transfers. Use shared libra
 
 With the two extra DeepSeek opt-ins disabled, default mixed W4 and short replicated TP8 rows achieved 51.17 versus 37.31 generated tokens/s in replay. The complete generation loop, with no vision input, reached 36.96 versus 28.82 tokens/s. The comparison excludes HTTP and weight loading.
 
+The GLM 32-expert TP8 bitmap passed 86 mixed projections and both sets of 288 dispatcher checks. With specialized normalization it improved 287 of 288 within-process one-token pairs. Four fresh processes matched 91,165,096 TP8 output bytes and 182,327,120 DP2 bytes per process. The two eligible TP8 shapes improved by 1.66% and 1.85%. The 16-expert control still uses counts. All 1,008 full-output prefill comparisons passed. The dynamic tile schedules did not consistently improve prefill.
+
 ## 4. Architecture target
 
 ```text
@@ -195,7 +197,7 @@ With the two extra DeepSeek opt-ins disabled, default mixed W4 and short replica
    - [x] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [x] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [x] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
-   - [ ] Measure the short expert list and dynamic tile candidates against the current schedules.
+   - [x] Measure the short expert list and dynamic tile candidates against the current schedules.
    - [x] Check the Euler suffix writes in shared and private media images, including unaligned lengths.
    - [ ] Verify DeepSeek vision encoder output vectors and time representative image sizes independently of text.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
@@ -369,6 +371,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Two native versus default checks matched 22,624,000 logits, 175 greedy outputs and 525 draft IDs. All four process runs matched all 455 generated tokens. Replay accounted for 92.8% of the net time saved, with 431 faster steps out of 445.
 
+- 2026-12-28. Use a bitmap for eligible GLM FP16 one-token mixed projections. Keep fixed panel schedules for prefill. Retain counts for DeepSeek.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -435,6 +439,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `tests/test_media_loaders.sh` checks the private loaders. `docs/benchmarks/910b/910b2/startup/media.csv` records synchronized eight-device registration.
 - `tests/compare_euler.py` and `docs/benchmarks/910b/910b2/euler/` cover latent buffers, optional FP16 output and sentinel bytes.
 - `docs/benchmarks/910b/910b2/deepseek_tp8/ablations/default_step.csv` compares the chosen text configuration against native grouped matmul.
+- `docs/benchmarks/910b/910b2/routed_w4/bitmap/` contains the dispatcher tests, within-process and fresh-process comparisons, and a verifier for the adaptive schedule trials.
 
 ## 11. Session boot checklist
 

@@ -1587,7 +1587,7 @@ extern "C" __global__ __aicore__ void glm53_dispatch_one(GM_ADDR logits, GM_ADDR
     pipe.InitBuffer(id_buf, 32);
     pipe.InitBuffer(wt_buf, 32);
     pipe.InitBuffer(out_buf, 32);
-    pipe.InitBuffer(count_buf, 32 * 8);
+    pipe.InitBuffer(count_buf, 36 * 8);
     pipe.InitBuffer(row_buf, H * 2);
     auto ids = id_buf.Get<int32_t>();
     auto weights = wt_buf.Get<float>();
@@ -1641,7 +1641,16 @@ extern "C" __global__ __aicore__ void glm53_dispatch_one(GM_ADDR logits, GM_ADDR
     PipeBarrier<PIPE_ALL>();
     Cast(masked, weights, RoundMode::CAST_RINT, K);
     DataCopy(row_id, ids, K);
-    DataCopy(group, hist, local * 2);
+    if ((bits >> 32) & 1) {
+        hist.SetValue(2 * local, int32_t(present));
+        hist.SetValue(2 * local + 1, int32_t(present >> 32));
+#pragma unroll
+        for (int j = 2; j < 8; ++j) hist.SetValue(2 * local + j, 0);
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(group, hist, (local + 4) * 2);
+    } else {
+        DataCopy(group, hist, local * 2);
+    }
     PipeBarrier<PIPE_ALL>();
     DataCopyPad(probs, masked, DataCopyExtParams{1, K * 2, 0, 0, 0});
 }

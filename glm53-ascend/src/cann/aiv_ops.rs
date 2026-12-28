@@ -1032,10 +1032,12 @@ pub(crate) fn try_dispatch_one(
     first: i32,
     scale: f32,
 ) -> Result<bool> {
-    let &[local] = counts.shape.as_slice() else {
+    let &[length] = counts.shape.as_slice() else {
         return Ok(false);
     };
     let id = ctx.device_id;
+    let sparse = length == 36;
+    let local = if sparse { length - 4 } else { length };
     let first = i64::from(first);
     if !ctx.enable_dispatch_one
         || ctx.mixed_w4.is_none()
@@ -1046,7 +1048,7 @@ pub(crate) fn try_dispatch_one(
         || !super::aicore::valid(id, hidden, DType::F16, &[1, 6144])
         || !super::aicore::valid(id, expanded, DType::F16, &[8, 6144])
         || !super::aicore::valid(id, row_id, DType::I32, &[8])
-        || !super::aicore::valid(id, counts, DType::I64, &[local])
+        || !super::aicore::valid(id, counts, DType::I64, &[length])
         || !super::aicore::valid(id, masked, DType::F16, &[1, 8])
     {
         return Ok(false);
@@ -1061,7 +1063,7 @@ pub(crate) fn try_dispatch_one(
         masked.buf.ptr as u64,
         first as u64,
         local as u64,
-        scale.to_bits() as u64,
+        scale.to_bits() as u64 | (u64::from(sparse) << 32),
     ];
     unsafe {
         launch_aiv(

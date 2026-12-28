@@ -70,7 +70,7 @@ pub(super) fn run(
     let Some(op) = ctx.mixed_w4.as_ref() else {
         anyhow::bail!("panel weights require the mixed W4A16 kernel");
     };
-    let (&[m, k], &[e], &[_, n]) = (
+    let (&[m, k], &[length], &[_, n]) = (
         x.shape.as_slice(),
         counts.shape.as_slice(),
         y.shape.as_slice(),
@@ -78,6 +78,11 @@ pub(super) fn run(
         anyhow::bail!("invalid W4A16 activation or expert count rank");
     };
     let ty = op.activation;
+    let Some(&e) = w.shape.first() else {
+        anyhow::bail!("invalid panel weights")
+    };
+    let sparse = length == 36 && matches!((ty, e, m), (DType::F16, 32, 8));
+    ensure!(length == e || sparse, "unexpected group length");
     let Some(g) = group(ty, m, k, n, e) else {
         anyhow::bail!("unsupported W4A16 panel operation ({e} experts, {m} rows, {k} × {n})");
     };
@@ -86,22 +91,34 @@ pub(super) fn run(
             && ctx.workspace_cap >= SCRATCH
             && valid(ctx.device_id, x, ty, &[m, k])
             && valid(ctx.device_id, w, DType::I32, &[e, n / 128, k, 16])
-            && valid(ctx.device_id, counts, DType::I64, &[e])
+            && valid(ctx.device_id, counts, DType::I64, &[length])
             && valid(ctx.device_id, scales, ty, &[e, n / 128, k / g, 128])
             && valid(ctx.device_id, y, ty, &[m, n]),
         "invalid W4A16 workspace or panel tensor for {m} × {k} × {n}"
     );
     // 64-bit row offsets allow large, unpadded AllToAllV receives.
     // Counts stay on device. Each core stops on a negative or oversize group.
+    let mut route = counts.buf.ptr as u64;
+    let mut banks = e;
+    if sparse {
+        // The dispatch kernel keeps the subgroup counts intact, then
+        // appends a 32-byte block containing the active expert bits.
+        route += (e * 8) as u64;
+        banks = -e;
+        if ctx.device_id == 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::info!("W4 bitmap selected, experts={e} rows={m}"));
+        }
+    }
     let mut args = [
         op.code.ctrl,
         x.buf.ptr as u64,
         w.buf.ptr as u64,
         scales.buf.ptr as u64,
-        counts.buf.ptr as u64,
+        route,
         y.buf.ptr as u64,
         ctx.workspace_ptr as u64,
-        e as u64,
+        banks as u64,
         m as u64,
         k as u64,
         n as u64,

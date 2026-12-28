@@ -963,13 +963,24 @@ fn run_layer_ffn_and_exit(
                     // 2. Direct EP routing. Keep the arena layout identical on fallback.
                     let m_act = t * k_top;
                     let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
-                    let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
+                    // A single token selects distinct experts. Keep all
+                    // counts for SwiGLU and append one aligned mask block
+                    // for the two mixed projections only.
+                    let sparse = ctx.bitmap_route
+                        && t == 1
+                        && e_local == 32
+                        && moe.routed.w13_packed.shape.len() == 4
+                        && moe.routed.w2_packed.shape.len() == 4;
+                    let tail = if sparse { 4 } else { 0 };
+                    let mut storage = ctx.arena_alloc(&[e_local + tail], DType::I64)?;
+                    let mut group_list = storage.slice_dim0(0, e_local);
                     let expert_scratch = ctx.arena_mark();
                     let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
-                    if t != 1 || !ops::try_dispatch_one(
+                    let dispatched = t == 1 && ops::try_dispatch_one(
                         ctx, &router_logits, &moe.gate_bias_f32, &x_ffn, &mut exp_x, &mut exp_row_idx,
-                        &mut group_list, &mut masked_w, first_exp, cfg.routed_scaling_factor as f32,
-                    )? {
+                        &mut storage, &mut masked_w, first_exp, cfg.routed_scaling_factor as f32,
+                    )?;
+                    if !dispatched {
                         ops::glm53_fused_router_sigmoid(
                             ctx,
                             &router_logits,
@@ -1011,10 +1022,15 @@ fn run_layer_ffn_and_exit(
                     }
 
                     // 3. Group-128 W4A16 experts and ordered FP16 restoration.
+                    let routes = if sparse && dispatched {
+                        &storage
+                    } else {
+                        &group_list
+                    };
                     let t_g1 = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
                     ops::routed_w4a16(
-                        ctx, &exp_x, &moe.routed.w13_packed, &moe.routed.w13_scale, &group_list, &mut gmm1_out,
+                        ctx, &exp_x, &moe.routed.w13_packed, &moe.routed.w13_scale, routes, &mut gmm1_out,
                     )?;
                     if let (Some(ts), Some(p)) = (t_g1, prof.as_deref_mut()) {
                         ctx.sync()?;
@@ -1046,7 +1062,7 @@ fn run_layer_ffn_and_exit(
                     let t_g2 = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut gmm2_out = ctx.arena_alloc(&[m_act, h], DType::F16)?;
                     ops::routed_w4a16(
-                        ctx, &sw_out, &moe.routed.w2_packed, &moe.routed.w2_scale, &group_list, &mut gmm2_out,
+                        ctx, &sw_out, &moe.routed.w2_packed, &moe.routed.w2_scale, routes, &mut gmm2_out,
                     )?;
                     if let (Some(ts), Some(p)) = (t_g2, prof.as_deref_mut()) {
                         ctx.sync()?;

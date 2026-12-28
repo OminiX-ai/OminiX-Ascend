@@ -342,6 +342,7 @@ pub struct DeviceCtx {
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
     enable_dispatch_one: bool,
+    pub(crate) bitmap_route: bool,
     enable_add_norm_6144: bool,
     enable_restore_add: bool,
     mixed_w4: Option<w4a16::Kernel>,
@@ -384,6 +385,7 @@ impl DeviceCtx {
             eager_pinned_off: 0,
             custom_aiv,
             heads: heads::load(device_id),
+            bitmap_route: std::env::var_os("OMINIX_W4_BITMAP_DISABLE").is_none(),
             enable_dispatch_one: std::env::var_os("OMINIX_DISPATCH_ONE_DISABLE").is_none(),
             enable_add_norm_6144: std::env::var_os("OMINIX_NORM_DISABLE").is_none(),
             enable_restore_add: std::env::var_os("OMINIX_RESTORE_DISABLE").is_none(),

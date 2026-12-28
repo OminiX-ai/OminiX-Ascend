@@ -147,7 +147,20 @@ def distributions(cap, experts, rng):
         )
 
 
-def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark):
+def bitmap_routes(rng):
+    # Sweep every one-hot position. A graph can transition to/from an empty
+    # local route after any nonempty set, without writing the padded suffix.
+    for i in range(32):
+        one = np.zeros(32, "i8")
+        one[i] = 1
+        yield "one", one
+    for live in (8, 0, 1, 4, 7, 2, 3, 6, 5, 8, 0):
+        group = np.zeros(32, "i8")
+        group[rng.choice(32, live, replace=False)] = 1
+        yield "unique", group
+
+
+def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark, bitmap=False):
     dtype, group, experts = (27, 32, 16 if dspark else 48) if brain else (1, 128, 32)
     rng = np.random.default_rng(k * 37 + n + cap)
 
@@ -175,6 +188,8 @@ def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark):
         start = np.zeros(experts, "i8")
         start[0] = 1
         cp = mem.input(start)
+        route = mem.input(np.array([1, 0, 0, 0], "u8")) if bitmap else cp
+        banks = -experts if bitmap else experts
         size = c.c_size_t(cap * n * 2)
         ref, read_ref = mem.output(size.value, 0)
         out, read = mem.output(size.value, 1)
@@ -183,7 +198,7 @@ def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark):
         graphs = []
 
         def mixed():
-            launch(dev, fn, 24, [ctrl, x, wp, sp, cp, out, tmp, experts, cap, k, n, 24])
+            launch(dev, fn, 24, [ctrl, x, wp, sp, route, out, tmp, banks, cap, k, n, 24])
 
         def verify(rows):
             expected = read_ref()[: rows * n * 2]
@@ -206,9 +221,13 @@ def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark):
                 dev.sync()
                 graphs.append(capture(dev, run, repeat))
             verify(1)
-            for kind, counts in distributions(cap, experts, rng):
+            cases = bitmap_routes(rng) if bitmap else distributions(cap, experts, rng)
+            for kind, counts in cases:
                 rows = int(counts.sum())
                 upload(dev, cp, counts)
+                if bitmap:
+                    mask = sum(1 << int(i) for i in np.flatnonzero(counts))
+                    upload(dev, route, np.array([mask, 0, 0, 0], "u8"))
                 upload(dev, x, cast(rng.standard_normal((cap, k), dtype="f4")))
                 dev.call("aclrtMemset", c.c_void_p(out), size, 0xA5, size)
                 for g in graphs:
@@ -264,7 +283,12 @@ def main():
         action="store_true",
         help="exercise the 16-expert top-3 draft layers only",
     )
+    p.add_argument("--bitmap", action="store_true", help="GLM single-token bitmaps only")
     args = p.parse_args()
+    if args.bitmap:
+        if args.dspark:
+            p.error("DSpark uses the normal count list")
+        args.capacities = [8]
     if min(args.iterations, args.trials) < 1 or not all(
         1 <= n <= 65536 for n in args.capacities
     ):
@@ -284,6 +308,8 @@ def main():
             ("dsv41", [(5120, 4608), (2304, 5120)]),
             ("glm53", [(6144, 4096), (2048, 6144)]),
         ]:
+            if args.bitmap and stem != "glm53":
+                continue
             if args.dspark and stem != "dsv41":
                 continue
             fn = load(dev, args.directory / (stem + ".elf"))
@@ -300,6 +326,7 @@ def main():
                         args.trials,
                         args.iterations,
                         args.dspark,
+                        args.bitmap,
                     )
 
 
