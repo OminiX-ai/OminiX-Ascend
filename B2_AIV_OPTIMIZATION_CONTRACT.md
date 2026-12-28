@@ -56,6 +56,8 @@ The DP2 GLM 64-layer fixture agreed with a synchronized control on 425/425 calls
 
 Fifteen MiniMax H3 invocations matched all 75 media files. Both new 19,280,870,408-byte quantization caches and six text embeddings matched their reference. Complete process time fell from 307.84 to 37.31 s in the single fresh pair, from 148.03 to 24.86 s with the quantized cache and from 27.09 to 18.27 s with both caches at 768 × 448.
 
+The shortened GLM-5.4 verification step matched all 186 three-draft graph generations on the two 31-prompt text runs. With FP16 input scales the warm request rate rose from 13.83 to 19.91 tokens/s. With BF16 input scales it rose from 13.73 to 19.58 tokens/s. Each run had five slower replies of three tokens. Compare only against the same scale file.
+
 ## 4. Architecture target
 
 ```text
@@ -129,9 +131,11 @@ Fifteen MiniMax H3 invocations matched all 75 media files. Both new 19,280,870,4
    - [ ] Verify engine loading and greedy outputs after combining W8A8, BF16 and embedding changes.
    - [ ] Check the two-batch graph path with counted packets and an idle replica.
    - [ ] Repeat the HTTP comparison with per-request stream digests.
-   - [ ] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
+   - [x] Repeat the shortened GLM-5.4 verification step on a broader prompt set with both scale types.
    - [ ] Repeat the isolated collective checks with the built-in AIV choice removed and compare the 64-layer DP2 runs.
    - [ ] Check the combined 910B2 media ELFs and the new H3 text, weight, mask and output kernels.
+   - [ ] Test the fused C1/C2 cache write across BF16 exponents and against model replay.
+   - [ ] Compare mixed Cube and AIV routed experts with native grouped matmul on real routes and measure both models.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -252,6 +256,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Use device-side H3 text and weight conversion, overlap independent reads and writes and co-schedule audio and video decoding. Larger cached jobs took 37.50 and 24.87 seconds in the two builds. The audio leg alone was slower. Complete decode and output improved in every tested group.
 
+- 2026-12-28. Keep the GLM-5.4 text pilot at direct generation by default. All draft-three results matched their own scale reference, but the two scale types agreed with each other on only 12 of 31 eager generations.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -294,6 +300,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `deepseek-v41-ascend/kernels/fp8_bf16.h` performs BF16 conversion. `docs/benchmarks/910b/910b2/fp8_projections.md` links both the rank samples and paired maxima.
 - `glm53-ascend/src/model.rs` sequences the expert reductions and TP gather. `docs/benchmarks/910b/910b2/glm-engine.md` links deterministic order, sender and receiver checks and the standalone burst test.
 - `minimax_h3/h3_device_quant.h`, `h3_dit_upload.h`, `h3_text_encoder.h` and the decoder runtime implement H3 staging and computation. `docs/benchmarks/910b/910b2/h3.md` records the full comparison and host checks.
+- The GLM-5.4 text pilot uses the shortened step in an isolated workspace. See `910b2/glm54-draft.md`, `glm54_clip.csv`, `glm54_clip_summary.csv` and `glm54_paired.csv` for the expanded validation.
 
 ## 11. Session boot checklist
 

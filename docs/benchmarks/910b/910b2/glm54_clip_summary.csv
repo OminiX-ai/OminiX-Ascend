@@ -1,0 +1,9 @@
+run,subset,k,exact,runs,warm_runs,tokens,decode_tok_s,request_tok_s
+clipb,original,0,15,15,10,1280,19.234,17.41274
+clipb,original,3,15,15,10,1280,32.46036,27.3905
+clipb,all,0,93,93,62,3298,18.6553,13.72599
+clipb,all,3,93,93,62,3298,32.19746,19.58298
+clipf,original,0,15,15,10,1280,19.24204,17.40154
+clipf,original,3,15,15,10,1280,32.96337,27.71794
+clipf,all,0,93,93,62,3406,18.65075,13.82765
+clipf,all,3,93,93,62,3406,32.41401,19.91012

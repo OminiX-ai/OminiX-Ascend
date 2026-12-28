@@ -40,3 +40,20 @@ The [paired boundary runs](glm54_cross.csv) each use ten prompt lengths from 2,0
 | FP16, shortened | same reference | 10 | 10 | 10 | 4 |
 
 The boundary rule fixed all observed differences for one through three drafts on this set. Width five needs a separate investigation. These results apply to this single-sequence text pilot only.
+
+## Broader text run with the shortened final verification group
+
+Both scale variants matched their own eager references on all 31 prompts. This adds variable table lookups, short answers, arithmetic, translation and code to the controlled length tests. Inputs span 26 to 2,634 tokens. Verification stops before crossing the sparse boundary and skips a final draft when only one more token fits the budget.
+
+| Expert scale file | Draft length | Exact graph generations | Warm decode tokens/s | Warm request tokens/s |
+|---|---:|---:|---:|---:|
+| FP16 | 0 | 93/93 | 18.65 | 13.83 |
+| FP16 | 3 | 93/93 | 32.41 | 19.91 |
+| BF16 | 0 | 93/93 | 18.66 | 13.73 |
+| BF16 | 3 | 93/93 | 32.20 | 19.58 |
+
+On each fixture, 26 of 31 prompts finished faster with three drafts. The five regressions in each run were answers that stopped after three generated tokens. The worst request took 4.1% longer on the FP16 fixture and 2.9% longer on the BF16 fixture. Use direct generation for short replies or strict greedy behavior. Only 12 of 31 eager outputs matched across the two different scale files. Keep the scale type fixed in any comparison.
+
+For each prompt, run eager generation, then graph generations with draft counts 0, 3, 3, 0, 0, 3. The first two graph runs warm the two settings. Exact counts include both warmups. Timings use the remaining four runs. Request rate divides the total number of generated tokens by the sum of generation times including prefill and initial drafting. Decode excludes the first token and initial drafting. Each setting generated 3,406 warm tokens with FP16 scales and 3,298 with BF16 scales. Neither rate includes loading the process, network transport or queueing.
+
+[Individual results](glm54_clip.csv) contain token digests and timings for all 434 generations. [Prompt pairs](glm54_paired.csv) identify the 13 FP16 and five BF16 eager outputs that also matched the earlier binaries. [Aggregate results](glm54_clip_summary.csv) separate the original five prompts from the full set. Tests use the quantized, single-sequence, 106-pass text pilot on eight 910B2 devices. They do not measure the original FP8 model or multimodal serving.
