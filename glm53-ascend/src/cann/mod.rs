@@ -1,5 +1,7 @@
 pub mod aiv_ops;
 pub mod ffi;
+#[path = "../../../ascend_kernels/w4a16/runtime.rs"]
+mod w4a16;
 
 pub use ffi::HcclRootInfo;
 use anyhow::{bail, Result};
@@ -301,6 +303,7 @@ pub struct DeviceCtx {
     pub eager_pinned_off: usize,
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
+    mixed_w4: Option<w4a16::Kernel>,
     /// Shared unified Ascend C AIV kernels from `ominix-aiv-kernels`.
     pub shared_aiv: ominix_aiv::AivKernels,
 }
@@ -371,6 +374,7 @@ impl DeviceCtx {
             eager_pinned: None,
             eager_pinned_off: 0,
             custom_aiv,
+            mixed_w4: w4a16::Kernel::load(DType::F16, device_id),
             shared_aiv,
         })
     }
@@ -1779,6 +1783,20 @@ pub mod ops {
             *last *= 2;
         }
         w_i8.view_acl(&shape, &strides, &storage_shape, DType::I4, w_i8.format)
+    }
+
+    pub(crate) fn routed_w4a16(
+        ctx: &mut DeviceCtx,
+        x: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        counts: &Tensor,
+        out: &mut Tensor,
+    ) -> Result<()> {
+        if super::w4a16::run(ctx, x, packed, scales, counts, out)? {
+            return Ok(());
+        }
+        grouped_matmul_w4a16_v5(ctx, x, packed.to_acl()?, scales, None, counts, 1, None, out)
     }
 
     /// Lossless Group-128 W4A16 ND GroupedMatmul via `aclnnGroupedMatmulV5`.

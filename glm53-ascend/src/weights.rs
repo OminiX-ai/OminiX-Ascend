@@ -59,6 +59,8 @@ pub struct W8A8Linear {
 }
 
 /// Lossless Group-128 W4A16 routed experts for `aclnnGroupedMatmulV5` (32 local experts per EP8 card).
+/// Shapes below describe the ACLNN layout. The 910B2 mixed layout uses
+/// [E, N/128, K, 16] packed I32 and [E, N/128, K/group, 128] scales.
 pub struct W4A16GroupedExperts {
     /// `[32, 6144, 512]` INT32 (8×INT4 LSB-first two's complement, bit-exact with `aclnnConvertWeightToINT4Pack`)
     pub w13_packed: Tensor,

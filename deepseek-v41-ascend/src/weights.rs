@@ -41,6 +41,8 @@ pub struct W4A8GroupedExperts {
 
 /// Native `1214` MXFP4 (`E2M1` + `F8_E8M0` group-32) repacked to MSE-optimal Group-32 INT4 W4A16
 /// for `aclnnGroupedMatmulV5` (`cos = 0.9986` vs MXFP4, zero BF16 scale underflow).
+/// Shapes below describe the ACLNN layout. The 910B2 mixed layout uses
+/// [E, N/128, K, 16] packed I32 and [E, N/128, K/group, 128] scales.
 pub struct W4A16GroupExperts {
     /// `[E_local, K=5120, N/8=576]` INT32 packed (8× signed INT4 LSB-first) ND
     pub w13_packed: Tensor,

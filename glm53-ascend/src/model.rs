@@ -1005,8 +1005,8 @@ fn run_layer_ffn_and_exit(
                     // 3. Native FP16 Group-128 W4A16 GMM1 -> SwiGLU(F16) -> GMM2 -> Unpermute(F16)
                     let t_g1 = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
-                    ops::grouped_matmul_w4a16_v5(
-                        ctx, &exp_x, moe.routed.w13_packed.to_acl()?, &moe.routed.w13_scale, None, &group_list, 1, None, &mut gmm1_out,
+                    ops::routed_w4a16(
+                        ctx, &exp_x, &moe.routed.w13_packed, &moe.routed.w13_scale, &group_list, &mut gmm1_out,
                     )?;
                     if let (Some(ts), Some(p)) = (t_g1, prof.as_deref_mut()) {
                         ctx.sync()?;
@@ -1037,8 +1037,8 @@ fn run_layer_ffn_and_exit(
 
                     let t_g2 = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
                     let mut gmm2_out = ctx.arena_alloc(&[m_act, h], DType::F16)?;
-                    ops::grouped_matmul_w4a16_v5(
-                        ctx, &sw_out, moe.routed.w2_packed.to_acl()?, &moe.routed.w2_scale, None, &group_list, 1, None, &mut gmm2_out,
+                    ops::routed_w4a16(
+                        ctx, &sw_out, &moe.routed.w2_packed, &moe.routed.w2_scale, &group_list, &mut gmm2_out,
                     )?;
                     if let (Some(ts), Some(p)) = (t_g2, prof.as_deref_mut()) {
                         ctx.sync()?;
@@ -1118,8 +1118,8 @@ fn run_layer_ffn_and_exit(
                     // expansion, routing weights and indices precede this mark.
                     ctx.arena_reset_to(route_scratch);
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
-                    ops::grouped_matmul_w4a16_v5(
-                        ctx, &exp_x, moe.routed.w13_packed.to_acl()?, &moe.routed.w13_scale, None, &group_list, 1, None, &mut gmm1_out,
+                    ops::routed_w4a16(
+                        ctx, &exp_x, &moe.routed.w13_packed, &moe.routed.w13_scale, &group_list, &mut gmm1_out,
                     )?;
                     // GMM1 consumed exp_x on ctx.stream. Fit SwiGLU's output
                     // inside that buffer, leaving its input (gmm1_out) intact.
@@ -1130,8 +1130,8 @@ fn run_layer_ffn_and_exit(
                     let mut sw_out = ctx.arena_alloc(&[m_act, inter_moe], DType::F16)?;
                     ops::glm53_routed_swiglu_f16(ctx, &gmm1_out, &group_list, &mut sw_out)?;
                     let mut gmm2_out = ctx.arena_alloc(&[m_act, h], DType::F16)?;
-                    ops::grouped_matmul_w4a16_v5(
-                        ctx, &sw_out, moe.routed.w2_packed.to_acl()?, &moe.routed.w2_scale, None, &group_list, 1, None, &mut gmm2_out,
+                    ops::routed_w4a16(
+                        ctx, &sw_out, &moe.routed.w2_packed, &moe.routed.w2_scale, &group_list, &mut gmm2_out,
                     )?;
                     let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::F16)?;
                     ops::moe_token_unpermute(ctx, &gmm2_out, &exp_row_idx, Some(&mw_ep), &mut routed_ep)?;

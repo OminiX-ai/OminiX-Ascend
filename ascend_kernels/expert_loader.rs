@@ -93,16 +93,21 @@ impl Projection {
         );
         let packed_bytes = n * k / 2;
         let groups = n * (k / group);
-        let weights = Tensor::empty(
-            ctx.device_id,
-            &[count as i64, k as i64, (n / 8) as i64],
-            DType::I32,
-        )?;
-        let scales = Tensor::empty(
-            ctx.device_id,
-            &[count as i64, (k / group) as i64, n as i64],
-            dtype,
-        )?;
+        // Source rows already run along K. Treating each 128-channel
+        // panel as a matrix gives the existing packers the right stride,
+        // without a second copy or an extra launch. Weight and scale
+        // tensors have rank four only when the mixed consumer was loaded.
+        let width = ctx.w4a16_panel(dtype, count, k, n);
+        let panels = n / width;
+        let shape = |rows: usize, channels: usize| {
+            if panels == 1 {
+                vec![count as i64, rows as i64, channels as i64]
+            } else {
+                vec![count as i64, panels as i64, rows as i64, channels as i64]
+            }
+        };
+        let weights = Tensor::empty(ctx.device_id, &shape(k, width / 8), DType::I32)?;
+        let scales = Tensor::empty(ctx.device_id, &shape(k / group, width), dtype)?;
         let bytes = packed_bytes + groups * scale_bytes;
         let batch = ((64 * 1024 * 1024) / bytes).max(1);
         if staging.pack_table.is_none() {
@@ -135,8 +140,8 @@ impl Projection {
                     table,
                     weights_out: unsafe { weights.buf.ptr.byte_add(start * packed_bytes) },
                     scales_out: unsafe { scales.buf.ptr.byte_add(start * groups * 2) },
-                    matrices: size as i64,
-                    n: n as i64,
+                    matrices: (size * panels) as i64,
+                    n: width as i64,
                     k: k as i64,
                 };
                 device.copy_from_host_async(input, ctx.stream)?;

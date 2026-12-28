@@ -329,23 +329,21 @@ where
             ops::grouped_matmul_bf16_nz(ctx, &mid_bf16, w2_nz, &expert_tokens, 1, &mut gmm2_out)?;
         }
         DsparkRoutedExperts::W4A16Group32(w4a16) => {
-            ops::grouped_matmul_w4a16_v5(
+            ops::routed_w4a16(
                 ctx,
                 &expanded_x,
                 &w4a16.w13_packed,
                 &w4a16.w13_scale,
                 &expert_tokens,
-                1,
                 &mut gmm1_bf16,
             )?;
             activate(ctx, &gmm1_bf16, &mut mid_bf16)?;
-            ops::grouped_matmul_w4a16_v5(
+            ops::routed_w4a16(
                 ctx,
                 &mid_bf16,
                 &w4a16.w2_packed,
                 &w4a16.w2_scale,
                 &expert_tokens,
-                1,
                 &mut gmm2_out,
             )?;
         }

@@ -68,6 +68,8 @@ The GLM-5.4 text experiment retained all first-pass entries and reduced each sec
 
 Two continuous device-zero captures cover 119,717 compute calls after 38,876 overlapping mixed-task pairs were combined. Native W8A8 accounts for 37.2% of summed compute duration in the first GLM TP8 window. Timing comparisons use separate unprofiled runs.
 
+On 910B2 the mixed W4A16 expert kernel matched all 925,618,503,680 bytes from 1,448,496 routed projections, including both streams of DeepSeek throughput graphs and the GLM‑5.4 loop pilot. Distributed isolated routes improved on 93 of 96 main-model cases and 46 of 48 DSpark cases. Single-expert down projections and extreme skew can regress.
+
 ## 4. Architecture target
 
 ```text
@@ -150,6 +152,8 @@ Two continuous device-zero captures cover 119,717 compute calls after 38,876 ove
    - [x] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
    - [ ] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
    - [ ] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
+   - [ ] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
+   - [ ] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -283,6 +287,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Start profiling before AclGraph capture and select bounded replay windows. Post-capture traces lost operator names and counting both mixed records overstated duration. Preserve raw task totals for audit.
 
+- 2026-12-28. Keep packed expert weights in 128-channel panels only when the mixed 910B2 consumer is available. Each stream borrows 9 MiB from its own workspace. The native path remains selectable before loading with OMINIX_W4_DISABLE=1. Check both whole-model timings separately.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -331,6 +337,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `deepseek-v41-ascend/kernels/compressor.h` and `tests/compare_compressor_aiv.py` implement and check the C1 and C2 cache write.
 - `docs/benchmarks/910b/910b2/glm54_window/` contains the allocation audit, paired output digests, two attention checks and a standalone verifier.
 - `docs/benchmarks/910b/910b2/profile/` records device-zero kernel, transfer, call-shape and interval summaries.
+- `ascend_kernels/w4a16/`, `ascend_kernels/expert_loader.rs`, the two engine adapters and `tests/compare_w4a16_mixed.{py,sh}` implement and check count-based W4A16 projections. `docs/benchmarks/910b/910b2/routed_w4/` contains per-rank and isolated measurements.
 
 ## 11. Session boot checklist
 

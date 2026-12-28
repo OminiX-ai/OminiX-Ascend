@@ -4011,26 +4011,24 @@ fn run_w4a16_experts(
         )?;
     }
 
-    ops::grouped_matmul_w4a16_v5(
+    ops::routed_w4a16(
         ctx,
         &expanded_x_bf16,
         &w4a16.w13_packed,
         &w4a16.w13_scale,
         &expert_tokens,
-        1,
         &mut gmm1_out,
     )?;
 
     let (mut sw_out, mut gmm2_out) = scratch.down();
     ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
 
-    ops::grouped_matmul_w4a16_v5(
+    ops::routed_w4a16(
         ctx,
         &sw_out,
         &w4a16.w2_packed,
         &w4a16.w2_scale,
         &expert_tokens,
-        1,
         &mut gmm2_out,
     )?;
 
@@ -4495,25 +4493,23 @@ where
                 )?;
             }
             RoutedExpertsWeights::W4A16Group32(w4a16) => {
-                ops::grouped_matmul_w4a16_v5(
+                ops::routed_w4a16(
                     ctx,
                     &sorted_recv,
                     &w4a16.w13_packed,
                     &w4a16.w13_scale,
                     &group_list_dev,
-                    1,
                     &mut gmm1_out,
                 )?;
 
                 ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
 
-                ops::grouped_matmul_w4a16_v5(
+                ops::routed_w4a16(
                     ctx,
                     &sw_out,
                     &w4a16.w2_packed,
                     &w4a16.w2_scale,
                     &group_list_dev,
-                    1,
                     &mut gmm2_out,
                 )?;
             }
