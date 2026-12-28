@@ -1,7 +1,11 @@
 pub mod aiv_ops;
 pub mod ffi;
+#[path = "../../../ascend_kernels/aicore.rs"]
+mod aicore;
 #[path = "../../../ascend_kernels/w4a16/runtime.rs"]
 mod w4a16;
+#[path = "../../../ascend_kernels/heads/runtime.rs"]
+mod heads;
 
 pub use ffi::HcclRootInfo;
 use anyhow::{bail, Result};
@@ -304,6 +308,7 @@ pub struct DeviceCtx {
     /// Standalone custom Ascend C (`dav-c220-vec`) fused AIV kernels loaded on this NPU.
     pub custom_aiv: CustomAivKernels,
     mixed_w4: Option<w4a16::Kernel>,
+    heads: Option<aicore::Kernel>,
     /// Shared unified Ascend C AIV kernels from `ominix-aiv-kernels`.
     pub shared_aiv: ominix_aiv::AivKernels,
 }
@@ -374,6 +379,7 @@ impl DeviceCtx {
             eager_pinned: None,
             eager_pinned_off: 0,
             custom_aiv,
+            heads: heads::load(device_id),
             mixed_w4: w4a16::Kernel::load(DType::F16, device_id),
             shared_aiv,
         })
@@ -3093,6 +3099,9 @@ pub mod ops {
         perm_y: &[i64],
         out: &mut Tensor,
     ) -> Result<()> {
+        if super::heads::run(ctx, x1, x2, perm_x1, perm_x2, perm_y, out)? {
+            return Ok(());
+        }
         let tx1 = x1.to_acl()?;
         let tx2 = x2.to_acl()?;
         let to = out.to_acl()?;

@@ -70,6 +70,8 @@ Two continuous device-zero captures cover 119,717 compute calls after 38,876 ove
 
 On 910B2 the mixed W4A16 expert kernel matched all 925,618,503,680 bytes from 1,448,496 routed projections, including both streams of DeepSeek throughput graphs and the GLM‑5.4 loop pilot. Distributed isolated routes improved on 93 of 96 main-model cases and 46 of 48 DSpark cases. Single-expert down projections and extreme skew can regress.
 
+On 910B2, the GLM head products run directly in token-major output order on Cube for up to 64 rows. All 256 standalone cases matched native BF16 results. The 78-layer TP8 and 64-layer DP2/TP4 replays of the GLM‑5.4-derived fixture improved on all 18 shapes by median factors of 1.037× and 1.017×. A diagnostic run of the complete GLM‑5.4 text loop also passed. The W8A8 and joint input projection candidates stay in the experiment package because replay timings did not improve.
+
 ## 4. Architecture target
 
 ```text
@@ -150,10 +152,12 @@ On 910B2 the mixed W4A16 expert kernel matched all 925,618,503,680 bytes from 1,
    - [ ] Compare mixed Cube and AIV routed experts with native grouped matmul on real routes and measure both models.
    - [x] Test a bounded second-pass KV window on GLM-5.4 against the full text runner.
    - [x] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
-   - [ ] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
+   - [x] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
    - [ ] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
    - [ ] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
-   - [ ] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
+   - [x] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
+   - [ ] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
+   - [ ] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -289,6 +293,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Keep packed expert weights in 128-channel panels only when the mixed 910B2 consumer is available. Each stream borrows 9 MiB from its own workspace. The native path remains selectable before loading with OMINIX_W4_DISABLE=1. Check both whole-model timings separately.
 
+- 2026-12-28. Keep native W8A8 projections after comparing TP8 and DP2 replays with unchanged weights. Both projection families passed 3,402,096 on-stream comparisons totaling 151,245,070,336 bytes across the two engines. Only GLM head products gained consistently in captured replays. Limit their selector to the measured BF16 layouts.
+- 2026-12-28. Use separate query and KV projections. The combined path took less time alone but improved only two of nine GLM replays. The head ablation held the experimental W8 path fixed in both arms.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -338,6 +345,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/glm54_window/` contains the allocation audit, paired output digests, two attention checks and a standalone verifier.
 - `docs/benchmarks/910b/910b2/profile/` records device-zero kernel, transfer, call-shape and interval summaries.
 - `ascend_kernels/w4a16/`, `ascend_kernels/expert_loader.rs`, the two engine adapters and `tests/compare_w4a16_mixed.{py,sh}` implement and check count-based W4A16 projections. `docs/benchmarks/910b/910b2/routed_w4/` contains per-rank and isolated measurements.
+- `ascend_kernels/{aicore.rs,build_aicore.rs,heads}`, the two engine build scripts and `tests/compare_head_bmm.{sh,py}`. See `docs/benchmarks/910b/910b2/projections/` for replay coverage, rejected W8 variants and switches.
 
 ## 11. Session boot checklist
 

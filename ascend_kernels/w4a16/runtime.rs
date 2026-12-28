@@ -1,132 +1,29 @@
 //! Mixed 910B2 W4A16 path for count-based routed experts.
 //! Shares the current stream's ACLNN workspace. A second microbatch uses
 //! its own stream and workspace through the existing context swap.
-use super::{check_acl, ffi::*, DType, DeviceCtx, Tensor};
-use anyhow::{ensure, Result};
-use std::{
-    ffi::{c_char, c_void, CStr},
-    ptr,
+use super::{
+    aicore::{self, valid},
+    DType, DeviceCtx, Tensor,
 };
-
+use anyhow::{ensure, Result};
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w4a16.elf"));
-const MAGIC_AICORE: u32 = 0x43554245;
 const BLOCKS: u32 = 24;
 // Two 768 × 128 BF16/FP16 panels for each of the 24 Cube cores.
 // The 512-row stages use a prefix of this space. Every active panel is
 // produced on the same stream before it is consumed.
 const SCRATCH: usize = BLOCKS as usize * 2 * 768 * 128 * 2;
 
-unsafe extern "C" {
-    fn aclrtGetSocName() -> *const c_char;
-}
-
-struct Image(AclrtBinHandle);
-
-impl Drop for Image {
-    fn drop(&mut self) {
-        let _ = unsafe { aclrtBinaryUnLoad(self.0) };
-    }
-}
-
 pub(super) struct Kernel {
-    _image: Image,
-    function: AclrtFuncHandle,
-    ctrl: u64,
+    code: aicore::Kernel,
     activation: DType,
 }
 
 impl Kernel {
     pub(super) fn load(activation: DType, device: i32) -> Option<Self> {
-        let soc = unsafe { aclrtGetSocName() };
-        if soc.is_null() {
-            return None;
-        }
-        let soc = unsafe { CStr::from_ptr(soc) };
-        if soc.to_bytes() != b"Ascend910B2" || std::env::var_os("OMINIX_W4_DISABLE").is_some() {
-            return None;
-        }
-        match Self::init(activation) {
-            Ok(kernel) => Some(kernel),
-            Err(err) => {
-                if device == 0 {
-                    tracing::warn!("Using ACLNN W4A16. Mixed kernel unavailable ({err})");
-                }
-                None
-            }
-        }
+        let code =
+            aicore::Kernel::mixed(device, "OMINIX_W4_DISABLE", c"ominix_routed_w4a16", IMAGE)?;
+        Some(Self { code, activation })
     }
-
-    fn init(activation: DType) -> Result<Self> {
-        // Older CANN runtimes may not export this AscendCL entry point.
-        let symbol =
-            unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"aclrtGetHardwareSyncAddr".as_ptr()) };
-        ensure!(!symbol.is_null(), "hardware sync API unavailable");
-        type SyncAddress = unsafe extern "C" fn(*mut *mut c_void) -> AclError;
-        // SAFETY: this is the aarch64 AscendCL signature. The runtime
-        // is already linked for the lifetime of the device context.
-        let get_address: SyncAddress = unsafe { std::mem::transmute(symbol) };
-        let mut ctrl = ptr::null_mut();
-        check_acl(
-            unsafe { get_address(&mut ctrl) },
-            "aclrtGetHardwareSyncAddr",
-        )?;
-        ensure!(!ctrl.is_null(), "no hardware sync address");
-        let option = AclrtBinaryLoadOption {
-            opt_type: ACL_RT_BINARY_LOAD_OPT_MAGIC,
-            value: [MAGIC_AICORE, 0, 0, 0],
-        };
-        let options = AclrtBinaryLoadOptions {
-            options: &option,
-            num_opt: 1,
-        };
-        let mut handle = ptr::null_mut();
-        check_acl(
-            unsafe {
-                aclrtBinaryLoadFromData(IMAGE.as_ptr().cast(), IMAGE.len(), &options, &mut handle)
-            },
-            "aclrtBinaryLoadFromData(w4a16.elf)",
-        )?;
-        ensure!(!handle.is_null(), "empty mixed W4A16 image");
-        let image = Image(handle);
-        let mut function = ptr::null_mut();
-        check_acl(
-            unsafe {
-                aclrtBinaryGetFunction(handle, c"ominix_routed_w4a16".as_ptr(), &mut function)
-            },
-            "aclrtBinaryGetFunction(ominix_routed_w4a16)",
-        )?;
-        ensure!(!function.is_null(), "empty mixed W4A16 entry point");
-        Ok(Self {
-            _image: image,
-            function,
-            ctrl: ctrl as u64,
-            activation,
-        })
-    }
-}
-
-// Dense ND views can have a larger backing allocation (arena scratch).
-fn valid(dev: i32, x: &Tensor, ty: DType, shape: &[i64]) -> bool {
-    if x.buf.device_id != dev
-        || x.buf.ptr.is_null()
-        || x.format != ACL_FORMAT_ND
-        || x.dtype != ty
-        || x.shape != shape
-        || x.strides.len() != shape.len()
-    {
-        return false;
-    }
-    let mut stride = 1i64;
-    for (&n, &step) in shape.iter().zip(&x.strides).rev() {
-        if n < 1 || step != stride {
-            return false;
-        }
-        let Some(product) = stride.checked_mul(n) else {
-            return false;
-        };
-        stride = product;
-    }
-    x.buf.bytes / ty.elem_bytes() >= stride as usize
 }
 
 fn group(ty: DType, m: i64, k: i64, n: i64, e: i64) -> Option<i64> {
@@ -197,7 +94,7 @@ pub(super) fn run(
     // 64-bit row offsets allow large, unpadded AllToAllV receives.
     // Counts stay on device. Each core stops on a negative or oversize group.
     let mut args = [
-        op.ctrl,
+        op.code.ctrl,
         x.buf.ptr as u64,
         w.buf.ptr as u64,
         scales.buf.ptr as u64,
@@ -210,21 +107,7 @@ pub(super) fn run(
         n as u64,
         BLOCKS as u64,
     ];
-    check_acl(
-        unsafe {
-            aclrtLaunchKernelWithHostArgs(
-                op.function,
-                BLOCKS,
-                ctx.stream,
-                ptr::null_mut(),
-                args.as_mut_ptr().cast(),
-                std::mem::size_of_val(&args),
-                ptr::null_mut(),
-                0,
-            )
-        },
-        "aclrtLaunchKernelWithHostArgs(ominix_routed_w4a16)",
-    )?;
+    op.code.launch(ctx.stream, BLOCKS, &mut args)?;
     if ctx.device_id == 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -238,6 +121,7 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ffi::ACL_FORMAT_ND;
     use super::*;
     #[test]
     fn padded_and_cross_device_views_fall_back() {

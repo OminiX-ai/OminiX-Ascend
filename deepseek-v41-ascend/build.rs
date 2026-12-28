@@ -1,5 +1,5 @@
-#[path = "../ascend_kernels/w4a16/build.rs"]
-mod w4a16;
+#[path = "../ascend_kernels/build_aicore.rs"]
+mod aicore;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -129,5 +129,5 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ASCEND_HOME_PATH");
 
     build_ascendc_kernels(&cann_home);
-    w4a16::compile(&cann_home, false);
+    aicore::compile(&cann_home, false);
 }

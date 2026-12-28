@@ -1,4 +1,6 @@
 pub mod ffi;
+#[path = "../../../ascend_kernels/aicore.rs"]
+mod aicore;
 #[path = "../../../ascend_kernels/w4a16/runtime.rs"]
 mod w4a16;
 
