@@ -60,6 +60,8 @@ The shortened GLM-5.4 verification step matched all 186 three-draft graph genera
 
 The BF16 vocabulary loader matched 77,946,224,640 bytes on 320 paired transfers. Median rank speedups ranged from 2.21× to 2.88×. All 960 additional GLM embedding stripe trials matched.
 
+The DeepSeek partial rotation matched 252 eager and graph inputs on B2. On the supported shapes all 154 ordinary inputs were faster, by a median 1.83×. Inputs below 32 tokens stay on ACLNN.
+
 ## 4. Architecture target
 
 ```text
@@ -129,7 +131,7 @@ The BF16 vocabulary loader matched 77,946,224,640 bytes on 320 paired transfers.
    - [x] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
    - [x] Localize GLM-5.4 speculative differences at the sparse boundary.
    - [x] Verify greedy GLM throughput and the reordered shared reduction on uneven replica batches.
-   - [ ] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
+   - [x] Check direct BF16 layout uploads and DeepSeek partial rotation on 910B2.
    - [ ] Verify engine loading and greedy outputs after combining W8A8, BF16 and embedding changes.
    - [ ] Check the two-batch graph path with counted packets and an idle replica.
    - [ ] Repeat the HTTP comparison with per-request stream digests.
@@ -262,6 +264,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Added a 16-row BF16 transpose directly into NZ and overlapped parallel pinned uploads in the shared loader. Checked the layout against NumPy on 42 shapes. Measured both the individual ranks and the slowest worker in each group.
 
+- 2026-12-28. Compared interleaved rotation with ACLNN on contiguous BF16 heads. Kept the separate FP32 products, the original unrotated channels and the fallback for small or untested shapes.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -306,6 +310,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `minimax_h3/h3_device_quant.h`, `h3_dit_upload.h`, `h3_text_encoder.h` and the decoder runtime implement H3 staging and computation. `docs/benchmarks/910b/910b2/h3.md` records the full comparison and host checks.
 - The GLM-5.4 text pilot uses the shortened step in an isolated workspace. See `910b2/glm54-draft.md`, `glm54_clip.csv`, `glm54_clip_summary.csv` and `glm54_paired.csv` for the expanded validation.
 - `docs/benchmarks/910b/910b2/bf16-vocabulary.md` links the rank data and stripe comparisons for DeepSeek and GLM.
+- `docs/benchmarks/910b/910b2/decode-rotations.md` describes which DeepSeek projections use grouped rotation and how to repeat the comparisons.
 
 ## 11. Session boot checklist
 

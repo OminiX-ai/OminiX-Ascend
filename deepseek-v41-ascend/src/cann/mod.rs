@@ -195,6 +195,7 @@ pub struct CustomAivKernels {
     pub fn_clipped_swiglu_quant_i8: AclrtFuncHandle,
     pub fn_qli_prep: AclrtFuncHandle,
     pub fn_c2_pool_norm: AclrtFuncHandle,
+    pub fn_partial_rope: AclrtFuncHandle,
     pub fn_cast_f32_argmax: AclrtFuncHandle,
     pub fn_fp8_to_i8: AclrtFuncHandle,
     pub fn_fp8_pack_nz: AclrtFuncHandle,
@@ -263,6 +264,7 @@ impl CustomAivKernels {
             fn_clipped_swiglu_quant_i8: get_fn("dsv41_fused_clipped_swiglu_quant_i8")?,
             fn_qli_prep: get_fn("dsv41_fused_qli_prep")?,
             fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
+            fn_partial_rope: get_fn("dsv41_partial_rope")?,
             fn_fp8_to_i8: get_fn("fp8_to_i8")?,
             fn_fp8_pack_nz: get_fn("fp8_pack_nz")?,
             fn_bf16_pack_nz: get_fn("bf16_pack_nz")?,
@@ -4913,6 +4915,96 @@ pub mod ops {
             },
             "aclrtLaunchKernelWithHostArgs(dsv41_fused_qli_prep)",
         )
+    }
+
+    // The ACLNN implementation remains faster for long multi-head inputs.
+    // One vector block processes groups of 32 complete heads across tokens.
+    fn partial_rope_blocks(tokens: i64, heads: i64, width: i64) -> Option<u32> {
+        let limit = match (heads, width) {
+            (1, 128 | 512) => 2048,
+            (8, 512) => 512,
+            (16, 512) => 384,
+            (32, 512) => 192,
+            _ => return None,
+        };
+        if !(32..=limit).contains(&tokens) {
+            return None;
+        }
+        Some(((tokens * heads + 31) / 32).min(48) as u32)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn partial_rope_dispatch() {
+        assert_eq!(partial_rope_blocks(31, 1, 512), None);
+        assert_eq!(partial_rope_blocks(32, 1, 128), Some(1));
+        assert_eq!(partial_rope_blocks(33, 1, 512), Some(2));
+        assert_eq!(partial_rope_blocks(2048, 1, 512), Some(48));
+        assert_eq!(partial_rope_blocks(2049, 1, 512), None);
+        assert_eq!(partial_rope_blocks(48, 8, 512), Some(12));
+        assert_eq!(partial_rope_blocks(513, 8, 512), None);
+        assert_eq!(partial_rope_blocks(49, 16, 512), Some(25));
+        assert_eq!(partial_rope_blocks(385, 16, 512), None);
+        assert_eq!(partial_rope_blocks(192, 32, 512), Some(48));
+        assert_eq!(partial_rope_blocks(193, 32, 512), None);
+        assert_eq!(partial_rope_blocks(48, 32, 128), None);
+        assert_eq!(partial_rope_blocks(48, 4, 512), None);
+    }
+
+    pub(crate) fn try_partial_rope(
+        ctx: &DeviceCtx,
+        x: &mut Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        start: i64,
+    ) -> Result<bool> {
+        let &[t, h, d] = x.shape.as_slice() else {
+            return Ok(false);
+        };
+        let Some(blocks) = partial_rope_blocks(t, h, d) else {
+            return Ok(false);
+        };
+        let angle = |a: &Tensor| {
+            a.dtype == DType::F32
+                && a.format == ACL_FORMAT_ND
+                && a.shape == [t, 1, 1, 64]
+                && a.strides == [64, 64, 64, 1]
+                && a.buf.bytes >= (t * 64 * 4) as usize
+        };
+        if start != d - 64
+            || x.dtype != DType::BF16
+            || x.format != ACL_FORMAT_ND
+            || x.strides != [h * d, d, 1]
+            || x.buf.bytes < (t * h * d * 2) as usize
+            || !angle(cos)
+            || !angle(sin)
+        {
+            return Ok(false);
+        }
+        let mut args = [
+            x.buf.ptr as u64,
+            cos.buf.ptr as u64,
+            sin.buf.ptr as u64,
+            t as u64,
+            h as u64,
+            d as u64,
+        ];
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_partial_rope,
+                    blocks,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    args.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&args),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_partial_rope)",
+        )?;
+        Ok(true)
     }
 
     /// Custom Ascend C fused C2 compressor carry-gather + sigmoid gated pool + RMSNorm (replaces 14 ops/layer).

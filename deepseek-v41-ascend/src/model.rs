@@ -3326,8 +3326,8 @@ fn worker_loop(
 // Core Reusable NPU Primitives (Shared Between Eager Prefill & AclGraph Decode)
 // ---------------------------------------------------------------------------
 
-/// Apply interleaved RoPE to `[.., start..start+64]` of `x` (`[T, H, D]` BF16) in place via fused
-/// `aclnnInplacePartialRotaryMul` (`rotary_mode = 1`, F32 `cos`/`sin`, zero copy, zero temp buffer!).
+/// Apply interleaved RoPE to `[.., start..start+64]` of `x` (`[T, H, D]` BF16) in place.
+/// Use a grouped AIV update for contiguous inputs and the ACLNN operator otherwise.
 #[inline]
 pub(crate) fn apply_partial_rope_inplace(
     ctx: &mut DeviceCtx,
@@ -3339,6 +3339,9 @@ pub(crate) fn apply_partial_rope_inplace(
     let t = x.shape[0];
     let h = x.shape[1];
     let d = x.shape[2];
+    if ops::try_partial_rope(ctx, x, cos_t11d, sin_t11d, start)? {
+        return Ok(());
+    }
     let rope_dim = cos_t11d.shape[3];
     let x_4d = x.reshape_acl(&[t, 1, h, d])?;
     let cos_acl = cos_t11d.to_acl()?;

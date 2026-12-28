@@ -1842,6 +1842,7 @@ extern "C" __global__ __aicore__ void dsv41_recv_metadata(
 #include "../../ascend_kernels/expert_pack.h"
 #include "../../ascend_kernels/fp8_weights.h"
 #include "fp8_bf16.h"
+#include "partial_rope.h"
 
 extern "C" __global__ __aicore__ void dsv41_expert_pack(
     GM_ADDR w, GM_ADDR exp, GM_ADDR table, GM_ADDR out, GM_ADDR sc, int64_t batch, int64_t n, int64_t k) {
@@ -1871,4 +1872,10 @@ extern "C" __global__ __aicore__ void bf16_pack_nz(
     GM_ADDR src, GM_ADDR dst, int64_t rows, int64_t cols) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix_fp8::pack_words<1024>(src, dst, rows, cols);
+}
+
+extern "C" __global__ __aicore__ void dsv41_partial_rope(
+    GM_ADDR data, GM_ADDR cos, GM_ADDR sin, int64_t tokens, int64_t heads, int64_t width) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    dsv41_rope::staged<32>(data, cos, sin, tokens, heads, width);
 }

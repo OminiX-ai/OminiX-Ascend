@@ -77,3 +77,5 @@ python3 -u "$here/compare_live_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
     --device "$device" --trials "$trials" | tee "$out/live.csv"
 python3 -u "$here/compare_bf16_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
     --device "$device" --trials "$trials" | tee "$out/dsv41_bf16.csv"
+python3 -u "$here/compare_partial_rope_aiv.py" "$out/candidate/dsv41_aiv_kernels.elf" \
+    --device "$device" --trials "$trials" --extended | tee "$out/partial_rope.csv"
