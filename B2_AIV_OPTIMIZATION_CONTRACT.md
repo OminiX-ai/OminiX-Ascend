@@ -40,6 +40,8 @@ On eight B2s, all 52 GLM-5.4 text replays including speculative decoding matched
 
 Shorter expert sort merges matched all 3,296 selection, width and packet cases on B2. Above 255 rows the 19-trial paired ratios were 1.111× DeepSeek, 1.063× GLM and 1.125× Mistral on the mixed and fixed-width suites. Below that boundary the medians were within 1% of the prior vector router.
 
+A corrected GLM text fixture matched 91,165,096 bytes in four TP8 processes at all 78 layers plus MTP. The candidate improved nine of nine replay shapes with a median ratio of 1.023×. Rank 0 weight loading averaged 28.29 s against 95.75 s for the baseline. The 64-layer DP2 stress case is tracked separately.
+
 ## 4. Architecture target
 
 ```text
@@ -91,7 +93,7 @@ Shorter expert sort merges matched all 3,296 selection, width and packet cases o
    - [x] Evaluate B2 vector rank and expert grouping with full graph replays.
    - [x] Compare speech GEMV and code predictor changes on B2.
    - [x] Check buffer lifetimes for the GLM and DeepSeek expert paths and the DSpark top-3 packet.
-   - [ ] Test a full-depth GLM text and MTP fixture if device memory permits.
+   - [x] Test a full-depth GLM text and MTP fixture if device memory permits.
    - [x] Compare the Mistral MXFP4 expert layouts on B2 with an independent CPU reference and the existing kernels.
    - [x] Verify dense graph replay, sparse handoff and rollback in the Mistral fixture.
    - [x] Check Mistral single-token projection views, sparse cache gather and causal scaling on B2, then repeat eager and captured replay checks.
@@ -106,6 +108,7 @@ Shorter expert sort merges matched all 3,296 selection, width and packet cases o
    - [ ] Compare the W8A8 projection loader with CPU conversion on both tensor-parallel shapes.
    - [ ] Check CPU affinity against PCIe locality on both B2 hosts and measure it on the experimental host.
    - [ ] Reproduce the GLM-5.4 text pilot outside the benchmark harness and recheck draft length against repeated warm runs.
+   - [ ] Validate GLM FP16 and BF16 expert scales in both loaders and compare the direct FP16 text pilot with its own eager reference.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -208,6 +211,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Use the leading eight or twelve lanes in the final merge and preserve source run order. Block-stride the input rows at irregular expert counts. Use a reference that already reads full input tails, and exclude the single-trial 512-width sweep and all unpack operations from speed claims.
 
+- 2026-12-27. The early GLM operator fixtures stored FP16 scales that the old fallback interpreted as BF16. Supersede those timings with properly typed BF16 input, including a four-process full-depth check. Keep the 78-layer operator fixture distinct from the 106-pass GLM-5.4 text pilot.
+- 2026-12-27. The GLM TP4/DP2 stress case varied on two fresh baseline processes with deterministic ACL enabled. Isolate the first differing activation and compare collective schedules before considering this mode reproducible.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -242,6 +248,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `ascend_kernels/expert_{loader.rs,pack.h}`, `tests/compare_expert_pack_aiv.py` and `docs/benchmarks/910b/910b2/expert_weights.md` cover group-32 MXFP4 and group-128 INT4 conversion.
 - `docs/benchmarks/910b/910b2/{http-and-glm54.md,glm54_text.csv}` include the text boundary probes and speculative trials.
 - `ascend_kernels/router_topk.h`, `tests/compare_router_aiv.py` and `docs/benchmarks/910b/910b2/router.md` cover the shortened final merge and width tests.
+- `docs/benchmarks/910b/910b2/glm-engine.md` links the corrected fixture, per-process checks and 64 generation trials.
 
 ## 11. Session boot checklist
 
