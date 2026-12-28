@@ -178,7 +178,7 @@ def case(dev, ctrl, fn, brain, k, n, cap, trials, repeat, dspark):
         size = c.c_size_t(cap * n * 2)
         ref, read_ref = mem.output(size.value, 0)
         out, read = mem.output(size.value, 1)
-        tmp, check_tmp = mem.output(24 * 2 * 768 * 128 * 2, 1)
+        tmp, check_tmp = mem.output(24 * 2 * 1024 * 128 * 2, 1)
         acl = Grouped(dev, mem)
         graphs = []
 

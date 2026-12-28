@@ -69,9 +69,9 @@ template <typename T, int KT, int NT, int G> struct Unpack {
         iq.FreeTensor(input);
         oq.EnQue(dst);
     }
-    __aicore__ inline void store(GlobalTensor<T> y, int n) {
+    __aicore__ inline void store(GlobalTensor<T> y) {
         auto dst = oq.DeQue<T>();
-        DataCopy(y, dst, DataCopyParams{KT, NT / 16, 0, uint16_t((n - NT) / 16)});
+        DataCopy(y, dst, Count);
         oq.FreeTensor(dst);
     }
 };

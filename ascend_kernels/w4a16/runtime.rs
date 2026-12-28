@@ -8,10 +8,10 @@ use super::{
 use anyhow::{ensure, Result};
 const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/w4a16.elf"));
 const BLOCKS: u32 = 24;
-// Two 768 × 128 BF16/FP16 panels for each of the 24 Cube cores.
-// The 512-row stages use a prefix of this space. Every active panel is
+// Two 1024 × 128 BF16/FP16 panels for each of the 24 Cube cores.
+// The 512- and 768-row stages use a prefix of this space. Every active panel is
 // produced on the same stream before it is consumed.
-const SCRATCH: usize = BLOCKS as usize * 2 * 768 * 128 * 2;
+const SCRATCH: usize = BLOCKS as usize * 2 * 1024 * 128 * 2;
 
 pub(super) struct Kernel {
     code: aicore::Kernel,

@@ -6,22 +6,24 @@ using namespace AscendC;
 // slots independently because an L0 bank can hold at most 64 KiB.
 template <class T, int K, int N, int Sub, int M> struct GroupPipe {
     static_assert((M + N) * K * 4 <= 524288);
-    static_assert(M % 16 == 0 && M <= 128);
-    static_assert(M * Sub * 4 <= 65536);
+    static_assert(M % 16 == 0 && M <= 256);
+    static_assert(M * Sub * 2 <= 65536);
     static constexpr int area = K * N;
-    static constexpr int l0 = Sub * N > 16384 ? 1 : 2;
+    static constexpr int l0 = Sub * N > 16384 || Sub * M > 16384 ? 1 : 2;
     static_assert(Sub * N <= 32768 && K % Sub == 0);
     static_assert(K * N <= 98304);
     static_assert(K % 16 == 0 && N % 16 == 0);
     // The C220 TPipe constructor has already posted three M_MTE1
     // flags. Reserve our own credits before recycling a L0 bank.
-    TEventID credit0, credit1;
+    TEventID credit0, credit1, ready, retired;
     TBuf<TPosition::A1> a1;
     TBuf<TPosition::A2> a2;
     TBuf<TPosition::B1> b1;
     TBuf<TPosition::B2> b2;
     TBuf<TPosition::CO1> acc;
     __aicore__ inline void init(TPipe& p, int k) {
+        ready = p.AllocEventID<HardEvent::M_FIX>();
+        retired = p.AllocEventID<HardEvent::FIX_M>();
         credit0 = p.AllocEventID<HardEvent::M_MTE1>();
         credit1 = p.AllocEventID<HardEvent::M_MTE1>();
         p.InitBuffer(a1, M == 16 ? M * k * 2 : 2 * M * K * 2);
@@ -31,6 +33,8 @@ template <class T, int K, int N, int Sub, int M> struct GroupPipe {
         p.InitBuffer(acc, M * N * 4);
     }
     __aicore__ inline void finish(TPipe& p) {
+        p.ReleaseEventID<HardEvent::FIX_M>(retired);
+        p.ReleaseEventID<HardEvent::M_FIX>(ready);
         p.ReleaseEventID<HardEvent::M_MTE1>(credit0);
         p.ReleaseEventID<HardEvent::M_MTE1>(credit1);
     }
@@ -66,8 +70,9 @@ template <class T, int K, int N, int Sub, int M> struct GroupPipe {
             } else {
 #pragma unroll
                 for (int r = 0; r < M / 16; ++r) {
-                    LoadData(a[r * Sub * 16], a1.Get<T>()[page * K * M + panel * Sub * M + r * 256],
-                             LoadData2DParams{0, Sub / 16, M / 16, 0, 0, false, 0});
+                    if (16 * r < m)
+                        LoadData(a[r * Sub * 16], a1.Get<T>()[page * K * M + panel * Sub * M + r * 256],
+                                 LoadData2DParams{0, Sub / 16, M / 16, 0, 0, false, 0});
                 }
             }
             LoadData(b, packed, LoadData2DParams{0, Sub * N / 256, 1, 0, 0, true, 0});
@@ -77,27 +82,32 @@ template <class T, int K, int N, int Sub, int M> struct GroupPipe {
             MmadParams mm;
             // Large expert tiles often end on a short row group. Compute
             // and store the same 16-aligned height in the accumulator.
-            mm.m = M == 128 ? (m + 15) / 16 * 16 : M;
+            mm.m = (m + 15) / 16 * 16;
             mm.n = N;
             mm.k = Sub;
             mm.cmatrixInitVal = iter == 0;
             mm.cmatrixSource = false;
+            // Every K slice accumulates into the same L0C region.
+            PipeBarrier<PIPE_M>();
             Mmad(acc.Get<float>(), a, b, mm);
             if (iter + l0 < steps * (K / Sub)) SetFlag<HardEvent::M_MTE1>(credit);
         }
     }
     __aicore__ inline void store(GlobalTensor<T> y, int m, int n) {
-        SetFlag<HardEvent::M_FIX>(0);
-        WaitFlag<HardEvent::M_FIX>(0);
+        SetFlag<HardEvent::M_FIX>(ready);
+        WaitFlag<HardEvent::M_FIX>(ready);
         FixpipeParamsV220 fp;
         fp.nSize = N;
         fp.mSize = m;
-        fp.srcStride = M == 128 ? (m + 15) / 16 * 16 : M;
+        fp.srcStride = (m + 15) / 16 * 16;
         fp.dstStride = n;
         fp.ndNum = 1;
         fp.quantPre = std::is_same_v<T, bfloat16_t> ? QuantMode_t::F322BF16 : QuantMode_t::F322F16;
         Fixpipe<T, float>(y, acc.Get<float>(), fp);
-        // Drain before another column group can reuse the first banks.
+        // Only the matrix engine writes the accumulator. Its final
+        // product also releases the last reads of the L0A/L0B banks.
+        SetFlag<HardEvent::FIX_M>(retired);
+        WaitFlag<HardEvent::FIX_M>(retired);
         PipeBarrier<PIPE_ALL>();
     }
 };

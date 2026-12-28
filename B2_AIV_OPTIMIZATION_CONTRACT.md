@@ -78,6 +78,8 @@ The 910B2 GLM direct one-token path now combines top-eight selection and expansi
 
 All 6,240 real expert tensors passed the panel layout comparison across the eight 910B2 ranks. The median per-layer gain over CPU conversion was 11.14× for DeepSeek with DSpark and 4.86× or 4.77× for GLM with FP16 or BF16 source scales. The check covers 1,070,799,519,744 bytes across three runs.
 
+The 910B2 panel kernels now synchronize accumulator reuse and vary the strip length by input width. The five all-rank comparisons covered 1,448,496 projections and 925,618,503,680 matching bytes. Replaying 640 measured DeepSeek prefill distributions with test operands reduced the sum of the two projection times by 33.7% against ACLNN and by 6.3% against the first panels. GLM DP2/TP4 decoding improved with the new schedule on all nine 64-layer cases. Its three prefill cases slowed by a median of 1.2% against the first panels.
+
 ## 4. Architecture target
 
 ```text
@@ -160,11 +162,14 @@ All 6,240 real expert tensors passed the panel layout comparison across the eigh
    - [x] Identify decode costs by kernel and shape on 910B2 and check for overlapping tasks.
    - [x] Measure native and mixed W8A8 decode projections on both engines with unchanged weights.
    - [ ] Check a parallel H3 audio weight transform against the serial normalization and native audio output.
-   - [ ] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
+   - [x] Check a larger prefill tile on recorded per-rank routes, then repeat the full output comparison.
    - [x] Compare joint GLM input projections and per-head matrix products in isolation and in replay.
    - [x] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
    - [x] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
    - [ ] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
+   - [ ] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
+   - [ ] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
+   - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -309,6 +314,9 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Check panel offsets against the original three-dimensional CPU layout. All 195 measured layers improved. Record the slowest rank of each layer separately from engine readiness.
 
+- 2026-12-28. Use 1,024-row strips where the inner dimension is divisible by 1,024 and the activation tile remains in L1. Keep 768 for the 2,304 input. Each 256-row prefill tile uses shorter L1 pages and a single L0A slot. Explicit matrix and fixpipe ordering protects the accumulator. Discard the exploratory narrow output schedule that failed during an isolated test.
+- 2026-12-28. Keep kernel, engine, and text loop ratios separate. A 78-layer GLM-5.4-derived checkpoint exercises the GLM engine, while the text pilot follows all 106 passes.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -362,6 +370,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `glm53-ascend/kernels/glm53_aiv_kernels.cpp`, its launchers, `tests/compare_glm_restore_add.py` and `docs/benchmarks/910b/910b2/direct_glm/` cover restoring expert rows and adding the shared branch.
 - `tests/compare_glm_dispatch_one.py` checks one-token selection and replication using the GLM vector image. The per-shape report and service-independent greedy timings are in `docs/benchmarks/910b/910b2/direct_glm/dispatch*.csv`.
 - `docs/benchmarks/910b/910b2/expert_weights.md` and `routed_w4/panel_load.csv` record the direct panel conversion checks and timings.
+- `docs/benchmarks/910b/910b2/routed_w4/{selected,all_route_summary}.csv` record rotating layer weights and the full DeepSeek route replay.
 
 ## 11. Session boot checklist
 

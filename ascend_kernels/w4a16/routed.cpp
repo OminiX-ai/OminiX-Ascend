@@ -13,12 +13,18 @@ using namespace AscendC;
 template <typename T, int G, int K, int M>
 __aicore__ inline void execute(GM_ADDR addr, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM_ADDR counts, GM_ADDR y,
                                GM_ADDR temp, int experts, int capacity, int k, int n, int blocks) {
-    constexpr int N = 128, Sub = 128, V = 128, buffers = 2;
+    constexpr int N = 128, Sub = 128, buffers = 2;
+    // The FP16 path can expand twice as many rows in UB. A pair of
+    // vector subblocks publishes one K strip per notification. The
+    // Cube consumes it in smaller L1 pages, keeping two pages live.
+    constexpr int V = G == 128 && M == 16 ? 256 : 128;
+    constexpr int Page = M == 256 ? 256 : (K == 1024 ? 512 : K);
+    static_assert(K % Page == 0 && K <= 1024);
     constexpr int tile = K * N;
-    static_assert(V * N <= 16384 && K % (2 * V) == 0);
+    static_assert(V * N <= (G == 128 ? 32768 : 16384) && K % (2 * V) == 0);
     static_assert(V % G == 0 || (G % V == 0 && K % G == 0));
     if (capacity < 1 || experts < 1 || experts > 48 ||
-        (M == 16 && K * N * 4 + 32 * k > 524288) || k > 6144 || k < 128 || k % K || n < 128 || n > 6144 ||
+        (M == 16 && Page * N * 4 + 32 * k > 524288) || k > 6144 || k < 128 || k % K || n < 128 || n > 6144 ||
         n % N || blocks < 1 || blocks > 24)
         return;
     set_ffts_base_addr(reinterpret_cast<uint64_t>(addr));
@@ -31,9 +37,6 @@ __aicore__ inline void execute(GM_ADDR addr, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM
     GlobalTensor<T> A, C;
     A.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x));
     C.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y));
-    // A vector pair publishes the 768 rows as one strip. With
-    // M=128, reuse two smaller 256-row L1 pages for one publication.
-    constexpr int Page = (M == 128 && K == 768) ? 256 : K;
     GroupPipe<T, Page, N, Sub, M> op;
     op.init(pipe, k);
 #else
@@ -53,8 +56,8 @@ __aicore__ inline void execute(GM_ADDR addr, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM
     for (int e = 0; e < experts && prefix < capacity; ++e) {
         const int64_t count = list[e];
         if (count < 0 || count > capacity - prefix) break;
-        // count is int64. Even with INT32_MAX rows the M=128
-        // path has at most ceil(INT32_MAX / 128) * 48 jobs.
+        // count is int64. Even with INT32_MAX rows the largest
+        // capacity uses at most ceil(INT32_MAX / 128) * 48 jobs.
         const int jobs = ((count + M - 1) / M) * columns;
         for (; job < jobs; job += blocks) {
             const int local = job / columns * M;
@@ -90,7 +93,7 @@ __aicore__ inline void execute(GM_ADDR addr, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM
                     if (row + strip + 2 * V < k) op.read(S[(r / G) * N], W[r * (N / 2)]);
                     op.expand();
                     if (strip == 0 && seq >= buffers) CrossCoreWaitFlag(5 + slot);
-                    op.store(scratch[base + (strip + offset) * N], N);
+                    op.store(scratch[base + (strip + offset) * N]);
                 }
                 CrossCoreSetFlag<2, PIPE_MTE3>(1 + slot);
 #endif
@@ -118,11 +121,11 @@ OP_MIX(ominix_routed_w4a16)(GM_ADDR ctrl, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM_AD
                             int64_t blocks) {
 #ifdef OMINIX_W4_FP16
     if (cap <= 128)
-        execute<half, 128, 512, 16>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+        execute<half, 128, 1024, 16>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     else if (cap <= 768)
         execute<half, 128, 512, 64>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     else
-        execute<half, 128, 512, 128>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+        execute<half, 128, 512, 256>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
 #else
     if (k == 2304) {
         if (cap <= 96)
@@ -130,14 +133,14 @@ OP_MIX(ominix_routed_w4a16)(GM_ADDR ctrl, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM_AD
         else if (cap <= 768)
             execute<bfloat16_t, 32, 768, 32>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
         else
-            execute<bfloat16_t, 32, 768, 128>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+            execute<bfloat16_t, 32, 768, 256>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     } else {
         if (cap <= 96)
-            execute<bfloat16_t, 32, 512, 16>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+            execute<bfloat16_t, 32, 1024, 16>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
         else if (cap <= 768)
             execute<bfloat16_t, 32, 512, 64>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
         else
-            execute<bfloat16_t, 32, 512, 128>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+            execute<bfloat16_t, 32, 512, 256>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     }
 #endif
 }
