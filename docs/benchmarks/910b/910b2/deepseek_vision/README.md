@@ -54,6 +54,10 @@ Each request position is averaged over the two matching launches per arm. Each s
 
 The request with a changed prompt reuses only the image. On full repetition, nine inputs restore a complete KV block. Three prompts have fewer than 256 tokens. [Three repeated responses](http_aligned/history.csv) differed from the first response to that prompt, in the same positions with both settings. Compare configurations at the same cache state.
 
+## Separating text from vision
+
+The [four-way comparison](requests.md) measures both optimizations in one service binary. It includes graph capture and prefill. A separate [text-only engine run](../deepseek_tp8/recheck/README.md) times the first prompt token by token.
+
 ## Changing prefill boundaries
 
 A separate diagnostic used an earlier build with 12 image requests and 12 text requests, each submitted three times per process. Second and third completions matched in all 144 cases. First and repeated completions differed in 10 of 24 with [up to five draft tokens](split/summary.csv) and in 11 of 24 [without drafts](split_k0/summary.csv) at the 2,048-token prefill limit. A 256-token cap made all 24 first and repeated completions agree in each process. It also changed 10 and 13 of the respective first responses relative to 2,048 and increased total cold elapsed time by 18.2% and 12.0%. The service retains the existing chunk limit.

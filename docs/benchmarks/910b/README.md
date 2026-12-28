@@ -6,6 +6,8 @@ These tables describe independent experiments. Compare the two arms within a row
 
 | Model family | Setting | Reference → candidate | Data and scope |
 |---|---|---:|---|
+| DeepSeek-V4.1-Flash-1214 | TP8, 7 text prompts, 455 tokens with prefill and on-demand graph capture | 28.61 → 36.96 tokens/s | [One active request](910b2/deepseek_tp8/recheck/README.md), two rounds of four processes, no draft verification. |
+| DeepSeek-V4.1-Flash-1214 | TP8, 1,920 × 1,080 image encoding | 1,027.84 → 412.57 ms | [Image encoder](910b2/deepseek_vision/README.md) and [contribution to HTTP latency](910b2/deepseek_vision/requests.md). |
 | DeepSeek-V4.1-Flash-1214 | TP8, one request, greedy graph replay | 42.50 → 49.14 tokens/s | [Replicated residuals](910b2/deepseek_tp8/README.md), 445 replay calls per process. Both versions use the same expert kernel. |
 | GLM | TP8, prefill on a 78-layer fixture | 1.0555× median | [FP16 expert schedule](910b2/routed_w4/README.md), relative to the previous short-input tuning. The measured cases also improved on the 64-layer DP2/TP4 fixture. |
 | Mistral-5 | TP8, per-rank expert scratch | 2,740.5 → 1,344 MiB | [Arena allocations](910b2/mistral_arena.csv), four-block synthetic model. These are tensor sizes, not measured total HBM savings. |

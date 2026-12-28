@@ -1,5 +1,7 @@
 # DeepSeek TP8 with up to three rows
 
+For the combined change relative to native grouped matmul, see the [complete generation loop](recheck/README.md) and the [vision and text HTTP comparison](../deepseek_vision/requests.md).
+
 ## When it runs
 
 For one to three allocated positions on a single 8 × 910B2 host, each worker can handle the full batch of residuals. Head projections, attention weights and routed experts stay sharded. This removes the sequence gathers from the next attention input, the draft handoff and the vocabulary head. The router already sees identical inputs and gate weights on every worker, so each worker can determine which tokens its own experts must process. The output of each attention and routed branch uses a deterministic BF16 AllReduce.

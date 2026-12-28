@@ -1,0 +1,12 @@
+source,binary,passed,failed,ignored
+release,deepseek_v41_ascend,77,0,0
+release,dsv41_parity_check,1,0,0
+release,glm53_ascend,27,0,0
+release,mistral5_ascend,13,0,0
+release,oasp_semantic,3,0,0
+including_workspace_edits,deepseek_v41_ascend,94,0,0
+including_workspace_edits,dsv41_parity_check,1,0,0
+including_workspace_edits,glm53_ascend,30,0,0
+including_workspace_edits,mistral5_ascend,18,0,0
+including_workspace_edits,oasp_semantic,3,0,0
+including_workspace_edits,semantic_regressions,11,0,0

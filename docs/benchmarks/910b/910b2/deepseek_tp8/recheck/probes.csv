@@ -1,0 +1,116 @@
+model,source,kind,details
+DeepSeek,FusedQliPrep,comparison,31 27 4 1 0 0
+DeepSeek,application check,observed,"[1] VecReduceMax FusedRouter (T=16,E=384,K=6): id_mis=0 cos_w=1.0000000 max_w=5.96e-8 | 40L 1.876ms -> 0.287ms (6.53x)"
+DeepSeek,application check,observed,"[1] VecReduceMax FusedRouter (T=48,E=384,K=6): id_mis=0 cos_w=1.0000000 max_w=5.96e-8 | 40L 3.361ms -> 0.293ms (11.47x)"
+DeepSeek,application check,observed,"[1] VecReduceMax FusedRouter (T=48,E=128,K=3): id_mis=0 cos_w=1.0000000 max_w=5.96e-8 | 40L 3.240ms -> 0.294ms (11.01x)"
+DeepSeek,application check,observed,"[2] FusedRouterPack+UnpackMask I8: exact=(x:true,sc:true,ids:true,mw:true)"
+DeepSeek,application check,observed,"[3] DSpark FusedRouterPack+UnpackMask BF16: exact=(x:true,ids:true,mw:true)"
+DeepSeek,application check,observed,[4] FusedRmsNormBf16+I8 (T=48): cos_bf=1.0000000(max=0.00e0) cos_dq=0.9999999(max=1.72e-2) | 40L 0.513ms -> 0.298ms (1.72x)
+DeepSeek,application check,observed,[5] FusedMhcCollapse (T=48): cos=1.0000000 max_abs=0.00e0 | 1L 0.296ms -> 0.289ms (1.03x)
+DeepSeek,application check,observed,[6] SharedExpert DequantSwigluQuant (T=48): 40L 0.533ms -> 0.353ms (1.51x)
+DeepSeek,application check,observed,"[8a] ClippedSwiglu(10.0) probe: (g=-15,u=15->got=-0.0000) (g=-10,u=-15->got=0.0045) (g=-2,u=15->got=-2.3906) (g=0,u=-15->got=-0.0000) (g=2,u=15->got=17.6250) (g=10,u=-15->got=-100.0000) (g=15,u=15->got=100.0000) (g=20,u=-15->got=-100.0000)"
+DeepSeek,application check,observed,[8b] wo_a TP4 (bc=  6): 40L TBMM=1.347ms vs 2xNZ+slice/cat=0.740ms (1.82x)
+DeepSeek,application check,observed,[8b] wo_a TP4 (bc= 12): 40L TBMM=1.396ms vs 2xNZ+slice/cat=0.848ms (1.65x)
+DeepSeek,application check,observed,[8b] wo_a TP4 (bc= 24): 40L TBMM=0.707ms vs 2xNZ+slice/cat=0.947ms (0.75x)
+DeepSeek,application check,observed,[8b] wo_a TP4 (bc= 48): 40L TBMM=0.758ms vs 2xNZ+slice/cat=1.061ms (0.71x)
+DeepSeek,application check,observed,[8b] wo_a TP4 (bc=192): 40L TBMM=1.240ms vs 2xNZ+slice/cat=1.450ms (0.86x)
+DeepSeek,application check,observed,[9a] FusedClippedSwigluQuant(10.0) (T=48): i8_diff=0/110592 (max_d=0) max_sc_d=0.00e0 | 40L 0.536ms -> 0.297ms (1.81x)
+DeepSeek,application check,observed,"[9b] FusedQliPrep(pad64, T=48): iq_diff=31 (lo=27,hi=4,max=1) sc_diff=0 iw_diff=0 | 8L 0.346ms -> 0.296ms (1.17x)"
+DeepSeek,application check,observed,[9c] FusedC2PoolNorm (T=48): cos=1.0000000 max=0.00e0 bit_diff=0/24576 | 3L 0.314ms -> 0.291ms (1.08x)
+DeepSeek,application check,observed,"[9d] FusedCastF32Argmax (T=192, V=32320): exact=true | 0.297ms -> 0.294ms (1.01x)"
+DeepSeek,application check,observed,"[9e] FusedMarkovLocalArgmax (B=32, 5x, V=32320): exact=true | 5steps 0.544ms -> 0.295ms (1.85x)"
+DeepSeek,application check,observed,"[10a] H2D 566MB (1L W4A8 w13): pageable=79.6ms (6.63 GB/s) vs pinned_async=25.8ms (20.45 GB/s, 3.09x)"
+DeepSeek,application check,observed,"[10b] Step 17x H2D (b_cap=32,q=6): pageable_sync=1033.9us vs pinned_async=2793.3us (0.37x)"
+DeepSeek,application check,observed,"[10c] FusedEngramGateQuaRot (2L, T=48): cos=1.0000000 max=0.00e0 bit_diff=0/983040 | 0.295ms -> 0.288ms (1.02x)"
+GLM,application check,observed,[PASS] K1  glm53_fused_rms_norm_bf16_i8       bf16_cos=1.0000000 err=0.00391 | i8_cos=1.0000000 err=0.02055
+GLM,application check,observed,[PASS] K2  glm53_fused_add_rms_norm_bf16_i8   res_cos=1.0000000 err=0.00000 | y_cos=1.0000000 err=0.00000
+GLM,application check,observed,[PASS] K3  glm53_fused_kv_norm_rope_scatter   cos=1.0000000 max_err=0.00000
+GLM,application check,observed,[PASS] K4  glm53_fused_q_rope_concat          cos=1.0000000 max_err=0.00000
+GLM,application check,observed,[PASS] K5  glm53_fused_qli_k_norm_rope_scatter cos=1.0000000 max_err=0.00000
+GLM,application check,observed,[PASS] K6  glm53_fused_qli_q_prep (pad64)     cos=1.0000000 max_err=0.01808
+GLM,application check,observed,[PASS] K7  glm53_fused_swiglu                 bf16_cos=1.0000000 err=0.00000 | i8_cos=0.9999528 err=0.03291
+GLM,application check,observed,[PASS] K8-10 router_sigmoid + pack/unpack_ep8 ids=EXACT x_bf16=BIT_EXACT w_cos=1.0000000 err=0.000000
+GLM,application check,observed,[PASS] K11 glm53_fused_cast_f32_argmax        BIT-EXACT (V=19360)
+GLM,application check,observed,[PASS] K12 glm53_fused_mtp_eh_norm_cat        cos=1.0000000 max_err=0.00781
+GLM,application check,observed,[PASS] K13 glm53_fill_dense_sparse_indices    BIT_EXACT (T=256x2048 in 4.0 us)
+GLM,application check,observed,[STRESS T=1024] K1 y_sc: bad_zero=0/1024 nondet=0 | K5 k_sc: bad_zero=0/1024 nondet=0
+GLM,application check,observed,"[PASS] Variant A (V5 ND, INT4Pack I32, with offset):  cos=0.9999975 max_err=0.0358"
+GLM,application check,observed,"[PASS] Variant A0 (V5 ND, INT4Pack I32, NO offset):   cos=0.9999975 max_err=0.0358"
+GLM,application check,observed,"[PASS] Variant B (V5 ND, ACL_INT4 2-per-byte):        cos=0.9999975 max_err=0.0358"
+GLM,application check,observed,"[INFO] Variant C1 (WeightNz, ACL_INT4 NZ[BF16]): ACLNN error 161002"
+GLM,application check,observed,"[INFO] Variant C2 (WeightNz, ACL_INT4 NZ[I8]): ACLNN error 161002"
+GLM,application check,observed,"[INFO] Variant D  (WeightNz, W4A8 g128): ACLNN error 561103"
+GLM,application check,observed,"[INFO] Variant C3 (WeightNz, INT4Pack I32 NZ): ACLNN error 161002"
+GLM,application check,observed,[INFO] Variant C5 (WeightNz FP16 + ACL_INT4 NZ): ACLNN error 161002
+GLM,application check,observed,[PASS] Variant D256 (WeightNz W4A8 g256 scale=I64): cos=0.9999912 max_err=0.0722
+GLM,application check,observed,[PASS] TP8 decode short (S=512)           | SparseFlashAttn: cos=0.999997 err=0.0001   45.1us
+GLM,application check,observed,[PASS] TP8 decode sparse (S=4096)         | SparseFlashAttn: cos=0.999999 err=0.0001   42.2us
+GLM,application check,observed,[PASS] TP4 decode sparse (S=4096)         | SparseFlashAttn: cos=0.999999 err=0.0001   43.4us
+GLM,application check,observed,"[PASS] TP8 MTP verify (q=4, S=4096)       | SparseFlashAttn: cos=0.999999 err=0.0001   49.8us"
+GLM,application check,observed,"[PASS] TP8 prefill short (q=256, S=256)   | SparseFlashAttn: cos=0.999998 err=0.0016  120.9us"
+GLM,application check,observed,"[PASS] TP8 prefill chunk (q=64, S=4096)   | SparseFlashAttn: cos=0.999997 err=0.0001  244.2us"
+GLM,application check,observed,[PASS] TP8 batch=8 decode (S=4096)        | SparseFlashAttn: cos=0.999999 err=0.0001   68.9us
+GLM,application check,observed,"[PASS] QLI V3 (32h, D=128, q=4, S=4096, topk=2048): valid=true uniq=2048 latency=65.5us"
+GLM,application check,observed,"[CHECK] QLI V3 q=4 S=4096 row0 (pos=4092): recall=2047/2048 (99.95%) min=0 max=4092 sample=[1990, 1045, 3043, 3663, 1427, 2420, 2708, 416]"
+GLM,application check,observed,"[CHECK] QLI V3 prefill q=1024 S=3072 row    0 (max_pos=2048): valid_uniq=2048 viol=0 min=0 max=2048 sample=[60, 121, 182, 243, 304, 365]"
+GLM,application check,observed,"[CHECK] QLI V3 prefill q=1024 S=3072 row    1 (max_pos=2049): valid_uniq=2048 viol=0 min=0 max=2049 sample=[60, 121, 182, 243, 304, 365]"
+GLM,application check,observed,"[CHECK] QLI V3 prefill q=1024 S=3072 row  511 (max_pos=2559): valid_uniq=2048 viol=0 min=0 max=2559 sample=[60, 121, 182, 243, 304, 365]"
+GLM,application check,observed,"[CHECK] QLI V3 prefill q=1024 S=3072 row 1023 (max_pos=3071): valid_uniq=2048 viol=0 min=0 max=3049 sample=[60, 121, 182, 243, 304, 365]"
+GLM,application check,observed,[CHECK] QLI V3 prefill total causal violations: 0
+GLM,application check,observed,"[CHECK] SFA unsorted QLI prefill (q=1024, S=3072) row    0: cos=0.9999972 max_err=0.00008"
+GLM,application check,observed,"[CHECK] SFA unsorted QLI prefill (q=1024, S=3072) row 1023: cos=0.9999971 max_err=0.00007"
+GLM,application check,observed,[PASS] EP8 MoE Pipeline (K8->InitRoutingV3->GMM1->K7->GMM2->Unpermute): cos=0.9999894 max_err=0.01452
+GLM,application check,observed,[CHECK SFA Chunk0 q=1024 S=1024] row    0 (pos=0): cos=1.0000000 max_err=0.00000
+GLM,application check,observed,[CHECK SFA Chunk0 q=1024 S=1024] row  512 (pos=512): cos=0.9999970 max_err=0.00013
+GLM,application check,observed,[CHECK SFA Chunk0 q=1024 S=1024] row 1023 (pos=1023): cos=0.9999971 max_err=0.00008
+GLM,application check,observed,[CHECK SFA Chunk1 q=187 S=1211] row    0 (pos=1024): cos=0.9999971 max_err=0.00009
+GLM,application check,observed,[CHECK SFA Chunk1 q=187 S=1211] row   93 (pos=1117): cos=0.9999970 max_err=0.00009
+GLM,application check,observed,[CHECK SFA Chunk1 q=187 S=1211] row  186 (pos=1210): cos=0.9999969 max_err=0.00011
+GLM,application check,observed,[CHECK EP8 MoE T=1024] row    0: cos=0.9999885 max_err=0.02165
+GLM,application check,observed,[CHECK EP8 MoE T=1024] row  511: cos=0.9999872 max_err=0.01472
+GLM,application check,observed,[CHECK EP8 MoE T=1024] row 1023: cos=0.9999907 max_err=0.00615
+GLM,application check,observed,[CHECK TBMM1 T=820] row   0: cos=0.9999987 err=0.0076
+GLM,application check,observed,[CHECK TBMM1 T=820] row 511: cos=0.9999988 err=0.0077
+GLM,application check,observed,[CHECK TBMM1 T=820] row 512: cos=0.9999987 err=0.0076
+GLM,application check,observed,[CHECK TBMM1 T=820] row 819: cos=0.9999987 err=0.0076
+GLM,application check,observed,[CHECK TBMM2 T=820] row   0: cos=0.9999986 err=0.0496
+GLM,application check,observed,[CHECK TBMM2 T=820] row 512: cos=0.9999986 err=0.0621
+GLM,application check,observed,[CHECK TBMM2 T=820] row 819: cos=0.9999986 err=0.0602
+GLM,application check,observed,[CHECK FULL-MoE T=820] act=1058 nan=0 row   0: exp=0.0000 got=0.0000 max_diff=0.0000
+GLM,application check,observed,[CHECK FULL-MoE T=820] act=1058 nan=0 row 512: exp=0.0000 got=0.0000 max_diff=0.0000
+GLM,application check,observed,[CHECK FULL-MoE T=820] act=1058 nan=0 row 819: exp=0.1128 got=0.1138 max_diff=0.0010
+GLM,application check,observed,[CHECK DET T=1 MoE 10 iters] diff_iters=0/9
+GLM,application check,observed,[CHECK W8A8_NZ T=512] min_cos=0.9999986
+GLM,application check,observed,[CHECK W8A8_NZ T=820] min_cos=0.9999986
+GLM,application check,observed,[CHECK K4 T=820] bad_nope_bits=0
+GLM,application check,observed,[CHECK AclGraph 78x fork/join_aux] diff_iters=0/9
+GLM,application check,observed,[CHECK T=820 Misc] K2_inplace=0.9999984 K7_I8_1536=0.9999585 Router_F32=1.0000000
+GLM,application check,observed,[CHECK 8-card HCCL AllReduce T=   1] bad_elems=0/6144 sample=4.5000
+GLM,application check,observed,[CHECK 8-card HCCL AllReduce T= 512] bad_elems=0/3145728 sample=4.5000
+GLM,application check,observed,[CHECK 8-card HCCL AllReduce T= 820] bad_elems=0/5038080 sample=4.5000
+GLM,application check,observed,[CHECK 8-card HCCL AllReduce T=1024] bad_elems=0/6291456 sample=4.5000
+Mistral,application check,observed,[PASS] 1. m5_clamped_relu2                max_abs=0.000000 (tol=1.500000) at 0 got=192.00000 exp=192.00000
+Mistral,application check,observed,[PASS] 2a. m5_wide_residual streams       max_abs=0.000977 (tol=0.020000) at 16848 got=0.20703 exp=0.20605
+Mistral,application check,observed,[PASS] 2b. m5_wide_residual out1          max_abs=0.000000 (tol=0.020000) at 0 got=-0.05835 exp=-0.05835
+Mistral,application check,observed,[PASS] 2c. m5_wide_residual out2          max_abs=0.003906 (tol=0.020000) at 201 got=-1.00000 exp=-0.99609
+Mistral,application check,observed,[PASS] 3a. m5_causal_conv1d_silu out      max_abs=0.000977 (tol=0.020000) at 13626 got=-0.13965 exp=-0.13867
+Mistral,application check,observed,[PASS] 3b. m5_causal_conv1d_silu state    max_abs=0.000000 (tol=0.000100) at 0 got=0.51562 exp=0.51562
+Mistral,application check,observed,[PASS] 3c. in-place causal convolution matches prefill (output and state)
+Mistral,application check,observed,[PASS] 4a. m5_gdp_step_packed out         max_abs=0.000000 (tol=0.020000) at 0 got=-0.01129 exp=-0.01129
+Mistral,application check,observed,[PASS] 4b. m5_gdp_step_packed state       max_abs=0.000000 (tol=0.000100) at 572 got=-0.07551 exp=-0.07551
+Mistral,application check,observed,[PASS] 5. m5_gated_rms_norm (packed)      max_abs=0.000000 (tol=0.020000) at 0 got=-0.19824 exp=-0.19824
+Mistral,application check,observed,[PASS] 6. m5_layer_norm_bf16 (D=5632)     max_abs=0.000000 (tol=0.020000) at 0 got=-0.52734 exp=-0.52734
+Mistral,application check,observed,[PASS] 7. m5_dsa_indexer_scores            exact FP32 + causal -inf verified!
+Mistral,application check,observed,[PASS] 8. m5_moe_router_topk512 (E=512)   max_abs=0.000000 (tol=0.010000) at 0 got=0.31641 exp=0.31641
+Mistral,application check,observed,[PASS] 9a. m5_mxfp4_dequant_bf16 (E8M0)   max_abs=0.000000 (tol=0.000100) at 0 got=0.04688 exp=0.04688
+Mistral,application check,observed,[PASS] 9b. m5_mxfp4_gemv+relu2 (fused)    max_abs=0.000000 (tol=0.500000) at 0 got=0.00000 exp=0.00000
+Mistral,application check,observed,[PASS] 9c. m5_mxfp4_gemv mode=2 (K=2048)  max_abs=0.000000 (tol=0.500000) at 0 got=-6.56250 exp=-6.56250
+Mistral,application check,observed,[PASS] 10. m5_mqa_attn_bf16 (dense D=256) max_abs=0.000000 (tol=0.010000) at 1482 got=0.00000 exp=0.00000
+Mistral,application check,observed,"M5_TOP1,1,32768,0,21,141.491,40.310,3.510"
+Mistral,application check,observed,"M5_TOP1,4,32768,0,21,514.543,50.530,10.183"
+Mistral,application check,observed,"M5_TOP1,16,32768,0,21,1911.619,59.200,32.291"
+Mistral,application check,observed,"M5_TOP1,128,32768,0,21,17428.780,97.871,178.079"
+Mistral,application check,observed,"M5_TOP1,1,262144,0,21,1006.305,58.950,17.070"
+Mistral,application check,observed,"M5_TOP1,4,131072,0,21,1900.639,57.760,32.906"
+Mistral,application check,observed,"M5_TOP1,3,65536,0,21,1962.669,68.641,28.593"
+DeepSeek,FusedQliPrep,prior,"iq_diff=31 (lo=27,hi=4,max=1) sc_diff=0 iw_diff=0"
