@@ -82,11 +82,14 @@ def launch(dev, fn, blocks, values):
 
 
 def case(dev, unpack, route, rows, first, local, mode, trials, variant):
-    glm, direct = variant != 'deepseek', variant == 'glm-direct'
+    glm, direct = variant.startswith('glm'), variant == 'glm-direct'
     k, h, experts, dtype = (8, 6144, 256, 1) if glm else (6, 5120, 384, 27)
+    draft = variant == 'dspark'
+    if draft:
+        k, experts = 3, 128
     pairs, last = rows * k, first + local
     rng = np.random.default_rng(4213 + rows + first)
-    pack = rng.integers(0, 256, size=(rows, h * 2 + 64), dtype=np.uint8)
+    pack = rng.integers(0, 256, size=(rows, h * 2 + (32 if draft else 64)), dtype=np.uint8)
     ids = rng.integers(0, experts, size=(rows, k), dtype=np.int32)
     if mode == 'empty':
         ids.fill(last % experts)
@@ -95,7 +98,9 @@ def case(dev, unpack, route, rows, first, local, mode, trials, variant):
     if mode == 'same':
         ids.fill(first)
     if mode == 'edges':
-        ids[:] = [first, last - 1, (first + experts - 1) % experts, last % experts, first + 1, last - 2] + ([first, last - 1] if glm else [])
+        edges = [first, last - 1, (first - 1) % experts, last % experts,
+                 first + 1, last - 2, first, last - 1]
+        ids[:] = edges[:k]
     weights = rng.uniform(0.01, 0.5, size=ids.shape).astype('f')
     meta = pack.view('i')[:, h // 2:]
     meta[:, :k] = ids
@@ -140,7 +145,7 @@ def case(dev, unpack, route, rows, first, local, mode, trials, variant):
                 def run():
                     if not direct:
                         flag = first | (1 << 32) if glm else first
-                        launch(dev, unpack, rows, [src, inp, ids_ptr, pw, rows, flag, last])
+                        launch(dev, unpack, min(48, rows), [src, inp, ids_ptr, pw, rows, flag, last])
                     ref.route(*args)
             else:
                 def run():
@@ -150,7 +155,8 @@ def case(dev, unpack, route, rows, first, local, mode, trials, variant):
                         args_in = [src, 0, px, pi, pc, pw]
                     else:
                         args_in = [src, px, pi, pc, pw]
-                    launch(dev, route, rows + 1, args_in + [rows, first, last])
+                    blocks = min(48, rows + (local + 7) // 8)
+                    launch(dev, route, blocks, args_in + [rows, first, last])
 
             run()
             dev.sync()
@@ -172,7 +178,7 @@ def case(dev, unpack, route, rows, first, local, mode, trials, variant):
                 np.testing.assert_array_equal(data, expected)
 
             measure(f'{variant},{rows},{first},{local},{mode}',
-                    ops, readers, 128, trials, validate)
+                    ops, readers, 128 if rows <= 128 else 64, trials, validate)
         finally:
             for graph in graphs:
                 dev.call('aclmdlRIDestroy', graph)
@@ -185,16 +191,25 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--device', type=int, default=0)
     parser.add_argument('--trials', type=int, default=11)
-    parser.add_argument('--family', choices=['all', 'deepseek', 'glm-direct', 'glm-packed'], default='all')
+    parser.add_argument('--family', choices=['all', 'deepseek', 'dspark', 'glm-direct', 'glm-packed'], default='all')
+    parser.add_argument('--max-rows', type=int, default=384,
+                        help='upper row bound, inclusive (1 to 384, GLM capped at 256)')
     args = parser.parse_args()
+    if not 1 <= args.max_rows <= 384:
+        parser.error('expected 1 to 384 rows')
     if args.trials < 1:
         parser.error('expected a positive trial count')
     print('kernel,rows,first,local,mode,bytes,differences,trials,launches,base_us,new_us,speedup')
     with Device(args.device) as dev:
-        for variant in ('deepseek', 'glm-direct', 'glm-packed'):
+        for variant in ('deepseek', 'dspark', 'glm-direct', 'glm-packed'):
             if args.family not in ('all', variant):
                 continue
-            if variant == 'deepseek':
+            if variant == 'dspark':
+                name = 'dsv41_aiv_kernels.elf'
+                unpack_name = 'dsv41_fused_unpack_mask_bf16'
+                new_name = 'dsv41_dspark_unpack_route_bf16'
+                ranks = [(0, 16), (48, 16), (112, 16), (88, 8)]
+            elif variant == 'deepseek':
                 name = 'dsv41_aiv_kernels.elf'
                 unpack_name = 'dsv41_fused_unpack_mask_bf16_384'
                 new_name = 'dsv41_unpack_route_small_bf16'
@@ -206,8 +221,22 @@ def main():
                 ranks = [(0, 32), (96, 32), (224, 32), (144, 16)]
             unpack = dev.function(dev.load(args.baseline / name), unpack_name)
             route = dev.function(dev.load(args.candidate / name), new_name)
-            for rows in range(1, 9):
-                for first, local in ranks:
+            # 48 cores share token and group-count work. Include both sides
+            # of the first worker wrap on each of the production EP sizes.
+            limit = 256 if variant.startswith('glm') else 384
+            shapes = [(n, a, b) for a, b in ranks for n in range(1, 9)]
+            for first, local in ranks:
+                workers = 48 - (local + 7) // 8
+                sizes = {9, 16, workers, workers + 1, 64, 127, 128,
+                         129, 192, 255, 256, limit - 1, limit}
+                if limit > 256:
+                    sizes.update((257, 320))
+                shapes.extend((n, first, local) for n in sorted(sizes))
+            # Also exercise a partial last count block and the widest shard.
+            for local in (1, 3, 7, 8, 15, 61, 64):
+                shapes.extend((n, 64, local) for n in (1, 37, 128, limit))
+            for rows, first, local in shapes:
+                if rows <= args.max_rows:
                     for mode in ('random', 'empty', 'edges', 'full', 'same'):
                         case(dev, unpack, route, rows, first, local, mode, args.trials, variant)
 

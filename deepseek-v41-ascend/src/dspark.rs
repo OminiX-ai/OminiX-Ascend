@@ -2,7 +2,7 @@ use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::config::{ModelConfig, ParallelPlan};
 use crate::kv_cache::{KvCachePool, KV_BLOCK_SIZE};
-use crate::model::{apply_partial_rope_inplace, SharedSync, MAX_GRAPH_BT_COLS};
+use crate::model::{apply_partial_rope_inplace, ExpertScratch, SharedSync, MAX_GRAPH_BT_COLS};
 use crate::rope::RopeTables;
 use crate::weights::{DsparkLayerWeights, DsparkRoutedExperts, DsparkWeights, RankWeights};
 use anyhow::{Context, Result};
@@ -53,6 +53,66 @@ impl DsparkProposeBatch {
             swa_block_tables: vec![vec![0]],
             is_dummy: true,
         }
+    }
+
+    /// Check the addresses consumed by upload_inputs before any DP worker
+    /// receives the command. Expired ring entries need not be resident.
+    pub(crate) fn validate_addresses(
+        &self,
+        k: usize,
+        max_seqs: usize,
+        rope_len: usize,
+        window: usize,
+        swa_blocks: usize,
+        graph_rows: usize,
+    ) -> Result<()> {
+        if self.is_dummy {
+            return Ok(());
+        }
+        let n = self.anchor_tokens.len();
+        anyhow::ensure!(
+            n <= max_seqs && n == self.anchor_positions.len() && n == self.swa_block_tables.len(),
+            "inconsistent DSpark batch dimensions for {n} anchors"
+        );
+        for (i, (&pos, table)) in self.anchor_positions.iter().zip(&self.swa_block_tables).enumerate() {
+            let start = pos as usize;
+            anyhow::ensure!(
+                pos >= 0 && k > 0 && k <= rope_len.saturating_sub(start),
+                "DSpark anchor {i} outside rotary table"
+            );
+            let left = start.saturating_sub(window) / KV_BLOCK_SIZE;
+            let right = (start + k).div_ceil(KV_BLOCK_SIZE);
+            anyhow::ensure!(
+                right <= MAX_GRAPH_BT_COLS && right <= table.len(),
+                "short DSpark SWA table for anchor {i}"
+            );
+            // ID 0 is the reserved warmup and padding block. Cast before
+            // comparing to reject negative IDs as well as large positive IDs.
+            anyhow::ensure!(
+                table[left..right].iter().all(|&id| (id as usize) < swa_blocks),
+                "invalid DSpark SWA block for anchor {i}"
+            );
+        }
+        if self.commit_ctx {
+            anyhow::ensure!(
+                self.ctx_positions.len() <= graph_rows
+                    && self.ctx_positions.len() == self.ctx_swa_slots.len()
+                    && self.ctx_positions.iter().all(|&pos| (pos as usize) < rope_len)
+                    && self.ctx_swa_slots.iter().all(|&slot| (slot as usize) / KV_BLOCK_SIZE < swa_blocks),
+                "invalid DSpark context positions or SWA slots"
+            );
+        }
+        // The eager target already committed carries. Only a graph has
+        // saved rows for the draft worker to gather.
+        for &(row, slot) in &self.c2_carry_commits {
+            anyhow::ensure!(
+                row >= 0 && (slot as usize) < max_seqs
+                    && (graph_rows == 0 || (row as usize) < graph_rows)
+                    && (!self.commit_ctx || (row as usize) < self.ctx_positions.len()),
+                "invalid DSpark C2 carry row {row} or slot {slot}"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -144,6 +204,7 @@ fn run_dspark_moe_ep_zerosync<F>(
     top_k: i64,
     routed_scaling_factor: f32,
     swiglu_limit: f64,
+    active_rows: Option<i64>,
     ffn_out_sp: &mut Tensor, // [t_local, 5120] BF16
     mut aux_tail: F,
 ) -> Result<()>
@@ -156,7 +217,6 @@ where
     let t_ep = t_local * ep_size;
     let h = x_norm_sp.shape[1];
     let n_local_experts = n_experts / ep_size;
-    let num_pairs = t_ep * top_k;
     let first_exp = ep_rank * n_local_experts;
     let last_exp = first_exp + n_local_experts;
 
@@ -198,49 +258,74 @@ where
         ctx.stream,
     )?;
 
-    // 4. Custom Ascend C Fused Unpack + Local-Expert `[first_exp, last_exp)` Weight Mask -> BF16 (replaces 8 ops with 1!)
-    let mut x_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-    let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, top_k], DType::I32)?;
+    // TP padding is a contiguous suffix only when the entire gather
+    // belongs to the same TP group. Keep collective sizes unchanged.
+    let gathered = t_ep;
+    let t_ep = match active_rows {
+        Some(n) if n > 0 && n < gathered => n,
+        _ => gathered,
+    };
+    let num_pairs = t_ep * top_k;
+    let pack = packed_ep.slice_dim0(0, t_ep);
     let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, top_k], DType::BF16)?;
-    ops::dsv41_fused_unpack_mask_bf16(
-        ctx,
-        &packed_ep,
-        &mut x_ep,
-        &mut topk_ids_ep,
-        &mut masked_w_bf16,
-        first_exp as i32,
-        last_exp as i32,
-    )?;
-
-    // 5. On-device BF16 routing (`quant_mode = -1`, `expert_tokens` = I64 counts `[16]`)
-    let mut expanded_x = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+    let scratch = ExpertScratch::new(ctx, num_pairs, h)?;
+    let (mut expanded_x, mut gmm1_bf16) = scratch.up();
     let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
     let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
-    let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-    ops::moe_init_routing_v3(
-        ctx,
-        &x_ep,
-        &topk_ids_ep,
-        None,
-        num_pairs,
-        n_experts,
-        1,
-        -1,
-        [first_exp, last_exp],
-        &mut expanded_x,
-        &mut expanded_row_idx,
-        &mut expert_tokens,
-        Some(&mut expanded_scale_dummy),
-    )?;
+    if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t_ep) && n_local_experts <= 64 && h == 5120 && top_k == 3 {
+        ops::dsv41_unpack_route_small_bf16(
+            ctx,
+            &pack,
+            &mut expanded_x,
+            &mut expanded_row_idx,
+            &mut expert_tokens,
+            &mut masked_w_bf16,
+            first_exp,
+            last_exp,
+        )?;
+    } else {
+        let mut x_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+        let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, top_k], DType::I32)?;
+        ops::dsv41_fused_unpack_mask_bf16(
+            ctx,
+            &pack,
+            &mut x_ep,
+            &mut topk_ids_ep,
+            &mut masked_w_bf16,
+            first_exp as i32,
+            last_exp as i32,
+        )?;
+        let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+        ops::moe_init_routing_v3(
+            ctx,
+            &x_ep,
+            &topk_ids_ep,
+            None,
+            num_pairs,
+            n_experts,
+            1,
+            -1,
+            [first_exp, last_exp],
+            &mut expanded_x,
+            &mut expanded_row_idx,
+            &mut expert_tokens,
+            Some(&mut expanded_scale_dummy),
+        )?;
+    }
 
     // 6. Local 16-expert GMM1 -> ClippedSwiglu(10.0) -> GMM2 (BF16 NZ on 1017, compact Group-32 W4A16 on 1214!)
-    let mut gmm1_bf16 = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
-    let mut mid_bf16 = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-    let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
+    let (mut mid_bf16, mut gmm2_out) = scratch.down();
+    let activate = |ctx: &mut DeviceCtx, src: &Tensor, dst: &mut Tensor| {
+        if swiglu_limit == 10.0 {
+            ops::dsv41_routed_swiglu_bf16(ctx, src, &expert_tokens, dst)
+        } else {
+            ops::clipped_swiglu(ctx, src, swiglu_limit, dst)
+        }
+    };
     match &layer.routed_experts {
         DsparkRoutedExperts::Bf16Nz { w13_nz, w2_nz } => {
             ops::grouped_matmul_bf16_nz(ctx, &expanded_x, w13_nz, &expert_tokens, 1, &mut gmm1_bf16)?;
-            ops::clipped_swiglu(ctx, &gmm1_bf16, swiglu_limit, &mut mid_bf16)?;
+            activate(ctx, &gmm1_bf16, &mut mid_bf16)?;
             ops::grouped_matmul_bf16_nz(ctx, &mid_bf16, w2_nz, &expert_tokens, 1, &mut gmm2_out)?;
         }
         DsparkRoutedExperts::W4A16Group32(w4a16) => {
@@ -253,7 +338,7 @@ where
                 1,
                 &mut gmm1_bf16,
             )?;
-            ops::clipped_swiglu(ctx, &gmm1_bf16, swiglu_limit, &mut mid_bf16)?;
+            activate(ctx, &gmm1_bf16, &mut mid_bf16)?;
             ops::grouped_matmul_w4a16_v5(
                 ctx,
                 &mid_bf16,
@@ -267,13 +352,16 @@ where
     }
 
     // 7. Local unpermute -> EP8 ReduceScatter(BF16) -> join `aux_stream` -> += shared_out_sp
-    let mut routed_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+    let routed_ep = ctx.arena_alloc(&[gathered, h], DType::BF16)?;
+    if t_ep < gathered {
+        ops::zero_tensor(ctx, &mut routed_ep.slice_dim0(t_ep, gathered - t_ep))?;
+    }
     ops::moe_token_unpermute(
         ctx,
         &gmm2_out,
         &expanded_row_idx,
         Some(&masked_w_bf16),
-        &mut routed_ep,
+        &mut routed_ep.slice_dim0(0, t_ep),
     )?;
     dspark_ep_comm.reduce_scatter_sum(
         routed_ep.buf.ptr,
@@ -750,6 +838,8 @@ fn run_dspark_draft_graph_body(
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
+        // Attention has joined and all live inputs precede loop_mark.
+        ctx.arena_reset_to(loop_mark);
         run_dspark_moe_ep_zerosync(
             ctx,
             &x_norm_sp,
@@ -759,6 +849,7 @@ fn run_dspark_draft_graph_body(
             tc.dspark_num_experts_per_tok as i64,
             tc.routed_scaling_factor as f32,
             tc.swiglu_limit,
+            (mode.dp_size() == 1 && mode.dspark_ep_size() == tp_size).then_some(tt),
             &mut ffn_out_sp,
             |ac| {
                 ops::mhc_pre_sinkhorn_v2(
@@ -1109,4 +1200,89 @@ pub(crate) fn run_rank_dspark_propose(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+
+    fn batch() -> DsparkProposeBatch {
+        let mut b = DsparkProposeBatch::dummy(5);
+        b.is_dummy = false;
+        b.anchor_positions[0] = 125;
+        b.swa_block_tables[0] = vec![1, 7];
+        b
+    }
+
+    fn check(b: &DsparkProposeBatch) -> Result<()> {
+        b.validate_addresses(5, 8, 4096, 128, 8, 2)
+    }
+
+    #[test]
+    fn draft_checks_both_sides_of_a_block_boundary() {
+        let mut b = batch();
+        check(&b).unwrap();
+        b.swa_block_tables[0].pop();
+        assert!(check(&b).is_err());
+        b.swa_block_tables[0].push(8);
+        assert!(check(&b).is_err());
+        b.swa_block_tables[0] = vec![-1, 2];
+        assert!(check(&b).is_err());
+        b.swa_block_tables[0] = vec![0, 0];
+        check(&b).unwrap();
+        b.anchor_positions[0] = -1;
+        assert!(check(&b).is_err());
+        b.anchor_positions.clear();
+        assert!(check(&b).is_err());
+    }
+
+    #[test]
+    fn only_resident_window_and_draft_need_blocks() {
+        let mut b = batch();
+        b.anchor_positions[0] = 256;
+        b.swa_block_tables[0] = vec![-1, 2, 4];
+        check(&b).unwrap();
+        b.anchor_positions[0] = 255;
+        assert!(check(&b).is_err());
+        b.anchor_positions[0] = 4092;
+        b.swa_block_tables[0] = vec![1; 33];
+        assert!(check(&b).is_err());
+        b.anchor_positions[0] = 4091;
+        check(&b).unwrap();
+    }
+
+    #[test]
+    fn saved_target_rows_bound_context_and_carry_reads() {
+        let mut b = batch();
+        b.commit_ctx = true;
+        b.ctx_positions = vec![123, 124, 125];
+        b.ctx_swa_slots = vec![0, 0, 0];
+        assert!(check(&b).is_err());
+        b.commit_ctx = false;
+        b.c2_carry_commits = vec![(2, 1)];
+        assert!(check(&b).is_err());
+        b.validate_addresses(5, 8, 4096, 128, 8, 0).unwrap();
+        b.c2_carry_commits = vec![(1, 0)];
+        check(&b).unwrap();
+    }
+
+    #[test]
+    fn draft_commit_respects_pool_and_carry_limits() {
+        let mut b = batch();
+        b.commit_ctx = true;
+        b.ctx_positions = vec![124, 125];
+        b.ctx_swa_slots = vec![(8 * KV_BLOCK_SIZE - 1) as i32, 0];
+        b.c2_carry_commits = vec![(1, 7)];
+        check(&b).unwrap();
+        b.c2_carry_commits = vec![(1, 8)];
+        assert!(check(&b).is_err());
+        b.c2_carry_commits = vec![(2, 0)];
+        assert!(check(&b).is_err());
+        b.c2_carry_commits.clear();
+        b.ctx_swa_slots[0] += 1;
+        assert!(check(&b).is_err());
+        b.ctx_swa_slots.pop();
+        assert!(check(&b).is_err());
+        check(&DsparkProposeBatch::dummy(5)).unwrap();
+    }
 }

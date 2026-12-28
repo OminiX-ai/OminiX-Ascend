@@ -204,6 +204,7 @@ pub struct CustomAivKernels {
     pub fn_router_pack_ep8_bf16_384: AclrtFuncHandle,
     pub fn_unpack_mask_bf16_384: AclrtFuncHandle,
     pub fn_unpack_route_small_bf16: AclrtFuncHandle,
+    pub fn_dspark_unpack_route_bf16: AclrtFuncHandle,
 }
 
 impl CustomAivKernels {
@@ -261,6 +262,7 @@ impl CustomAivKernels {
             fn_mhc_post_collapse_norm: get_fn("dsv41_fused_mhc_post_collapse_norm")?,
             fn_router_pack_ep8_bf16_384: get_fn("dsv41_fused_router_pack_ep8_bf16_384")?,
             fn_unpack_route_small_bf16: get_fn("dsv41_unpack_route_small_bf16")?,
+            fn_dspark_unpack_route_bf16: get_fn("dsv41_dspark_unpack_route_bf16")?,
             fn_unpack_mask_bf16_384: get_fn("dsv41_fused_unpack_mask_bf16_384")?,
         })
     }
@@ -4574,7 +4576,11 @@ pub mod ops {
         )
     }
 
-    /// Directly expand up to eight BF16 EP rows for GroupedMatmulV5.
+    // Keep in sync with the top-3 and top-6 specializations in moe_dispatch.h.
+    pub(crate) const MAX_EXPERT_EXPANSION_ROWS: i64 = 384;
+
+    /// Expand BF16 EP rows in stable expert order. The main
+    /// model sends six routes per token and DSpark sends three.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dsv41_unpack_route_small_bf16(
         ctx: &DeviceCtx,
@@ -4587,11 +4593,20 @@ pub mod ops {
         last: i64,
     ) -> Result<()> {
         let rows = packets.shape[0];
-        debug_assert!((1..=8).contains(&rows) && (1..=64).contains(&(last - first)));
-        debug_assert!(packets.shape[1] == 10304 && packets.dtype == DType::I8);
-        debug_assert!(expanded.shape == [rows * 6, 5120] && expanded.dtype == DType::BF16);
-        debug_assert!(indices.shape == [rows * 6] && indices.dtype == DType::I32);
-        debug_assert!(masked.shape == [rows, 6] && masked.dtype == DType::BF16);
+        debug_assert!((1..=MAX_EXPERT_EXPANSION_ROWS).contains(&rows) && (1..=64).contains(&(last - first)));
+        let k = masked.shape[1];
+        let kernel = match k {
+            6 if packets.shape[1] == 10304 && packets.dtype == DType::I8 => {
+                ctx.custom_aiv.fn_unpack_route_small_bf16
+            }
+            3 if packets.shape[1] == 5136 && packets.dtype == DType::BF16 => {
+                ctx.custom_aiv.fn_dspark_unpack_route_bf16
+            }
+            _ => anyhow::bail!("invalid BF16 expert packet for top-{k}"),
+        };
+        debug_assert!(expanded.shape == [rows * k, 5120] && expanded.dtype == DType::BF16);
+        debug_assert!(indices.shape == [rows * k] && indices.dtype == DType::I32);
+        debug_assert!(masked.shape == [rows, k] && masked.dtype == DType::BF16);
         debug_assert!(counts.shape == [last - first] && counts.dtype == DType::I64);
         #[repr(C)]
         struct Args {
@@ -4617,8 +4632,8 @@ pub mod ops {
         check_acl(
             unsafe {
                 aclrtLaunchKernelWithHostArgs(
-                    ctx.custom_aiv.fn_unpack_route_small_bf16,
-                    rows as u32 + 1,
+                    kernel,
+                    (rows + (last - first + 7) / 8).min(48) as u32,
                     ctx.stream,
                     ptr::null_mut(),
                     &mut args as *mut Args as *mut c_void,

@@ -684,6 +684,9 @@ pub fn glm53_fused_router_pack_ep8_bf16(
     }
 }
 
+// Keep in sync with the top-8 specialization in moe_dispatch.h.
+pub(crate) const MAX_EXPERT_EXPANSION_ROWS: i64 = 256;
+
 /// Direct mode receives separate [T, 8] IDs. The router has already
 /// produced the FP16 mask. Packed mode extracts the mask during expansion.
 #[allow(clippy::too_many_arguments)]
@@ -699,7 +702,7 @@ pub(crate) fn glm53_expand_small_f16(
 ) -> Result<()> {
     let rows = src.shape[0];
     let local = counts.shape[0];
-    debug_assert!((1..=8).contains(&rows) && (1..=64).contains(&local));
+    debug_assert!((1..=MAX_EXPERT_EXPANSION_ROWS).contains(&rows) && (1..=64).contains(&local));
     debug_assert!(expanded.shape == [rows * 8, 6144] && expanded.dtype == DType::F16);
     debug_assert!(indices.shape == [rows * 8] && counts.dtype == DType::I64);
     debug_assert!(masked.shape == [rows, 8] && masked.dtype == DType::F16);
@@ -735,7 +738,7 @@ pub(crate) fn glm53_expand_small_f16(
     unsafe {
         launch_aiv(
             ctx.custom_aiv.fn_expand_small_f16,
-            rows as u32 + 1,
+            (rows + (local + 7) / 8).min(48) as u32,
             ctx.stream,
             &mut args,
             "glm53_expand_small_f16",

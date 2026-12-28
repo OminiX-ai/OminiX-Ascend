@@ -24,6 +24,8 @@ The B2 GLM prefix run matched all 91,163,560 bytes in TP8 and 182,327,120 bytes 
 
 The second B2 media run matched 4,480,183,554 bytes across 932 cases. Four fresh process groups in baseline–candidate–candidate–baseline order produced identical 14-clip transcripts and nine WAVs. The median warm single stream took 416 ms for a 4.97 s sample, down from 449 ms. Eight-stream generation fell from 610 to 491 ms.
 
+All 2,240 B2 router comparisons matched the original operators across 8,240,039,696 bytes. The vector rank medians were 2.60× for DeepSeek, 2.43× for DSpark, 2.47× for direct GLM and 2.66× for packed GLM. Three DeepSeek builds passed six deterministic cases, six speculative comparisons and five golden token checks each. Their graph scratch peaks were 2.272, 1.921 and 1.385 MiB. A direct 2,102-token GLM call in DP2/TP4 on the 11-layer fixture used 827.605 MiB of eager scratch, down from 1,760.167 MiB, with identical outputs. These are allocation high-water marks. The arena reservations are unchanged.
+
 ## 4. Architecture target
 
 ```text
@@ -74,9 +76,13 @@ The second B2 media run matched 4,480,183,554 bytes across 932 cases. Four fresh
    - [x] Check the DeepSeek replay allocator, KV bounds and compressed carry boundaries in Rust.
    - [x] Evaluate B2 vector rank and expert grouping with full graph replays.
    - [x] Compare speech GEMV and code predictor changes on B2.
-   - [ ] Check buffer lifetimes for the GLM and DeepSeek expert paths and the DSpark top-3 packet.
+   - [x] Check buffer lifetimes for the GLM and DeepSeek expert paths and the DSpark top-3 packet.
    - [ ] Test a full-depth GLM text and MTP fixture if device memory permits.
    - [ ] Compare the Mistral MXFP4 expert layouts on B2 with an independent CPU reference and the existing kernels.
+   - [ ] Verify dense graph replay, sparse handoff and rollback in the Mistral fixture.
+   - [ ] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
+   - [ ] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
+   - [ ] Profile H3 output preparation, decode and file writing on B2.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -155,6 +161,10 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Keep generic speech projections for unsupported shapes. Specialize the fixed code predictor dimensions and the 17-slot decode cache. Refill scales between long SwiGLU tiles and compare those widths with safe slices of the previous implementation.
 
+- 2026-12-27. Encode the expert and slot as one exactly representable FP32 integer. Use nine masks for eight counts even when the packet has only three IDs. Cap DeepSeek and DSpark at 384 rows and GLM at 256 after shape sweeps. Keep the existing ACLNN route above the thresholds.
+- 2026-12-27. Reuse the expert buffer only after its readers complete. Reserve both activation and GMM regions together across overlapped streams. Validate draft slot and graph row limits before sending commands to any worker.
+- 2026-12-27. Stress GLM prefill above the normal chunk size separately, extending the profiling limit only for the older builds. Treat the large DeepSeek fallback separately because the graph changes left its 402 MiB peak unchanged.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -180,6 +190,8 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - For address validation see `deepseek-v41-ascend/src/model.rs` and `src/bin/parity_check.rs`. Run `cargo test -p deepseek-v41-ascend --lib kv_address_tests` and `cargo test -p deepseek-v41-ascend --bin dsv41-parity-check replay_blocks`.
 - Run `python3 docs/benchmarks/910b/check_replays.py` to validate `910b2/deepseek_{combine,vector}_graph.csv` and the two `glm_fixture.csv` files. The restoration microbenchmarks are in `moe_combine_experiment.csv`.
 - Speech GEMV and code predictor. `qwen_common/ascend_kernels/{cp_gemv.h,qwen_aiv_kernels.cpp,qwen_aiv_runtime.cpp}`, `tests/compare_tts_gemv_aiv.py` and `docs/benchmarks/910b/910b2/{speech_decode,speech_final,tts_gemv,tts_projection_final}.csv`.
+- `ascend_kernels/moe_dispatch.h`, `tests/compare_moe_dispatch_aiv.py` and `docs/benchmarks/910b/910b2/moe_vector.csv` cover the three K values.
+- `deepseek-v41-ascend/src/{model,dspark}.rs`, `glm53-ascend/src/model.rs` and the two arena CSVs cover the expert scratch checks.
 
 ## 11. Session boot checklist
 

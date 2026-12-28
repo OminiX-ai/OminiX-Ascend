@@ -403,8 +403,8 @@ pub(crate) struct SharedSync {
     logit_shards: Mutex<Vec<Option<LogitShardResult>>>,
     /// Per-DP-replica DSpark proposed draft tokens (`[dp_size][B][k_draft]`).
     pub(crate) dspark_draft_results: Mutex<Vec<Option<Vec<Vec<i32>>>>>,
-    /// Per-node flag recording whether the latest `forward_step` ran on the `AclGraph` path.
-    step_ran_graphed: Mutex<bool>,
+    /// Rows in the last AclGraph context and carry buffers. Zero after an eager step.
+    last_graph_rows: Mutex<usize>,
     /// Result mailbox for rank-0 NPU `VisionEncoder::encode` calls.
     vision_result: Mutex<Option<Result<VisionEmbeds>>>,
     /// Result mailbox for rank-0-of-DP NPU `gather_ascend_hbm_chunk` KDN D2H exports.
@@ -739,7 +739,7 @@ impl DeepSeekV41Engine {
             aicpu_init_lock: Mutex::new(()),
             logit_shards: Mutex::new(vec![None; local_n]),
             dspark_draft_results: Mutex::new(vec![None; mode.dp_size()]),
-            step_ran_graphed: Mutex::new(false),
+            last_graph_rows: Mutex::new(0),
             vision_result: Mutex::new(None),
             kdn_gather_result: Mutex::new(None),
         });
@@ -1387,7 +1387,7 @@ impl DeepSeekV41Engine {
         let shards = self.sync.logit_shards.lock().unwrap();
         let vocab_size = self.cfg.text_config.vocab_size;
         let node_rank_base = self.cluster.node_rank * local_n;
-        let ran_graphed = *self.sync.step_ran_graphed.lock().unwrap();
+        let ran_graphed = *self.sync.last_graph_rows.lock().unwrap() > 0;
         let mut outputs = Vec::with_capacity(local_dps.len());
 
         for dp in local_dps {
@@ -1491,6 +1491,11 @@ impl DeepSeekV41Engine {
         // when an earlier replica needs RAM, later ones can have invalid IDs.
         let mut any_ram_long_kv = false;
         for batch in &dp_batches {
+            anyhow::ensure!(
+                batch.seq_lens.iter().all(|&len| len as usize <= self.rope_max_pos),
+                "target sequence exceeds rotary table capacity of {}",
+                self.rope_max_pos
+            );
             any_ram_long_kv |= validate_kv_blocks(
                 batch,
                 self.max_seqs,
@@ -1648,13 +1653,19 @@ impl DeepSeekV41Engine {
             .map(|r| r.k_draft)
             .unwrap_or_else(|| dp_reqs[0].k_draft)
             .clamp(1, self.cfg.text_config.dspark_block_size);
-        let max_b = dp_reqs
-            .iter()
-            .filter(|r| !r.is_dummy)
-            .map(|r| r.anchor_tokens.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
+        let graph_rows = *self.sync.last_graph_rows.lock().unwrap();
+        let mut max_b = 1;
+        for req in dp_reqs.iter().filter(|r| !r.is_dummy) {
+            req.validate_addresses(
+                k_draft,
+                self.max_seqs,
+                self.rope_max_pos,
+                self.cfg.text_config.sliding_window,
+                self.num_swa_blocks,
+                graph_rows,
+            )?;
+            max_b = max_b.max(req.anchor_tokens.len());
+        }
         let b_cap = DECODE_BUCKETS
             .iter()
             .copied()
@@ -3118,7 +3129,7 @@ fn worker_loop(
                 if !graph_mgr.disabled {
                     if let Some((b_cap, q_len)) = bucket {
                         if local_rank == 0 {
-                            *sync.step_ran_graphed.lock().unwrap() = true;
+                            *sync.last_graph_rows.lock().unwrap() = b_cap * q_len;
                         }
                         last_graph_buf_key = Some((b_cap, q_len));
                         run_rank_decode_graphed(
@@ -3141,7 +3152,7 @@ fn worker_loop(
                         )
                     } else {
                         if local_rank == 0 {
-                            *sync.step_ran_graphed.lock().unwrap() = false;
+                            *sync.last_graph_rows.lock().unwrap() = 0;
                         }
                         last_graph_buf_key = None;
                         run_rank_step_eager(
@@ -3165,7 +3176,7 @@ fn worker_loop(
                     }
                 } else {
                     if local_rank == 0 {
-                        *sync.step_ran_graphed.lock().unwrap() = false;
+                        *sync.last_graph_rows.lock().unwrap() = 0;
                     }
                     last_graph_buf_key = None;
                     run_rank_step_eager(
@@ -3826,6 +3837,136 @@ fn run_compressor_decode_static(
     )
 }
 
+/// Ordered BF16 expert scratch, in contiguous elements per expanded row.
+/// GMM1 reads [0, H) and writes [H, H+4608). SwiGLU reads that result
+/// and writes [0, 2304). GMM2 reads the latter and writes [4608, 4608+H).
+/// Offsets below are scaled by all rows. Reserve the entire span until
+/// both streams join, even in the two-batch overlap path.
+pub(crate) struct ExpertScratch {
+    storage: Tensor,
+    rows: i64,
+    h: i64,
+}
+
+impl ExpertScratch {
+    pub(crate) fn new(ctx: &mut DeviceCtx, rows: i64, h: i64) -> Result<Self> {
+        anyhow::ensure!(h >= 2304, "expert input smaller than the SwiGLU result");
+        let storage = ctx.arena_alloc(&[rows * (h + 4608)], DType::BF16)?;
+        Ok(Self { storage, rows, h })
+    }
+
+    fn view(&self, offset: i64, width: i64) -> Tensor {
+        debug_assert!(offset + width <= self.h + 4608);
+        self.storage
+            .slice_dim0(self.rows * offset, self.rows * width)
+            .borrowed_view(&[self.rows, width])
+    }
+
+    pub(crate) fn up(&self) -> (Tensor, Tensor) {
+        (self.view(0, self.h), self.view(self.h, 4608))
+    }
+
+    pub(crate) fn down(&self) -> (Tensor, Tensor) {
+        (self.view(0, 2304), self.view(4608, self.h))
+    }
+}
+
+/// Local W4A16 expert phase shared by ordinary and two-batch overlap
+/// execution. The caller owns any padded suffix required by HCCL.
+#[allow(clippy::too_many_arguments)]
+fn run_w4a16_experts(
+    ctx: &mut DeviceCtx,
+    w4a16: &crate::weights::W4A16GroupExperts,
+    pack_ep: &Tensor,
+    routed_rows: &mut Tensor,
+    k: i64,
+    n_experts: i64,
+    first_exp: i64,
+    last_exp: i64,
+) -> Result<()> {
+    let t_ep = pack_ep.shape[0];
+    let h = routed_rows.shape[1];
+    let n_local_experts = last_exp - first_exp;
+    let num_pairs = t_ep * k;
+    let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
+    let scratch = ExpertScratch::new(ctx, num_pairs, h)?;
+    let (mut expanded_x_bf16, mut gmm1_out) = scratch.up();
+    let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
+    let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
+    if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t_ep) && n_local_experts <= 64 && h == 5120 && k == 6 {
+        ops::dsv41_unpack_route_small_bf16(
+            ctx,
+            pack_ep,
+            &mut expanded_x_bf16,
+            &mut expanded_row_idx,
+            &mut expert_tokens,
+            &mut masked_w_bf16,
+            first_exp,
+            last_exp,
+        )?;
+    } else {
+        let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
+        let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
+        ops::dsv41_fused_unpack_mask_bf16_384(
+            ctx,
+            pack_ep,
+            &mut x_bf16_ep,
+            &mut topk_ids_ep,
+            &mut masked_w_bf16,
+            first_exp as i32,
+            last_exp as i32,
+        )?;
+
+        let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
+        ops::moe_init_routing_v3(
+            ctx,
+            &x_bf16_ep,
+            &topk_ids_ep,
+            None,
+            num_pairs,
+            n_experts,
+            1,
+            -1,
+            [first_exp, last_exp],
+            &mut expanded_x_bf16,
+            &mut expanded_row_idx,
+            &mut expert_tokens,
+            Some(&mut expanded_scale_dummy),
+        )?;
+    }
+
+    ops::grouped_matmul_w4a16_v5(
+        ctx,
+        &expanded_x_bf16,
+        &w4a16.w13_packed,
+        &w4a16.w13_scale,
+        &expert_tokens,
+        1,
+        &mut gmm1_out,
+    )?;
+
+    let (mut sw_out, mut gmm2_out) = scratch.down();
+    ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
+
+    ops::grouped_matmul_w4a16_v5(
+        ctx,
+        &sw_out,
+        &w4a16.w2_packed,
+        &w4a16.w2_scale,
+        &expert_tokens,
+        1,
+        &mut gmm2_out,
+    )?;
+
+    ops::moe_token_unpermute(
+        ctx,
+        &gmm2_out,
+        &expanded_row_idx,
+        Some(&masked_w_bf16),
+        routed_rows,
+    )
+}
+
 /// Zero-Sync Sequence-Parallel EP8/EP16 MoE with:
 /// - Custom Ascend C (`dav-c220-vec`) fused router + 64B-aligned pack (`dsv41_fused_router_pack_ep8_i8`/`bf16_384`)
 /// - Single-Collective Packed `AllGather(I8)` (`5184` B/row W4A8, `10304` B/row W4A16)
@@ -4020,88 +4161,18 @@ where
                 Some(n) if t_local == 1 && n > 0 && n < gathered => n,
                 _ => gathered,
             };
-            let num_pairs = t_ep * k;
             if t_ep < gathered {
                 ops::zero_tensor(ctx, &mut routed_ep.slice_dim0(t_ep, gathered - t_ep))?;
             }
-            let mut routed_rows = routed_ep.slice_dim0(0, t_ep);
-            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
-            if (1..=8).contains(&t_ep) && n_local_experts <= 64 && h == 5120 && k == 6 {
-                ops::dsv41_unpack_route_small_bf16(
-                    ctx,
-                    &pack_ep.slice_dim0(0, t_ep),
-                    &mut expanded_x_bf16,
-                    &mut expanded_row_idx,
-                    &mut expert_tokens,
-                    &mut masked_w_bf16,
-                    first_exp,
-                    last_exp,
-                )?;
-            } else {
-                let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-                let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-                ops::dsv41_fused_unpack_mask_bf16_384(
-                    ctx,
-                    &pack_ep.slice_dim0(0, t_ep),
-                    &mut x_bf16_ep,
-                    &mut topk_ids_ep,
-                    &mut masked_w_bf16,
-                    first_exp as i32,
-                    last_exp as i32,
-                )?;
-
-                let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-                ops::moe_init_routing_v3(
-                    ctx,
-                    &x_bf16_ep,
-                    &topk_ids_ep,
-                    None,
-                    num_pairs,
-                    n_experts,
-                    1,
-                    -1,
-                    [first_exp, last_exp],
-                    &mut expanded_x_bf16,
-                    &mut expanded_row_idx,
-                    &mut expert_tokens,
-                    Some(&mut expanded_scale_dummy),
-                )?;
-            }
-
-            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
-            ops::grouped_matmul_w4a16_v5(
+            run_w4a16_experts(
                 ctx,
-                &expanded_x_bf16,
-                &w4a16.w13_packed,
-                &w4a16.w13_scale,
-                &expert_tokens,
-                1,
-                &mut gmm1_out,
-            )?;
-
-            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-            ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
-
-            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-            ops::grouped_matmul_w4a16_v5(
-                ctx,
-                &sw_out,
-                &w4a16.w2_packed,
-                &w4a16.w2_scale,
-                &expert_tokens,
-                1,
-                &mut gmm2_out,
-            )?;
-
-            ops::moe_token_unpermute(
-                ctx,
-                &gmm2_out,
-                &expanded_row_idx,
-                Some(&masked_w_bf16),
-                &mut routed_rows,
+                w4a16,
+                &pack_ep.slice_dim0(0, t_ep),
+                &mut routed_ep.slice_dim0(0, t_ep),
+                k,
+                n_experts,
+                first_exp,
+                last_exp,
             )?;
         }
     }
@@ -4962,6 +5033,8 @@ fn run_decode_graph_body(
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
+        // Attention has joined. MoE inputs and the residuals precede loop_mark.
+        ctx.arena_reset_to(loop_mark);
         // 2k. Zero-Sync EP MoE (with FFN `mhc_pre_sinkhorn_v2` overlapped on `aux_stream` right after `shared_experts`!)
         run_moe_ep_zerosync(
             ctx,
@@ -6002,70 +6075,15 @@ fn tbo_mb_moe_compute(
             )?;
         }
         RoutedExpertsWeights::W4A16Group32(w4a16) => {
-            let mut x_bf16_ep = ctx.arena_alloc(&[t_ep, h], DType::BF16)?;
-            let mut topk_ids_ep = ctx.arena_alloc(&[t_ep, k], DType::I32)?;
-            let mut masked_w_bf16 = ctx.arena_alloc(&[t_ep, k], DType::BF16)?;
-            ops::dsv41_fused_unpack_mask_bf16_384(
+            run_w4a16_experts(
                 ctx,
+                w4a16,
                 pack_ep,
-                &mut x_bf16_ep,
-                &mut topk_ids_ep,
-                &mut masked_w_bf16,
-                first_exp as i32,
-                last_exp as i32,
-            )?;
-
-            let mut expanded_x_bf16 = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-            let mut expanded_row_idx = ctx.arena_alloc(&[num_pairs], DType::I32)?;
-            let mut expert_tokens = ctx.arena_alloc(&[n_local_experts], DType::I64)?;
-            let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs], DType::F32)?;
-            ops::moe_init_routing_v3(
-                ctx,
-                &x_bf16_ep,
-                &topk_ids_ep,
-                None,
-                num_pairs,
-                n_experts,
-                1,
-                -1,
-                [first_exp, last_exp],
-                &mut expanded_x_bf16,
-                &mut expanded_row_idx,
-                &mut expert_tokens,
-                Some(&mut expanded_scale_dummy),
-            )?;
-
-            let mut gmm1_out = ctx.arena_alloc(&[num_pairs, 4608], DType::BF16)?;
-            ops::grouped_matmul_w4a16_v5(
-                ctx,
-                &expanded_x_bf16,
-                &w4a16.w13_packed,
-                &w4a16.w13_scale,
-                &expert_tokens,
-                1,
-                &mut gmm1_out,
-            )?;
-
-            let mut sw_out = ctx.arena_alloc(&[num_pairs, 2304], DType::BF16)?;
-            ops::dsv41_routed_swiglu_bf16(ctx, &gmm1_out, &expert_tokens, &mut sw_out)?;
-
-            let mut gmm2_out = ctx.arena_alloc(&[num_pairs, h], DType::BF16)?;
-            ops::grouped_matmul_w4a16_v5(
-                ctx,
-                &sw_out,
-                &w4a16.w2_packed,
-                &w4a16.w2_scale,
-                &expert_tokens,
-                1,
-                &mut gmm2_out,
-            )?;
-
-            ops::moe_token_unpermute(
-                ctx,
-                &gmm2_out,
-                &expanded_row_idx,
-                Some(&masked_w_bf16),
                 routed_ep,
+                k,
+                n_experts,
+                first_exp,
+                last_exp,
             )?;
         }
     }
@@ -7942,6 +7960,9 @@ fn run_rank_step_eager(
         std::mem::swap(&mut hidden_sp, &mut hidden_next_sp);
         std::mem::swap(&mut pre_mix_sp, &mut next_pre_sp);
 
+        // All attention scratch has been consumed on ctx.stream, including
+        // the temporary gather indices. Persistent gather data lives in ram_ws.
+        ctx.arena_reset_to(loop_mark);
         if use_zerosync_moe {
             run_moe_ep_zerosync(
                 ctx,

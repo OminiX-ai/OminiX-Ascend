@@ -1691,6 +1691,15 @@ extern "C" __global__ __aicore__ void dsv41_unpack_route_small_bf16(
         packets, nullptr, expanded, row_idx, group_counts, masked, tokens64, first64, last64);
 }
 
+extern "C" __global__ __aicore__ void dsv41_dspark_unpack_route_bf16(
+    GM_ADDR packets, GM_ADDR expanded, GM_ADDR row_idx, GM_ADDR group_counts,
+    GM_ADDR masked, int64_t tokens64, int64_t first64, int64_t last64)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix_moe::expand<10240, 3, true, false>(
+        packets, nullptr, expanded, row_idx, group_counts, masked, tokens64, first64, last64);
+}
+
 #include "../../ascend_kernels/routed_swiglu.h"
 extern "C" __global__ __aicore__ void dsv41_routed_swiglu_bf16(
     GM_ADDR src, GM_ADDR counts, GM_ADDR dst, int64_t capacity, int64_t experts) {

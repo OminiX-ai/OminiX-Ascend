@@ -1,0 +1,4 @@
+mode,variant,eager_peak_bytes,graph_peak_bytes,repeat,k5_equal_k0,golden
+perf,before_reuse,421526528,2382848,6/6,6/6,5/5
+perf,reuse_gmm,421526528,2014208,6/6,6/6,5/5
+perf,reuse_gmm_and_attention,421526528,1452032,6/6,6/6,5/5

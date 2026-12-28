@@ -365,6 +365,8 @@ fn run_layer_forward(
 
     let mark = ctx.arena_mark();
     let do_prof = prof.is_some();
+    let mut attn_proj = ctx.arena_alloc(&[t, h], DType::BF16)?;
+    let attn_scratch = ctx.arena_mark();
 
     // =========================================================================
     // 1. MLA Attention + IndexShare DSA (KV + Indexer K overlapped on aux_stream!)
@@ -553,7 +555,6 @@ fn run_layer_forward(
     let mut o_sc = ctx.arena_alloc(&[t], DType::F32)?;
     ops::dynamic_quant(ctx, &o_in_2d, &mut o_i8, &mut o_sc)?;
 
-    let mut attn_proj = ctx.arena_alloc(&[t, h], DType::BF16)?;
     w8a8_linear(ctx, &o_i8, &o_sc, &layer.o_proj, &mut attn_proj)?;
     tp_comm.all_reduce_sum(
         attn_proj.buf.ptr,
@@ -568,6 +569,9 @@ fn run_layer_forward(
     }
 
     // Shared post-attention residual add + RMSNorm + Dense/FP16-MoE FFN + exit Add+RMSNorm
+    // The auxiliary stream joined before attention. Only attn_proj and
+    // caller-owned KV/index buffers survive the projection on ctx.stream.
+    ctx.arena_reset_to(attn_scratch);
     run_layer_ffn_and_exit(
         ctx,
         layer,
@@ -678,6 +682,8 @@ fn run_layer_forward_full(
     let meta = qli_meta.expect("qli_meta required when need_sparse==true");
     let mark = ctx.arena_mark();
     let do_prof = prof.is_some();
+    let mut attn_proj = ctx.arena_alloc(&[t, h], DType::BF16)?;
+    let attn_scratch = ctx.arena_mark();
 
     let t_qkv = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
     let mut kv_raw = ctx.arena_alloc(&[t, kv_lora + qk_rope], DType::BF16)?;
@@ -821,7 +827,6 @@ fn run_layer_forward_full(
     let mut o_i8 = ctx.arena_alloc(&[t, h_local * v_dim], DType::I8)?;
     let mut o_sc = ctx.arena_alloc(&[t], DType::F32)?;
     ops::dynamic_quant(ctx, &o_in_2d, &mut o_i8, &mut o_sc)?;
-    let mut attn_proj = ctx.arena_alloc(&[t, h], DType::BF16)?;
     w8a8_linear(ctx, &o_i8, &o_sc, &layer.o_proj, &mut attn_proj)?;
     tp_comm.all_reduce_sum(attn_proj.buf.ptr, attn_proj.buf.ptr, (t * h) as u64, DType::BF16, ctx.stream)?;
     if let (Some(ts), Some(p)) = (t_oh, prof.as_deref_mut()) {
@@ -830,6 +835,9 @@ fn run_layer_forward_full(
     }
 
     // Post-attention norm + FFN (shared helper with `run_layer_forward`!)
+    // The auxiliary stream joined before attention. Only attn_proj and
+    // caller-owned KV/index buffers survive the projection on ctx.stream.
+    ctx.arena_reset_to(attn_scratch);
     run_layer_ffn_and_exit(
         ctx,
         layer,
@@ -896,7 +904,9 @@ fn run_layer_ffn_and_exit(
         eps,
     )?;
 
-    let mut ffn_out = ctx.arena_alloc(&[t, h], ffn_dtype)?;
+    // The auxiliary stream reads only the quantized input and scales.
+    // After routing on ctx.stream, x_ffn can hold the same-dtype FFN output.
+    let mut ffn_out;
     match &layer.ffn {
         LayerFfnWeights::Dense(dense) => {
             let t_df = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
@@ -906,6 +916,7 @@ fn run_layer_ffn_and_exit(
             let mut act_i8 = ctx.arena_alloc(&[t, inter_local], DType::I8)?;
             let mut act_sc = ctx.arena_alloc(&[t], DType::F32)?;
             ops::glm53_fused_swiglu(ctx, &gu, None, Some((&mut act_i8, &mut act_sc)))?;
+            ffn_out = x_ffn;
             w8a8_linear(ctx, &act_i8, &act_sc, &dense.w2, &mut ffn_out)?;
             tp_comm.all_reduce_sum(ffn_out.buf.ptr, ffn_out.buf.ptr, (t * h) as u64, DType::BF16, ctx.stream)?;
             if let (Some(ts), Some(p)) = (t_df, prof.as_deref_mut()) {
@@ -955,10 +966,11 @@ fn run_layer_ffn_and_exit(
 
                     // 2. Native FP16 ZeroSync local routing (`MoeInitRoutingV3`, quant_mode=-1 keeps F16)
                     let m_act = t * k_top;
-                    let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
                     let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
                     let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
-                    if (1..=8).contains(&t) && e_local <= 64 && h == 6144 && k_top == 8 {
+                    let expert_scratch = ctx.arena_mark();
+                    let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
+                    if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t) && e_local <= 64 && h == 6144 && k_top == 8 {
                         ops::glm53_expand_small_f16(
                             ctx, &x_ffn, Some(&topk_ids), &mut exp_x, &mut exp_row_idx,
                             &mut group_list, &mut masked_w, first_exp,
@@ -1003,6 +1015,12 @@ fn run_layer_ffn_and_exit(
                     }
 
                     let t_sw = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
+                    // GMM1 consumed exp_x on ctx.stream. Fit SwiGLU's output
+                    // inside that buffer, leaving its input (gmm1_out) intact.
+                    // GMM2 can then overwrite gmm1_out after SwiGLU reads it.
+                    if inter_moe <= h {
+                        ctx.arena_reset_to(expert_scratch);
+                    }
                     let mut sw_out = ctx.arena_alloc(&[m_act, inter_moe], DType::F16)?;
                     ops::glm53_routed_swiglu_f16(ctx, &gmm1_out, &group_list, &mut sw_out)?;
                     if let (Some(ts), Some(p)) = (t_sw, prof.as_deref_mut()) {
@@ -1029,6 +1047,7 @@ fn run_layer_ffn_and_exit(
                     }
 
                     let t_cm = if do_prof { ctx.sync()?; Some(Instant::now()) } else { None };
+                    ffn_out = x_ffn;
                     ops::moe_token_unpermute(ctx, &gmm2_out, &exp_row_idx, Some(&masked_w), &mut ffn_out)?;
                     ctx.join_aux()?;
                     ops::inplace_add(ctx, &mut ffn_out, &sh_partial, 1.0)?;
@@ -1044,6 +1063,13 @@ fn run_layer_ffn_and_exit(
                     let t_pad = t_dp_pad.max(mode.tp_size()) as i64;
                     let t_sp = t_pad / tp_sz;
                     let t_ep = t_sp * ep_sz;
+                    let m_act = t_ep * k_top;
+                    let mut mw_ep = ctx.arena_alloc(&[t_ep, k_top], DType::F16)?;
+                    let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
+                    let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
+                    let expert_scratch = ctx.arena_mark();
+                    let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
+                    let route_scratch = ctx.arena_mark();
                     let sp_start = (tp_rank as i64) * t_sp;
                     let x_sp = if t == t_pad {
                         x_ffn.slice_dim0(sp_start, t_sp)
@@ -1067,12 +1093,7 @@ fn run_layer_ffn_and_exit(
                     let pack_ep = ctx.arena_alloc(&[t_ep, 12352], DType::I8)?;
                     ep_comm.all_gather(pack_local.buf.ptr, pack_ep.buf.ptr, (t_sp * 12352) as u64, DType::I8, ctx.stream)?;
 
-                    let m_act = t_ep * k_top;
-                    let mut mw_ep = ctx.arena_alloc(&[t_ep, k_top], DType::F16)?;
-                    let mut exp_x = ctx.arena_alloc(&[m_act, h], DType::F16)?;
-                    let mut exp_row_idx = ctx.arena_alloc(&[m_act], DType::I32)?;
-                    let mut group_list = ctx.arena_alloc(&[e_local], DType::I64)?;
-                    if (1..=8).contains(&t_ep) && e_local <= 64 && h == 6144 && k_top == 8 {
+                    if (1..=ops::MAX_EXPERT_EXPANSION_ROWS).contains(&t_ep) && e_local <= 64 && h == 6144 && k_top == 8 {
                         ops::glm53_expand_small_f16(
                             ctx, &pack_ep, None, &mut exp_x, &mut exp_row_idx,
                             &mut group_list, &mut mw_ep, first_exp,
@@ -1090,10 +1111,19 @@ fn run_layer_ffn_and_exit(
                         )?;
                     }
 
+                    // All packed inputs were consumed on ctx.stream. The live
+                    // expansion, routing weights and indices precede this mark.
+                    ctx.arena_reset_to(route_scratch);
                     let mut gmm1_out = ctx.arena_alloc(&[m_act, 2 * inter_moe], DType::F16)?;
                     ops::grouped_matmul_w4a16_v5(
                         ctx, &exp_x, moe.routed.w13_packed.to_acl()?, &moe.routed.w13_scale, None, &group_list, 1, None, &mut gmm1_out,
                     )?;
+                    // GMM1 consumed exp_x on ctx.stream. Fit SwiGLU's output
+                    // inside that buffer, leaving its input (gmm1_out) intact.
+                    // GMM2 can then overwrite gmm1_out after SwiGLU reads it.
+                    if inter_moe <= h {
+                        ctx.arena_reset_to(expert_scratch);
+                    }
                     let mut sw_out = ctx.arena_alloc(&[m_act, inter_moe], DType::F16)?;
                     ops::glm53_routed_swiglu_f16(ctx, &gmm1_out, &group_list, &mut sw_out)?;
                     let mut gmm2_out = ctx.arena_alloc(&[m_act, h], DType::F16)?;
@@ -1110,6 +1140,7 @@ fn run_layer_ffn_and_exit(
 
                     ctx.join_aux()?;
                     tp_comm.all_reduce_sum(sh_partial.buf.ptr, sh_partial.buf.ptr, (t * h) as u64, DType::F16, ctx.stream)?;
+                    ffn_out = x_ffn;
                     if t == t_pad {
                         ops::add(ctx, &routed_dp, &sh_partial, 1.0, &mut ffn_out)?;
                     } else {
