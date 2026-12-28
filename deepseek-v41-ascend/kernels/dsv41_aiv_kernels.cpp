@@ -12,6 +12,7 @@
 
 #include "kernel_operator.h"
 #include "../../ascend_kernels/qli_q_prep.h"
+#include "../../ascend_kernels/lm_head.h"
 #include "../../ascend_kernels/router_topk.h"
 
 using namespace AscendC;
@@ -981,6 +982,55 @@ extern "C" __global__ __aicore__ void dsv41_fused_markov_local_argmax(
     }
 }
 
+// Packed winners from vocabulary shards. Each rank contributes its B
+// FP32 scores followed by B global token IDs in one collective. A block
+// resolves up to eight rows and also publishes the row for the next step.
+extern "C" __global__ __aicore__ void dsv41_markov_select(
+    GM_ADDR packed, GM_ADDR previous, GM_ADDR step, int64_t batch, int64_t ranks)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int Tile = 8;
+    constexpr int MaxRanks = 16;
+    if (batch <= 0 || ranks <= 0 || ranks > MaxRanks) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> packet, output;
+    pipe.InitBuffer(packet, 2 * Tile * MaxRanks * 4);
+    pipe.InitBuffer(output, Tile * 4);
+    auto words = packet.Get<int32_t>();
+    auto scores = packet.Get<float>();
+    auto selected = output.Get<int32_t>();
+    GlobalTensor<int32_t> src, prev, dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(packed));
+    prev.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(previous));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(step));
+    const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+    for (int first = GetBlockIdx() * Tile; first < batch; first += GetBlockNum() * Tile) {
+        const int n = batch - first < Tile ? batch - first : Tile;
+        const uint32_t bytes = n * 4;
+        const DataCopyExtParams inp{uint16_t(2 * ranks), bytes, uint32_t((batch - n) * 4), 0, 0};
+        DataCopyPad(words, src[first], inp, pad);
+        PipeBarrier<PIPE_ALL>();
+        for (int j = 0; j < n; ++j) {
+            int best = j;
+            float value = scores.GetValue(j);
+            for (int t = 1; t < ranks; ++t) {
+                const int slot = 2 * t * Tile + j;
+                const float v = scores.GetValue(slot);
+                if (v > value) {
+                    best = slot;
+                    value = v;
+                }
+            }
+            selected.SetValue(j, words.GetValue(best + Tile));
+        }
+        PipeBarrier<PIPE_ALL>();
+        const DataCopyExtParams write{1, bytes, 0, 0, 0};
+        DataCopyPad(prev[first], selected, write);
+        DataCopyPad(dst[first], selected, write);
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
 // =============================================================================
 // Kernel 14: dsv41_fused_engram_gate_quarot (Ascend 910B1 / dav-c220-vec)
 // Single-pass UB-resident fusion of `cast(BF16->F32) + QuaRot block-32 matmul +
@@ -1705,4 +1755,72 @@ extern "C" __global__ __aicore__ void dsv41_routed_swiglu_bf16(
     GM_ADDR src, GM_ADDR counts, GM_ADDR dst, int64_t capacity, int64_t experts) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     ominix_moe::routed_swiglu<bfloat16_t, 2304, true>(src, counts, dst, capacity, experts);
+}
+
+// Top-1 only. Each row produces its score bits and local ID together.
+extern "C" __global__ __aicore__ void dsv41_top1_bf16(
+    GM_ADDR logits, GM_ADDR out, int64_t rows, int64_t cols)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix::argmax_rows<16384>(logits, out, int(rows), int(cols));
+}
+
+// Each peer sends one expert-sorted segment. Expand this rank's column
+// slice of the gathered histogram into the received row IDs and the GMM
+// group sizes. Only the histogram is needed on the host for HCCL.
+extern "C" __global__ __aicore__ void dsv41_recv_metadata(
+    GM_ADDR histogram, GM_ADDR local_ids, GM_ADDR totals,
+    int64_t peers, int64_t rank, int64_t n_local, int64_t rows)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    constexpr int MaxExperts = 512;
+    constexpr int Tile = 256;
+    if (peers <= 0 || rank < 0 || rank >= peers || n_local <= 0 ||
+        n_local * peers > MaxExperts || rows <= 0) return;
+    const int stride = (n_local + 7) & ~7;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> hist, tile, group;
+    pipe.InitBuffer(hist, MaxExperts * 8 * 4);
+    pipe.InitBuffer(tile, Tile * 4);
+    pipe.InitBuffer(group, 32);
+    auto counts = hist.Get<int32_t>();
+    auto value = tile.Get<int32_t>();
+    auto size = group.Get<int64_t>();
+    GlobalTensor<int32_t> src, dst;
+    GlobalTensor<int64_t> sizes;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(histogram));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(local_ids));
+    sizes.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(totals));
+    const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+    const DataCopyExtParams read{uint16_t(peers), uint32_t(n_local * 4),
+                                 uint32_t((peers - 1) * n_local * 4), 0, 0};
+    DataCopyPad(counts, src[rank * n_local], read, pad);
+    PipeBarrier<PIPE_ALL>();
+    for (int e = GetBlockIdx(); e < n_local; e += GetBlockNum()) {
+        Duplicate(value, int32_t(e), Tile);
+        PipeBarrier<PIPE_ALL>();
+        int64_t offset = 0;
+        int64_t assigned = 0;
+        for (int p = 0; p < peers; ++p) {
+            const int start = p * stride;
+            for (int j = 0; j < n_local; ++j) {
+                const int n = counts.GetValue(start + j);
+                if (n < 0 || n + offset > rows) return;
+                if (j == e) {
+                    assigned += n;
+                    for (int64_t t = 0; t < n; t += Tile) {
+                        const uint32_t span = n - t < Tile ? n - t : Tile;
+                        const DataCopyExtParams write{1, span * 4, 0, 0, 0};
+                        DataCopyPad(dst[offset + t], value, write);
+                    }
+                }
+                offset += n;
+            }
+        }
+        size.SetValue(0, assigned);
+        PipeBarrier<PIPE_ALL>();
+        const DataCopyExtParams out{1, 8, 0, 0, 0};
+        DataCopyPad(sizes[e], size, out);
+        PipeBarrier<PIPE_ALL>();
+    }
 }

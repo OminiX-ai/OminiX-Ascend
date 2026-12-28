@@ -12,6 +12,7 @@
 
 #include "kernel_operator.h"
 #include "../../ascend_kernels/qli_q_prep.h"
+#include "../../ascend_kernels/lm_head.h"
 #include "../../ascend_kernels/router_topk.h"
 
 using namespace AscendC;
@@ -1305,4 +1306,12 @@ extern "C" __global__ __aicore__ void glm53_expand_small_f16(
         ominix_moe::expand<12288, 8, true, true>(
             src, nullptr, expanded, row_idx, group_counts, masked, rows, first, last);
     }
+}
+
+// Top-1 only. Each row produces its score bits and local ID together.
+extern "C" __global__ __aicore__ void glm53_top1_bf16(
+    GM_ADDR logits, GM_ADDR out, int64_t rows, int64_t cols)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    ominix::argmax_rows<20480>(logits, out, int(rows), int(cols));
 }

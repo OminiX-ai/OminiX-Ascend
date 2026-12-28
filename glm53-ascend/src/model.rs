@@ -12,6 +12,9 @@
 //! - Full 78-layer `AclGraph` (`aclmdlRI`) decode/verify capture + Layer 78 recursive MTP `K=1..3` draft graphs.
 //! - `aux_stream` compute/memory overlap for KV+Indexer K scatter AND TP-sharded shared experts.
 
+#[path = "../../ascend_kernels/logits.rs"]
+mod logits;
+
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::cluster::{ClusterMaster, ClusterStepCmd, ClusterStepResp, ClusterWorker, ModelFingerprint};
 use crate::config::{ClusterConfig, Glm53Config, ParallelMode};
@@ -1160,55 +1163,127 @@ fn run_layer_ffn_and_exit(
     Ok(())
 }
 
-/// Vocab-parallel LM head + local Top-1 argmax + TP AllGather of `(top1_val, top1_idx)`.
-/// Returns `(local_logits_f32 [rows, V_local], all_vals [tp_size, rows], all_idxs [tp_size, rows])`.
+/// One collective per head. A rank sends one score and local ID per
+/// row, preserving the exact rank order for ties. Keep the BF16
+/// product until the caller has queued any requested full-logit gather.
 fn run_lm_head_and_top1(
     ctx: &mut DeviceCtx,
-    x_norm: &Tensor, // [rows, 6144] BF16
-    head_nz: &Tensor, // [6144, V_local] BF16 NZ
+    x_norm: &Tensor,
+    head_nz: &Tensor,
     tp_comm: &HcclHandle,
-    logits_f32_out: &mut Tensor, // [rows, V_local] F32
-    all_vals_out: &mut Tensor,   // [tp_size, rows] F32
-    all_idxs_out: &mut Tensor,   // [tp_size, rows] I32
-) -> Result<()> {
+    winners: &mut Tensor, // [tp, rows, 2] I32
+) -> Result<Tensor> {
     let rows = x_norm.shape[0];
-    let v_local = head_nz.shape[1];
+    let mut logits = ctx.arena_alloc(&[rows, head_nz.shape[1]], DType::BF16)?;
+    ops::matmul(ctx, x_norm, head_nz, &mut logits)?;
     let mark = ctx.arena_mark();
-    let mut logits_bf16 = ctx.arena_alloc(&[rows, v_local], DType::BF16)?;
-    ops::matmul(ctx, x_norm, head_nz, &mut logits_bf16)?;
-    let mut local_val = ctx.arena_alloc(&[rows], DType::F32)?;
-    let mut local_idx = ctx.arena_alloc(&[rows], DType::I32)?;
-    ops::glm53_fused_cast_f32_argmax(ctx, &logits_bf16, logits_f32_out, &mut local_val, &mut local_idx)?;
-    tp_comm.all_gather(local_val.buf.ptr, all_vals_out.buf.ptr, rows as u64, DType::F32, ctx.stream)?;
-    tp_comm.all_gather(local_idx.buf.ptr, all_idxs_out.buf.ptr, rows as u64, DType::I32, ctx.stream)?;
+    let mut packet = ctx.arena_alloc(&[rows, 2], DType::I32)?;
+    ops::top1_bf16(ctx, &logits, &mut packet)?;
+    tp_comm.all_gather(packet.buf.ptr, winners.buf.ptr, 2 * rows as u64, DType::I32, ctx.stream)?;
     ctx.arena_reset_to(mark);
-    Ok(())
+    Ok(logits)
 }
 
-#[inline]
 fn reduce_tp_top1(
-    all_vals: &[f32],
-    all_idxs: &[i32],
+    winners: &[i32],
     tp_size: usize,
     rows: usize,
     v_local: usize,
 ) -> (Vec<i32>, Vec<f32>) {
-    let mut best_tok = vec![0i32; rows];
-    let mut best_val = vec![f32::NEG_INFINITY; rows];
-    for r in 0..rows {
-        let mut bv = f32::NEG_INFINITY;
-        let mut bt = 0i32;
-        for tr in 0..tp_size {
-            let v = all_vals[tr * rows + r];
-            if v > bv {
-                bv = v;
-                bt = (tr * v_local) as i32 + all_idxs[tr * rows + r];
+    debug_assert_eq!(winners.len(), tp_size * 2 * rows);
+    let mut tokens = vec![0; rows];
+    let mut scores = vec![f32::NEG_INFINITY; rows];
+    for tr in 0..tp_size {
+        let base = tr * 2 * rows;
+        for r in 0..rows {
+            let v = f32::from_bits(winners[base + 2 * r] as u32);
+            if v > scores[r] {
+                scores[r] = v;
+                tokens[r] = (tr * v_local) as i32 + winners[base + 2 * r + 1];
             }
         }
-        best_tok[r] = bt;
-        best_val[r] = bv;
     }
-    (best_tok, best_val)
+    (tokens, scores)
+}
+
+/// Gather only the actual rows. The matmul has already rounded each logit
+/// to BF16. Widen on the host as we transpose [rank, row, column] into a
+/// single vocabulary row. This halves both HCCL and D2H payloads.
+fn gather_logits(
+    ctx: &mut DeviceCtx,
+    tp_comm: &HcclHandle,
+    logits: &Tensor,
+    rows: usize,
+) -> Result<Tensor> {
+    let v = logits.shape[1];
+    let full = ctx.arena_alloc(&[tp_comm.world_size as i64, rows as i64, v], DType::BF16)?;
+    tp_comm.all_gather(logits.buf.ptr, full.buf.ptr, rows as u64 * v as u64, DType::BF16, ctx.stream)?;
+    Ok(full)
+}
+
+fn read_logits(full: &Tensor) -> Result<Vec<u16>> {
+    let mut raw = vec![0u16; full.shape.iter().product::<i64>() as usize];
+    full.buf.copy_to_host(&mut raw)?;
+    Ok(raw)
+}
+
+fn vocab_row(full: &[u16], rows: usize, row: usize, v_local: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(full.len() / rows);
+    let offset = row * v_local;
+    for shard in full.chunks_exact(rows * v_local) {
+        out.extend(shard[offset..offset + v_local].iter().copied().map(logits::widen));
+    }
+    out
+}
+
+/// Both capture and eager execution finish on the same stream. Only rank
+/// zero reads results. All ranks synchronize before reusing step storage.
+fn finish_decode(
+    ctx: &mut DeviceCtx,
+    tp_comm: &HcclHandle,
+    pin: &mut PinnedBuf<i32>,
+    winners: &Tensor,
+    logits: &Tensor,
+    batch: &[DecodeSeqInput],
+    q_len: usize,
+) -> Result<Option<Vec<DecodeSeqOutput>>> {
+    let rows = batch.len() * q_len;
+    let t_cap = logits.shape[0] as usize;
+    let v_local = logits.shape[1] as usize;
+    let tp = tp_comm.world_size;
+    let full = if batch.iter().any(|s| s.want_logits) {
+        Some(gather_logits(ctx, tp_comm, logits, rows)?)
+    } else {
+        None
+    };
+    let read = tp_comm.rank == 0 && rows > 0;
+    let n = 2 * tp * t_cap;
+    if read {
+        if pin.len() < n {
+            *pin = PinnedBuf::alloc_zeroed(n)?;
+        }
+        winners.buf.copy_to_host_async(&mut pin.as_mut_slice()[..n], ctx.stream)?;
+    }
+    ctx.sync()?;
+    if !read {
+        return Ok(None);
+    }
+    let (tokens, scores) = reduce_tp_top1(&pin.as_slice()[..n], tp, t_cap, v_local);
+    let host = full.as_ref().map(read_logits).transpose()?;
+    let mut outs = Vec::with_capacity(batch.len());
+    for (i, seq) in batch.iter().enumerate() {
+        let r = i * q_len;
+        let logits = seq.want_logits.then(|| {
+            let values = host.as_ref().unwrap();
+            (r..r + q_len).map(|j| vocab_row(values, rows, j, v_local)).collect()
+        });
+        outs.push(DecodeSeqOutput {
+            greedy_tokens: tokens[r..r + q_len].to_vec(),
+            greedy_logits: scores[r..r + q_len].to_vec(),
+            logits,
+        });
+    }
+    Ok(Some(outs))
 }
 
 // =============================================================================
@@ -1237,12 +1312,13 @@ struct CapturedDecodeGraph {
     seq_kv_d: Tensor,         // [B_cap] I32
     _sparse_indices_d: Tensor, // [T_cap, 1, 2048] I32 (filled on-NPU by K13 or QLI V3)
     _qli_meta_d: Tensor,      // [1024] I32
-    // Persistent static HBM output buffers
+    // Output buffers
     out_hidden_d: Tensor,     // [T_cap, 6144] BF16 (pre-norm last hidden)
     out_xnorm_d: Tensor,      // [T_cap, 6144] BF16 (post-`model.norm` last hidden)
-    out_logits_f32_d: Tensor, // [T_cap, V_local] F32
-    out_all_vals_d: Tensor,   // [TP, T_cap] F32
-    out_all_idxs_d: Tensor,   // [TP, T_cap] I32
+    // View of the last BF16 product in graph scratch. Consumed on the
+    // replay stream before any subsequent graph can reuse that space.
+    out_logits_d: Tensor,
+    out_winners_d: Tensor, // [TP, T_cap, 2] I32
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1269,8 +1345,7 @@ struct CapturedMtpGraph {
     _last_idx_d: Tensor,       // [B_cap] I32
     _sparse_indices_d: Tensor, // [T_cap, 1, 2048] I32
     _qli_meta_d: Tensor,       // [1024] I32
-    out_all_vals_d: Tensor,    // [TP, B_cap] F32
-    out_all_idxs_d: Tensor,    // [TP, B_cap] I32
+    out_winners_d: Tensor, // [TP, B_cap, 2] I32
 }
 
 // =============================================================================
@@ -1292,8 +1367,7 @@ struct RankWorker {
     mtp_graphs: HashMap<MtpGraphKey, CapturedMtpGraph>,
     disable_graph: bool,
     /// Persistent host pinned buffer for fast D2H top-1 reads
-    pin_vals: PinnedBuf<f32>,
-    pin_idxs: PinnedBuf<i32>,
+    pin_winners: PinnedBuf<i32>,
     /// Persistent device cache of last step's target pre-norm hidden states `[max_rows, 6144]` BF16
     /// (`target_hidden_stride` rows per sequence in last batch, so MTP can read directly on-device with ZERO D2H/H2D!)
     last_target_hidden: Tensor,
@@ -1676,69 +1750,32 @@ impl RankWorker {
         let mut x_last_norm = self.ctx.arena_alloc(&[b as i64, h], DType::BF16)?;
         ops::index_select(&mut self.ctx, &x_norm, 0, &last_idx_d, &mut x_last_norm)?;
 
-        let v_local = self.weights.vocab_shard_len as i64;
-        let mut logits_f32_d = self.ctx.arena_alloc(&[b as i64, v_local], DType::F32)?;
-        let mut all_vals_d = self.ctx.arena_alloc(&[tp_size as i64, b as i64], DType::F32)?;
-        let mut all_idxs_d = self.ctx.arena_alloc(&[tp_size as i64, b as i64], DType::I32)?;
-        run_lm_head_and_top1(
+        let v_local = self.weights.vocab_shard_len;
+        let mut winners = self.ctx.arena_alloc(&[tp_size as i64, b as i64, 2], DType::I32)?;
+        let local = run_lm_head_and_top1(
             &mut self.ctx,
             &x_last_norm,
             &self.weights.head_nz,
             &self.tp_comm,
-            &mut logits_f32_d,
-            &mut all_vals_d,
-            &mut all_idxs_d,
+            &mut winners,
         )?;
-
-        let want_any_logits = my_batch.iter().any(|s| s.want_logits);
-        let full_logits_d = if want_any_logits {
-            let full = self.ctx.arena_alloc(&[tp_size as i64, b as i64, v_local], DType::F32)?;
-            self.tp_comm.all_gather(
-                logits_f32_d.buf.ptr,
-                full.buf.ptr,
-                (b as u64) * (v_local as u64),
-                DType::F32,
-                self.ctx.stream,
-            )?;
-            Some(full)
+        let full = if my_batch.iter().any(|s| s.want_logits) {
+            Some(gather_logits(&mut self.ctx, &self.tp_comm, &local, b)?)
         } else {
             None
         };
-
         self.ctx.sync()?;
-
         if self.tp_rank != 0 {
             return Ok(None);
         }
 
-        let mut all_vals = vec![0.0f32; tp_size * b];
-        let mut all_idxs = vec![0i32; tp_size * b];
-        all_vals_d.buf.copy_to_host(&mut all_vals)?;
-        all_idxs_d.buf.copy_to_host(&mut all_idxs)?;
-        let (greedy_toks, greedy_vals) = reduce_tp_top1(&all_vals, &all_idxs, tp_size, b, v_local as usize);
-
-        let full_logits_host = if let Some(fl_d) = full_logits_d {
-            let mut buf = vec![0.0f32; tp_size * b * (v_local as usize)];
-            fl_d.buf.copy_to_host(&mut buf)?;
-            Some(buf)
-        } else {
-            None
-        };
-
+        let mut packets = vec![0i32; 2 * tp_size * b];
+        winners.buf.copy_to_host(&mut packets)?;
+        let (greedy_toks, greedy_vals) = reduce_tp_top1(&packets, tp_size, b, v_local);
+        let host = full.as_ref().map(read_logits).transpose()?;
         let mut outs = Vec::with_capacity(b);
         for (bi, seq) in my_batch.iter().enumerate() {
-            let logits = if seq.want_logits {
-                let fl = full_logits_host.as_ref().unwrap();
-                let mut v = vec![0.0f32; self.cfg.vocab_size];
-                let vl = v_local as usize;
-                for tr in 0..tp_size {
-                    let src_off = (tr * b + bi) * vl;
-                    v[tr * vl..(tr + 1) * vl].copy_from_slice(&fl[src_off..src_off + vl]);
-                }
-                Some(v)
-            } else {
-                None
-            };
+            let logits = seq.want_logits.then(|| vocab_row(host.as_ref().unwrap(), b, bi, v_local));
             let last_hidden_bf16 = if seq.want_hidden {
                 let mut hb = vec![0u16; self.cfg.hidden_size];
                 let row_slice = hidden.slice_dim0(seq_last_idx[bi] as i64, 1);
@@ -1766,7 +1803,6 @@ impl RankWorker {
         let t_cap = (b_cap * q_len) as i64;
         let bt_cols = key.bt_cols as i64;
         let h = self.cfg.hidden_size as i64;
-        let v_local = self.weights.vocab_shard_len as i64;
         let tp_size = self.mode.tp_size() as i64;
         let topk = self.cfg.index_topk as i64;
         let t_dp_pad = pad_dp_tokens(b_cap * q_len, self.mode);
@@ -1792,9 +1828,7 @@ impl RankWorker {
 
         let mut out_hidden_d = Tensor::zeros(&self.ctx, &[t_cap, h], DType::BF16)?;
         let mut out_xnorm_d = Tensor::zeros(&self.ctx, &[t_cap, h], DType::BF16)?;
-        let mut out_logits_f32_d = Tensor::zeros(&self.ctx, &[t_cap, v_local], DType::F32)?;
-        let mut out_all_vals_d = Tensor::zeros(&self.ctx, &[tp_size, t_cap], DType::F32)?;
-        let mut out_all_idxs_d = Tensor::zeros(&self.ctx, &[tp_size, t_cap], DType::I32)?;
+        let mut out_winners_d = Tensor::zeros(&self.ctx, &[tp_size, t_cap, 2], DType::I32)?;
 
         self.ctx.sync()?;
         self.ctx.set_use_graph_arena(true);
@@ -1815,10 +1849,8 @@ impl RankWorker {
                         qli_meta_d: &mut Tensor,
                         out_hidden_d: &mut Tensor,
                         out_xnorm_d: &mut Tensor,
-                        out_logits_f32_d: &mut Tensor,
-                        out_all_vals_d: &mut Tensor,
-                        out_all_idxs_d: &mut Tensor|
-         -> Result<()> {
+                        out_winners_d: &mut Tensor|
+         -> Result<Tensor> {
             ctx.arena_reset_to(0);
             if key.need_sparse {
                 if !qli_meta_outside {
@@ -1909,16 +1941,7 @@ impl RankWorker {
                 )?;
             }
 
-            run_lm_head_and_top1(
-                ctx,
-                out_xnorm_d,
-                &weights.head_nz,
-                tp_comm,
-                out_logits_f32_d,
-                out_all_vals_d,
-                out_all_idxs_d,
-            )?;
-            Ok(())
+            run_lm_head_and_top1(ctx, out_xnorm_d, &weights.head_nz, tp_comm, out_winners_d)
         };
 
         // Pre-populate qli_meta_d if outside graph before warmup/capture
@@ -1957,9 +1980,7 @@ impl RankWorker {
             &mut qli_meta_d,
             &mut out_hidden_d,
             &mut out_xnorm_d,
-            &mut out_logits_f32_d,
-            &mut out_all_vals_d,
-            &mut out_all_idxs_d,
+            &mut out_winners_d,
         )?;
         self.ctx.sync()?;
 
@@ -1972,7 +1993,7 @@ impl RankWorker {
         let tr = self.tp_rank;
         let tp_c = &self.tp_comm;
         let ep_c = &self.ep_comm;
-        let graph = AclGraph::capture(&mut self.ctx, |ctx| {
+        let (graph, out_logits_d) = AclGraph::capture_with(&mut self.ctx, |ctx| {
             run_body(
                 ctx,
                 weights_ref,
@@ -1987,9 +2008,7 @@ impl RankWorker {
                 &mut qli_meta_d,
                 &mut out_hidden_d,
                 &mut out_xnorm_d,
-                &mut out_logits_f32_d,
-                &mut out_all_vals_d,
-                &mut out_all_idxs_d,
+                &mut out_winners_d,
             )
         })?;
         self.ctx.sync()?;
@@ -2022,9 +2041,8 @@ impl RankWorker {
                 _qli_meta_d: qli_meta_d,
                 out_hidden_d,
                 out_xnorm_d,
-                out_logits_f32_d,
-                out_all_vals_d,
-                out_all_idxs_d,
+                out_logits_d,
+                out_winners_d,
             },
         );
         Ok(())
@@ -2149,71 +2167,19 @@ impl RankWorker {
                 self.last_target_q_len = q_len;
             }
 
-            let want_any_logits = my_batch.iter().any(|s| s.want_logits);
-            let full_logits_d = if want_any_logits {
-                self.ctx.set_use_graph_arena(false);
-                self.ctx.arena_reset_to(0);
-                let fl = self.ctx.arena_alloc(&[tp_size as i64, (b * q_len) as i64, v_local as i64], DType::F32)?;
-                self.tp_comm.all_gather(
-                    cg.out_logits_f32_d.buf.ptr,
-                    fl.buf.ptr,
-                    ((b * q_len) * v_local) as u64,
-                    DType::F32,
-                    self.ctx.stream,
-                )?;
-                Some(fl)
-            } else {
-                None
-            };
-
-            let n_top = tp_size * t_cap;
-            let cg_ref = self.graphs.get(&key).unwrap();
-            cg_ref.out_all_vals_d.buf.copy_to_host_async(&mut self.pin_vals.as_mut_slice()[..n_top], self.ctx.stream)?;
-            cg_ref.out_all_idxs_d.buf.copy_to_host_async(&mut self.pin_idxs.as_mut_slice()[..n_top], self.ctx.stream)?;
-            self.ctx.sync()?;
-
-            if self.tp_rank != 0 || b == 0 {
-                return Ok(None);
-            }
-            let (gtoks, gvals) = reduce_tp_top1(
-                &self.pin_vals.as_slice()[..n_top],
-                &self.pin_idxs.as_slice()[..n_top],
-                tp_size,
-                t_cap,
-                v_local,
+            // Use eager scratch for the gather. The graph's own scratch
+            // remains live until the stream has consumed its BF16 result.
+            self.ctx.set_use_graph_arena(false);
+            self.ctx.arena_reset_to(0);
+            return finish_decode(
+                &mut self.ctx,
+                &self.tp_comm,
+                &mut self.pin_winners,
+                &cg.out_winners_d,
+                &cg.out_logits_d,
+                my_batch,
+                q_len,
             );
-            let full_logits_h = if let Some(fl) = full_logits_d {
-                let mut buf = vec![0.0f32; tp_size * b * q_len * v_local];
-                fl.buf.copy_to_host(&mut buf)?;
-                Some(buf)
-            } else {
-                None
-            };
-            let mut outs = Vec::with_capacity(b);
-            for (bi, s) in my_batch.iter().enumerate() {
-                let r0 = bi * q_len;
-                let logits = if s.want_logits {
-                    let fl = full_logits_h.as_ref().unwrap();
-                    let mut per_q = Vec::with_capacity(q_len);
-                    for qi in 0..q_len {
-                        let mut v = vec![0.0f32; self.cfg.vocab_size];
-                        for tr in 0..tp_size {
-                            let src_off = (tr * (b * q_len) + r0 + qi) * v_local;
-                            v[tr * v_local..(tr + 1) * v_local].copy_from_slice(&fl[src_off..src_off + v_local]);
-                        }
-                        per_q.push(v);
-                    }
-                    Some(per_q)
-                } else {
-                    None
-                };
-                outs.push(DecodeSeqOutput {
-                    greedy_tokens: gtoks[r0..r0 + q_len].to_vec(),
-                    greedy_logits: gvals[r0..r0 + q_len].to_vec(),
-                    logits,
-                });
-            }
-            return Ok(Some(outs));
         }
 
         // Eager fallback (used when GLM53_DISABLE_GRAPH=1 or during ProfileDecode!)
@@ -2306,72 +2272,29 @@ impl RankWorker {
         }
 
         let t_lm = if prof_out.is_some() { self.ctx.sync()?; Some(Instant::now()) } else { None };
-        let mut logits_f32_d = self.ctx.arena_alloc(&[t_cap as i64, v_local as i64], DType::F32)?;
-        let mut all_vals_d = self.ctx.arena_alloc(&[tp_size as i64, t_cap as i64], DType::F32)?;
-        let mut all_idxs_d = self.ctx.arena_alloc(&[tp_size as i64, t_cap as i64], DType::I32)?;
-        run_lm_head_and_top1(&mut self.ctx, &x_norm, &self.weights.head_nz, &self.tp_comm, &mut logits_f32_d, &mut all_vals_d, &mut all_idxs_d)?;
+        let mut winners = self.ctx.arena_alloc(&[tp_size as i64, t_cap as i64, 2], DType::I32)?;
+        let local = run_lm_head_and_top1(
+            &mut self.ctx,
+            &x_norm,
+            &self.weights.head_nz,
+            &self.tp_comm,
+            &mut winners,
+        )?;
         if let (Some(ts), Some(p)) = (t_lm, prof_out.as_deref_mut()) {
             self.ctx.sync()?;
             p.lm_head_ms = ts.elapsed().as_secs_f64() * 1e3;
             p.total_ms = t_tot_step.elapsed().as_secs_f64() * 1e3;
         }
 
-        let want_any_logits = my_batch.iter().any(|s| s.want_logits);
-        let full_logits_d = if want_any_logits && b > 0 {
-            let fl = self.ctx.arena_alloc(&[tp_size as i64, (b * q_len) as i64, v_local as i64], DType::F32)?;
-            self.tp_comm.all_gather(logits_f32_d.buf.ptr, fl.buf.ptr, ((b * q_len) * v_local) as u64, DType::F32, self.ctx.stream)?;
-            Some(fl)
-        } else {
-            None
-        };
-
-        self.ctx.sync()?;
-        if self.tp_rank != 0 || b == 0 {
-            return Ok(None);
-        }
-
-        let n_top = tp_size * t_cap;
-        all_vals_d.buf.copy_to_host(&mut self.pin_vals.as_mut_slice()[..n_top])?;
-        all_idxs_d.buf.copy_to_host(&mut self.pin_idxs.as_mut_slice()[..n_top])?;
-        let (gtoks, gvals) = reduce_tp_top1(
-            &self.pin_vals.as_slice()[..n_top],
-            &self.pin_idxs.as_slice()[..n_top],
-            tp_size,
-            t_cap,
-            v_local,
-        );
-        let full_logits_h = if let Some(fl) = full_logits_d {
-            let mut buf = vec![0.0f32; tp_size * b * q_len * v_local];
-            fl.buf.copy_to_host(&mut buf)?;
-            Some(buf)
-        } else {
-            None
-        };
-        let mut outs = Vec::with_capacity(b);
-        for (bi, s) in my_batch.iter().enumerate() {
-            let r0 = bi * q_len;
-            let logits = if s.want_logits {
-                let fl = full_logits_h.as_ref().unwrap();
-                let mut per_q = Vec::with_capacity(q_len);
-                for qi in 0..q_len {
-                    let mut v = vec![0.0f32; self.cfg.vocab_size];
-                    for tr in 0..tp_size {
-                        let src_off = (tr * (b * q_len) + r0 + qi) * v_local;
-                        v[tr * v_local..(tr + 1) * v_local].copy_from_slice(&fl[src_off..src_off + v_local]);
-                    }
-                    per_q.push(v);
-                }
-                Some(per_q)
-            } else {
-                None
-            };
-            outs.push(DecodeSeqOutput {
-                greedy_tokens: gtoks[r0..r0 + q_len].to_vec(),
-                greedy_logits: gvals[r0..r0 + q_len].to_vec(),
-                logits,
-            });
-        }
-        Ok(Some(outs))
+        finish_decode(
+            &mut self.ctx,
+            &self.tp_comm,
+            &mut self.pin_winners,
+            &winners,
+            &local,
+            my_batch,
+            q_len,
+        )
     }
 
     fn get_or_capture_mtp_graph(&mut self, key: MtpGraphKey) -> Result<()> {
@@ -2386,7 +2309,6 @@ impl RankWorker {
         let t_cap = (b_cap * q_len) as i64;
         let bt_cols = key.bt_cols as i64;
         let h = self.cfg.hidden_size as i64;
-        let v_local = self.weights.vocab_shard_len as i64;
         let tp_size = self.mode.tp_size() as i64;
         let topk = self.cfg.index_topk as i64;
         let eps = self.cfg.rms_norm_eps as f32;
@@ -2416,8 +2338,7 @@ impl RankWorker {
         let seq_kv_d = Tensor::from_slice(self.ctx.device_id, &[b_cap as i64], DType::I32, &seq_kv_init)?;
         let mut sparse_indices_d = Tensor::zeros(&self.ctx, &[t_cap, 1, topk], DType::I32)?;
         let mut qli_meta_d = Tensor::zeros(&self.ctx, &[1024], DType::I32)?;
-        let mut out_all_vals_d = Tensor::zeros(&self.ctx, &[tp_size, b_cap as i64], DType::F32)?;
-        let mut out_all_idxs_d = Tensor::zeros(&self.ctx, &[tp_size, b_cap as i64], DType::I32)?;
+        let mut out_winners_d = Tensor::zeros(&self.ctx, &[tp_size, b_cap as i64, 2], DType::I32)?;
 
         self.ctx.sync()?;
         self.ctx.set_use_graph_arena(true);
@@ -2437,8 +2358,7 @@ impl RankWorker {
                         mtp_hidden_buf: &mut Tensor,
                         sparse_indices_d: &mut Tensor,
                         qli_meta_d: &mut Tensor,
-                        out_all_vals_d: &mut Tensor,
-                        out_all_idxs_d: &mut Tensor|
+                        out_winners_d: &mut Tensor|
          -> Result<()> {
             let mtp_w = weights.mtp.as_ref().unwrap();
             let mtp_kv_nope = kv.mtp_kv_nope.as_mut().unwrap();
@@ -2532,8 +2452,7 @@ impl RankWorker {
             let h_recycle = if mtp_post_norm { &x_norm } else { &hidden };
             ops::index_select(ctx, h_recycle, 0, &last_idx_d, &mut dst_mh)?;
 
-            let mut logits_f32_d = ctx.arena_alloc(&[b_cap as i64, v_local], DType::F32)?;
-            run_lm_head_and_top1(ctx, &x_last_norm, &weights.head_nz, tp_comm, &mut logits_f32_d, out_all_vals_d, out_all_idxs_d)?;
+            run_lm_head_and_top1(ctx, &x_last_norm, &weights.head_nz, tp_comm, out_winners_d)?;
             Ok(())
         };
 
@@ -2552,8 +2471,7 @@ impl RankWorker {
             &mut self.mtp_hidden_buf,
             &mut sparse_indices_d,
             &mut qli_meta_d,
-            &mut out_all_vals_d,
-            &mut out_all_idxs_d,
+            &mut out_winners_d,
         )?;
         self.ctx.sync()?;
 
@@ -2583,8 +2501,7 @@ impl RankWorker {
                 mhb_ref,
                 &mut sparse_indices_d,
                 &mut qli_meta_d,
-                &mut out_all_vals_d,
-                &mut out_all_idxs_d,
+                &mut out_winners_d,
             )
         })?;
         self.ctx.sync()?;
@@ -2614,8 +2531,7 @@ impl RankWorker {
                 _last_idx_d: last_idx_d,
                 _sparse_indices_d: sparse_indices_d,
                 _qli_meta_d: qli_meta_d,
-                out_all_vals_d,
-                out_all_idxs_d,
+                out_winners_d,
             },
         );
         Ok(())
@@ -2788,15 +2704,15 @@ impl RankWorker {
 
                 mg.graph.replay(&self.ctx)?;
 
-                let n_top = tp_size * b_cap;
-                mg.out_all_vals_d.buf.copy_to_host_async(&mut self.pin_vals.as_mut_slice()[..n_top], self.ctx.stream)?;
-                mg.out_all_idxs_d.buf.copy_to_host_async(&mut self.pin_idxs.as_mut_slice()[..n_top], self.ctx.stream)?;
+                let n_top = 2 * tp_size * b_cap;
+                if b > 0 {
+                    mg.out_winners_d.buf.copy_to_host_async(&mut self.pin_winners.as_mut_slice()[..n_top], self.ctx.stream)?;
+                }
                 self.ctx.sync()?;
 
                 if b > 0 {
                     let (dtoks, _) = reduce_tp_top1(
-                        &self.pin_vals.as_slice()[..n_top],
-                        &self.pin_idxs.as_slice()[..n_top],
+                        &self.pin_winners.as_slice()[..n_top],
                         tp_size,
                         b_cap,
                         v_local,
@@ -3015,20 +2931,17 @@ impl RankWorker {
                 ops::index_select(&mut self.ctx, h_recycle, 0, &last_idx_d, &mut dst_mh)?;
             }
 
-            let mut logits_f32_d = self.ctx.arena_alloc(&[b_eff as i64, v_local as i64], DType::F32)?;
-            let mut all_vals_d = self.ctx.arena_alloc(&[tp_size as i64, b_eff as i64], DType::F32)?;
-            let mut all_idxs_d = self.ctx.arena_alloc(&[tp_size as i64, b_eff as i64], DType::I32)?;
-            run_lm_head_and_top1(&mut self.ctx, &x_last_norm, &self.weights.head_nz, &self.tp_comm, &mut logits_f32_d, &mut all_vals_d, &mut all_idxs_d)?;
-
-            let n_top = tp_size * b_eff;
-            all_vals_d.buf.copy_to_host_async(&mut self.pin_vals.as_mut_slice()[..n_top], self.ctx.stream)?;
-            all_idxs_d.buf.copy_to_host_async(&mut self.pin_idxs.as_mut_slice()[..n_top], self.ctx.stream)?;
+            let mut winners = self.ctx.arena_alloc(&[tp_size as i64, b_eff as i64, 2], DType::I32)?;
+            run_lm_head_and_top1(&mut self.ctx, &x_last_norm, &self.weights.head_nz, &self.tp_comm, &mut winners)?;
+            let n_top = 2 * tp_size * b_eff;
+            if !is_idle {
+                winners.buf.copy_to_host_async(&mut self.pin_winners.as_mut_slice()[..n_top], self.ctx.stream)?;
+            }
             self.ctx.sync()?;
 
             if !is_idle {
                 let (dtoks, _) = reduce_tp_top1(
-                    &self.pin_vals.as_slice()[..n_top],
-                    &self.pin_idxs.as_slice()[..n_top],
+                    &self.pin_winners.as_slice()[..n_top],
                     tp_size,
                     b_eff,
                     v_local,
@@ -3271,8 +3184,7 @@ impl Glm53Engine {
                         }
 
                         let pin_cap = mode.tp_size().max(8) * 512;
-                        let pin_vals = PinnedBuf::alloc_zeroed(pin_cap)?;
-                        let pin_idxs = PinnedBuf::alloc_zeroed(pin_cap)?;
+                        let pin_winners = PinnedBuf::alloc_zeroed(2 * pin_cap)?;
 
                         Ok(RankWorker {
                             cfg: cfg_c,
@@ -3288,8 +3200,7 @@ impl Glm53Engine {
                             graphs: HashMap::new(),
                             mtp_graphs: HashMap::new(),
                             disable_graph,
-                            pin_vals,
-                            pin_idxs,
+                            pin_winners,
                             last_target_hidden,
                             last_target_q_len: 1,
                             mtp_hidden_buf,
@@ -3904,5 +3815,34 @@ impl Drop for Glm53Engine {
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod lm_head_tests {
+    use super::{reduce_tp_top1, vocab_row};
+
+    #[test]
+    fn packed_winners_keep_the_first_rank_on_ties() {
+        let bits = |x: f32| x.to_bits() as i32;
+        let packets = [
+            bits(-0.0), 2, bits(-3.), 4, bits(5.), 1,
+            bits(0.0), 4, bits(-2.), 0, bits(5.), 2,
+            bits(-1.), 3, bits(-7.), 2, bits(6.), 3,
+        ];
+        let (tokens, scores) = reduce_tp_top1(&packets, 3, 3, 5);
+        assert_eq!(tokens, [2, 5, 13]);
+        assert_eq!(scores, [0., -2., 6.]);
+        assert_eq!(scores[0].to_bits(), (-0.0f32).to_bits());
+    }
+
+    #[test]
+    fn vocabulary_rows_join_ranks_without_padding() {
+        let data = [
+            0x3f80, 0x4000, 0x4040, 0x4080,
+            0x40a0, 0x40c0, 0x40e0, 0x4100,
+        ];
+        assert_eq!(vocab_row(&data, 2, 0, 2), [1., 2., 5., 6.]);
+        assert_eq!(vocab_row(&data, 2, 1, 2), [3., 4., 7., 8.]);
     }
 }

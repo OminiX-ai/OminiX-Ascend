@@ -59,3 +59,9 @@ python3 -u "$here/compare_routed_swiglu_aiv.py" "$shared" "$out/candidate" \
     --device "$device" --trials "$trials" --family glm --boundary | tee "$out/glm_swiglu_boundary.csv"
 python3 -u "$here/compare_mistral_cache_aiv.py" "$shared" "$out/candidate" \
     --device "$device" --trials "$trials" | tee "$out/mistral_cache.csv"
+python3 -u "$here/compare_markov_aiv.py" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/markov.csv"
+python3 -u "$here/compare_lm_head_aiv.py" "$shared" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/lm_head.csv"
+python3 -u "$here/compare_recv_metadata_aiv.py" "$out/candidate" \
+    --device "$device" --trials "$trials" | tee "$out/recv_metadata.csv"

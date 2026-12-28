@@ -1,3 +1,6 @@
+#[path = "../../ascend_kernels/logits.rs"]
+mod logits;
+
 use crate::cann::ffi::AclrtStream;
 use crate::cann::{ops, AclGraph, AclRuntime, DType, DeviceCtx, HcclHandle, PinnedBuf, Tensor};
 use crate::cluster::{ClusterMaster, ClusterStepCmd, ClusterStepResp, ClusterWorker, ModelFingerprint};
@@ -2230,9 +2233,7 @@ struct DecodeGraphBufs {
     qli_meta_c1_cand_mb1: Tensor,      // [1024] I32
     qsli_meta_c1_mb1: Tensor,          // [1024] I32
     // Fixed-address outputs read after `ctx.sync()`
-    top1_val_out: Tensor,      // [t_cap, 1] F32
-    top1_idx_out: Tensor,      // [t_cap, 1] I64
-    logits_f32_out: Tensor,    // [t_cap, vocab_shard_len] F32
+    winners: Tensor,           // [t_cap, 2] I32, (FP32 bits, local ID)
     /// Optional combined DSpark context hidden states `[t_cap, 5120]` BF16 captured inside AclGraph
     dspark_ctx_hidden: Option<Tensor>,
     // Reusable page-locked DMA host staging buffers (zero heap alloc, 2.65x faster async H2D + zero-stall D2H!)
@@ -2255,8 +2256,7 @@ struct DecodeGraphBufs {
     h_c2_carry_write_slots: PinnedBuf<i32>,
     h_short_c2_idx: PinnedBuf<i32>,
     h_short_c1_idx: PinnedBuf<i32>,
-    h_top1_val_out: PinnedBuf<f32>,
-    h_top1_idx_out: PinnedBuf<i64>,
+    h_winners: PinnedBuf<[i32; 2]>,
 }
 
 impl DecodeGraphBufs {
@@ -2267,7 +2267,6 @@ impl DecodeGraphBufs {
         tp_size: usize,
         head_dim: usize,
         hidden_size: usize,
-        vocab_shard_len: usize,
         load_mtp: bool,
     ) -> Result<Self> {
         let dev = ctx.device_id;
@@ -2345,9 +2344,7 @@ impl DecodeGraphBufs {
             qli_meta_c2_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qli_meta_c1_cand_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
             qsli_meta_c1_mb1: Tensor::zeros(ctx, &[1024], DType::I32)?,
-            top1_val_out: Tensor::zeros(ctx, &[tc_i, 1], DType::F32)?,
-            top1_idx_out: Tensor::zeros(ctx, &[tc_i, 1], DType::I64)?,
-            logits_f32_out: Tensor::zeros(ctx, &[tc_i, vocab_shard_len as i64], DType::F32)?,
+            winners: Tensor::zeros(ctx, &[tc_i, 2], DType::I32)?,
             dspark_ctx_hidden,
             h_token_ids_sp: PinnedBuf::alloc_zeroed(t_local_ep)?,
             h_engram_l1_sp: PinnedBuf::alloc_filled(t_local_ep * ENGRAM_OUT_DIM, bf16::ZERO)?,
@@ -2368,8 +2365,7 @@ impl DecodeGraphBufs {
             h_c2_carry_write_slots: PinnedBuf::alloc_zeroed(t_cap)?,
             h_short_c2_idx: PinnedBuf::alloc_filled(t_cap * 512, -1)?,
             h_short_c1_idx: PinnedBuf::alloc_filled(t_cap * 512, -1)?,
-            h_top1_val_out: PinnedBuf::alloc_zeroed(t_cap)?,
-            h_top1_idx_out: PinnedBuf::alloc_zeroed(t_cap)?,
+            h_winners: PinnedBuf::alloc_zeroed(t_cap)?,
         };
         ctx.sync()?;
         Ok(bufs)
@@ -2546,9 +2542,31 @@ impl DecodeGraphBufs {
     }
 }
 
+struct CapturedDecode {
+    graph: AclGraph,
+    // Final BF16 matmul in the graph arena. Its offset can depend on the
+    // entire key. Read it before any other replay reuses that memory.
+    logits: Tensor,
+}
+
+/// The head has already rounded to BF16. Only copy requested rows and
+/// widen them while building the host result. Greedy skips this transfer.
+fn read_shard_logits(logits: &Tensor, rows: usize) -> Result<Vec<f32>> {
+    let mut bits = vec![0u16; rows * logits.shape[1] as usize];
+    logits.buf.copy_to_host(&mut bits)?;
+    Ok(bits.into_iter().map(logits::widen).collect())
+}
+
+fn unpack_winners(pairs: &[[i32; 2]], vocab_offset: usize) -> (Vec<f32>, Vec<i32>) {
+    pairs
+        .iter()
+        .map(|&[bits, token]| (f32::from_bits(bits as u32), token + vocab_offset as i32))
+        .unzip()
+}
+
 struct DecodeGraphManager {
     bufs: HashMap<(usize, usize), DecodeGraphBufs>,
-    graphs: HashMap<DecodeGraphKey, AclGraph>,
+    graphs: HashMap<DecodeGraphKey, CapturedDecode>,
     workspace_gen: u64,
     disabled: bool,
     tbo_enabled: bool,
@@ -4201,9 +4219,8 @@ struct AlltoAllFallbackBufs {
 /// Exchanges `[n_routed_experts]` I32 routing histograms directly via `ep_comm.all_gather` so it works identically
 /// across arbitrary single-node and multi-node EP sizes!
 #[allow(clippy::too_many_arguments)]
-fn run_moe_ep_alltoallv(
+fn run_moe_ep_alltoallv<F>(
     ctx: &mut DeviceCtx,
-    loop_mark: usize,
     fb: &mut AlltoAllFallbackBufs,
     x_norm_sp: &Tensor, // [t_local, H] BF16 (from dsv41_fused_rms_norm_bf16_i8)
     x_i8_sp: &Tensor,   // [t_local, H] I8   (from dsv41_fused_rms_norm_bf16_i8)
@@ -4214,7 +4231,11 @@ fn run_moe_ep_alltoallv(
     num_experts_per_tok: usize,
     routed_scaling_factor: f32,
     ffn_out_sp: &mut Tensor, // [t_local, H] BF16
-) -> Result<()> {
+    mut aux_tail: F,
+) -> Result<()>
+where
+    F: FnMut(&mut DeviceCtx) -> Result<()>,
+{
     let t_local = x_norm_sp.shape[0] as usize;
     let ep_size = ep_comm.world_size;
     let ep_rank = ep_comm.rank;
@@ -4223,27 +4244,34 @@ fn run_moe_ep_alltoallv(
     let h = x_norm_sp.shape[1] as usize;
     let k = num_experts_per_tok;
 
+    // Keep the gathered I32 histogram across the arena rewind. The
+    // receive kernel reads it on the same stream after the exchange.
+    let all_counts_dev = ctx.arena_alloc(&[(ep_size * n_experts) as i64], DType::I32)?;
+    let hist_mark = ctx.arena_mark();
     let mut sh_gu = ctx.arena_alloc(&[t_local as i64, 4608], DType::BF16)?;
-    ops::quant_matmul_w8a8(
-        ctx,
-        x_i8_sp,
-        &layer.shared_experts.w13.weight_nz,
-        x_sc_sp,
-        &layer.shared_experts.w13.weight_scale,
-        &mut sh_gu,
-    )?;
     let mut sh_i8 = ctx.arena_alloc(&[t_local as i64, 2304], DType::I8)?;
     let mut sh_sc = ctx.arena_alloc(&[t_local as i64], DType::F32)?;
-    ops::dsv41_fused_clipped_swiglu_quant_i8(ctx, &sh_gu, &mut sh_i8, &mut sh_sc, 10.0)?;
-
-    ops::quant_matmul_w8a8(
-        ctx,
-        &sh_i8,
-        &layer.shared_experts.w2.weight_nz,
-        &sh_sc,
-        &layer.shared_experts.w2.weight_scale,
-        &mut fb.shared_out,
-    )?;
+    ctx.fork_aux()?;
+    ctx.with_aux_stream(|ac| {
+        ops::quant_matmul_w8a8(
+            ac,
+            x_i8_sp,
+            &layer.shared_experts.w13.weight_nz,
+            x_sc_sp,
+            &layer.shared_experts.w13.weight_scale,
+            &mut sh_gu,
+        )?;
+        ops::dsv41_fused_clipped_swiglu_quant_i8(ac, &sh_gu, &mut sh_i8, &mut sh_sc, 10.0)?;
+        ops::quant_matmul_w8a8(
+            ac,
+            &sh_i8,
+            &layer.shared_experts.w2.weight_nz,
+            &sh_sc,
+            &layer.shared_experts.w2.weight_scale,
+            &mut fb.shared_out,
+        )?;
+        aux_tail(ac)
+    })?;
 
     let mut logits_bf16 = ctx.arena_alloc(&[t_local as i64, n_experts as i64], DType::BF16)?;
     ops::matmul(ctx, x_norm_sp, &layer.gate_w_nz, &mut logits_bf16)?;
@@ -4261,49 +4289,51 @@ fn run_moe_ep_alltoallv(
     ops::cast(ctx, &norm_w, &mut fb.topk_w_bf16)?;
 
     let num_pairs = t_local * k;
-    ops::moe_token_permute(
+    // Expand all experts, including nonlocal ones. The same operation
+    // produces the source row map used by MoeTokenUnpermute and a device
+    // histogram. The counts can enter HCCL without a first host round trip.
+    let mut my_counts_dev = ctx.arena_alloc(&[n_experts as i64], DType::I64)?;
+    let mut expanded_scale_dummy = ctx.arena_alloc(&[num_pairs as i64], DType::F32)?;
+    ops::moe_init_routing_v3(
         ctx,
         x_norm_sp,
         &topk_ids_i32,
+        None,
         num_pairs as i64,
+        n_experts as i64,
+        1,
+        -1,
+        [0, n_experts as i64],
         &mut fb.permuted_send,
         &mut fb.sorted_idx_send,
+        &mut my_counts_dev,
+        Some(&mut expanded_scale_dummy),
     )?;
-
-    ctx.sync()?;
-    let mut host_ids = vec![0i32; num_pairs];
-    topk_ids_i32.buf.copy_to_host(&mut host_ids)?;
-    ctx.arena_reset_to(loop_mark);
-
-    let mut my_counts = vec![0i32; n_experts];
-    for &eid in &host_ids {
-        if (0..n_experts as i32).contains(&eid) {
-            my_counts[eid as usize] += 1;
-        }
-    }
-    // Cross-node-safe count exchange via HCCL AllGather (`n_experts` I32 per rank)
-    let my_counts_dev = ctx.arena_from_slice(&[n_experts as i64], DType::I32, &my_counts)?;
-    let all_counts_dev = ctx.arena_alloc(&[(ep_size * n_experts) as i64], DType::I32)?;
+    // MoeInitRoutingV3 counts in I64. Keep the v2 cross-node exchange
+    // format (I32), even when all EP ranks happen to be on one server.
+    // The expanded row map already requires num_pairs to fit in I32.
+    let mut wire_counts = ctx.arena_alloc(&[n_experts as i64], DType::I32)?;
+    ops::cast(ctx, &my_counts_dev, &mut wire_counts)?;
     ep_comm.all_gather(
-        my_counts_dev.buf.ptr,
+        wire_counts.buf.ptr,
         all_counts_dev.buf.ptr,
         n_experts as u64,
         DType::I32,
         ctx.stream,
     )?;
-    ctx.sync()?;
+    ctx.join_aux()?;
     let mut all_counts = vec![0i32; ep_size * n_experts];
+    ctx.sync()?;
     all_counts_dev.buf.copy_to_host(&mut all_counts)?;
-    ctx.arena_reset_to(loop_mark);
+    ctx.arena_reset_to(hist_mark);
 
+    // HCCL AllToAllV takes counts and offsets on the host.
     let mut send_counts_el = vec![0u64; ep_size];
     let mut recv_counts_el = vec![0u64; ep_size];
     let mut sdispls = vec![0u64; ep_size];
     let mut rdispls = vec![0u64; ep_size];
     let mut s_acc = 0u64;
     let mut r_acc = 0u64;
-    let mut recv_local_eids: Vec<i32> = Vec::new();
-    let mut group_list_host = vec![0i64; n_local_experts];
 
     let my_off = ep_rank * n_experts;
     for peer in 0..ep_size {
@@ -4320,19 +4350,15 @@ fn run_moe_ep_alltoallv(
         for le in 0..n_local_experts {
             let c = all_counts[peer_off + ep_rank * n_local_experts + le] as u64;
             rt += c;
-            group_list_host[le] += c as i64;
-            for _ in 0..c {
-                recv_local_eids.push(le as i32);
-            }
         }
         recv_counts_el[peer] = rt * (h as u64);
         rdispls[peer] = r_acc;
         r_acc += recv_counts_el[peer];
     }
 
-    let m_recv = recv_local_eids.len();
+    let m_recv = r_acc as usize / h;
     let alloc_recv = m_recv.max(1);
-    let recv_buf = ctx.arena_alloc(&[alloc_recv as i64, h as i64], DType::BF16)?;
+    let mut recv_buf = ctx.arena_alloc(&[alloc_recv as i64, h as i64], DType::BF16)?;
 
     ep_comm.all_to_all_v(
         fb.permuted_send.buf.ptr,
@@ -4345,12 +4371,24 @@ fn run_moe_ep_alltoallv(
         ctx.stream,
     )?;
 
-    let mut send_back_buf = ctx.arena_alloc(&[alloc_recv as i64, h as i64], DType::BF16)?;
+    // AllToAllV, local permute, GMM and the return leg use ctx.stream.
+    // Permute consumes recv_buf before unpermute fills it in the reverse
+    // direction. Likewise the outbound send buffer is free for the reply.
     if m_recv > 0 {
-        let recv_eids_dev = ctx.arena_from_slice(&[m_recv as i64, 1], DType::I32, &recv_local_eids)?;
-        let group_list_dev = ctx.arena_from_slice(&[n_local_experts as i64], DType::I64, &group_list_host)?;
+        let mut recv_eids_dev = ctx.arena_alloc(&[m_recv as i64, 1], DType::I32)?;
+        let mut group_list_dev = ctx.arena_alloc(&[n_local_experts as i64], DType::I64)?;
+        ops::recv_metadata(
+            ctx,
+            &all_counts_dev,
+            ep_rank,
+            ep_size,
+            &mut recv_eids_dev,
+            &mut group_list_dev,
+        )?;
 
-        let mut sorted_recv = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::BF16)?;
+        let scratch = ExpertScratch::new(ctx, m_recv as i64, h as i64)?;
+        let (mut sorted_recv, mut gmm1_out) = scratch.up();
+        let (mut sw_out, mut gmm2_out) = scratch.down();
         let mut recv_sorted_idx = ctx.arena_alloc(&[m_recv as i64], DType::I32)?;
         ops::moe_token_permute(
             ctx,
@@ -4361,7 +4399,6 @@ fn run_moe_ep_alltoallv(
             &mut recv_sorted_idx,
         )?;
 
-        let mut gmm2_out = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::BF16)?;
         match &layer.routed_experts {
             RoutedExpertsWeights::W4A8(w4a8) => {
                 let mut sorted_i8 = ctx.arena_alloc(&[m_recv as i64, h as i64], DType::I8)?;
@@ -4396,7 +4433,6 @@ fn run_moe_ep_alltoallv(
                 )?;
             }
             RoutedExpertsWeights::W4A16Group32(w4a16) => {
-                let mut gmm1_out = ctx.arena_alloc(&[m_recv as i64, 4608], DType::BF16)?;
                 ops::grouped_matmul_w4a16_v5(
                     ctx,
                     &sorted_recv,
@@ -4407,7 +4443,6 @@ fn run_moe_ep_alltoallv(
                     &mut gmm1_out,
                 )?;
 
-                let mut sw_out = ctx.arena_alloc(&[m_recv as i64, 2304], DType::BF16)?;
                 ops::clipped_swiglu(ctx, &gmm1_out, 10.0, &mut sw_out)?;
 
                 ops::grouped_matmul_w4a16_v5(
@@ -4421,15 +4456,14 @@ fn run_moe_ep_alltoallv(
                 )?;
             }
         }
-        ops::moe_token_unpermute(ctx, &gmm2_out, &recv_sorted_idx, None, &mut send_back_buf)?;
+        ops::moe_token_unpermute(ctx, &gmm2_out, &recv_sorted_idx, None, &mut recv_buf)?;
     }
 
-    let combined_perm = ctx.arena_alloc(&[num_pairs as i64, h as i64], DType::BF16)?;
     ep_comm.all_to_all_v(
-        send_back_buf.buf.ptr,
+        recv_buf.buf.ptr,
         &recv_counts_el,
         &rdispls,
-        combined_perm.buf.ptr,
+        fb.permuted_send.buf.ptr,
         &send_counts_el,
         &sdispls,
         DType::BF16,
@@ -4438,7 +4472,7 @@ fn run_moe_ep_alltoallv(
 
     ops::moe_token_unpermute(
         ctx,
-        &combined_perm,
+        &fb.permuted_send,
         &fb.sorted_idx_send,
         Some(&fb.topk_w_bf16),
         ffn_out_sp,
@@ -4466,7 +4500,7 @@ fn run_decode_graph_body(
     ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     gbuf: &mut DecodeGraphBufs,
-) -> Result<()> {
+) -> Result<Tensor> {
     ctx.set_use_graph_arena(true);
     let tc = &cfg.text_config;
     let bc = gbuf.t_cap as i64; // total token count = b_cap * q_len
@@ -5157,20 +5191,14 @@ fn run_decode_graph_body(
     )?;
     let y_norm = y_norm_pad.borrowed_view(&[bc, h]);
 
-    // 4. Vocab-Parallel LM Head `[bc, vocab/TP]` + Fused BF16->F32 & Local Argmax into fixed-address outputs
+    // Leave the BF16 head product live in graph scratch until readout.
     let v_len = weights.vocab_shard_len as i64;
     let mut logits_bf16 = ctx.arena_alloc(&[bc, v_len], DType::BF16)?;
     ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
-    ops::dsv41_fused_cast_f32_argmax(
-        ctx,
-        &logits_bf16,
-        &mut gbuf.logits_f32_out,
-        &mut gbuf.top1_val_out,
-        &mut gbuf.top1_idx_out,
-    )?;
+    ops::top1_bf16(ctx, &logits_bf16, &mut gbuf.winners)?;
 
     ctx.set_use_graph_arena(false);
-    Ok(())
+    Ok(logits_bf16)
 }
 
 // ---------------------------------------------------------------------------
@@ -5214,9 +5242,7 @@ struct TboMbViews {
     qli_meta_c1_cand: Tensor,
     qsli_meta_c1: Tensor,
     dspark_ctx_hidden: Option<Tensor>,
-    top1_val_out: Tensor,
-    top1_idx_out: Tensor,
-    logits_f32_out: Tensor,
+    winners: Tensor,
 }
 
 impl TboMbViews {
@@ -5294,9 +5320,7 @@ impl TboMbViews {
                 .dspark_ctx_hidden
                 .as_ref()
                 .map(|t| t.slice_dim0(t_off, bc_h)),
-            top1_val_out: gbuf.top1_val_out.slice_dim0(t_off, bc_h),
-            top1_idx_out: gbuf.top1_idx_out.slice_dim0(t_off, bc_h),
-            logits_f32_out: gbuf.logits_f32_out.slice_dim0(t_off, bc_h),
+            winners: gbuf.winners.slice_dim0(t_off, bc_h),
         }
     }
 }
@@ -6139,6 +6163,7 @@ fn tbo_mb_tail(
     loop_mark: usize,
     views: &mut TboMbViews,
     st: &TboMbState,
+    logits: &mut Tensor,
 ) -> Result<()> {
     let h = cfg.text_config.hidden_size as i64;
     let eps = cfg.text_config.rms_norm_eps;
@@ -6191,16 +6216,8 @@ fn tbo_mb_tail(
     )?;
     let y_norm = y_norm_pad.borrowed_view(&[bc_h, h]);
 
-    let v_len = weights.vocab_shard_len as i64;
-    let mut logits_bf16 = ctx.arena_alloc(&[bc_h, v_len], DType::BF16)?;
-    ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
-    ops::dsv41_fused_cast_f32_argmax(
-        ctx,
-        &logits_bf16,
-        &mut views.logits_f32_out,
-        &mut views.top1_val_out,
-        &mut views.top1_idx_out,
-    )
+    ops::matmul(ctx, &y_norm, &weights.head_nz, logits)?;
+    ops::top1_bf16(ctx, logits, &mut views.winners)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6216,7 +6233,7 @@ fn run_decode_graph_body_tbo(
     ep_comm: &HcclHandle,
     tp_comm: &HcclHandle,
     gbuf: &mut DecodeGraphBufs,
-) -> Result<()> {
+) -> Result<Tensor> {
     ctx.set_use_graph_arena(true);
     let tp_size = mode.tp_size();
     let ep_size = ep_comm.world_size as i64;
@@ -6394,12 +6411,22 @@ fn run_decode_graph_body_tbo(
         ctx.join_aux()?;
     }
 
-    // Final tail: DSpark aux combine + Final mHC Collapse + RMSNorm + TP_AG + LM Head + Argmax for MB0 & MB1
-    tbo_mb_tail(ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, loop_mark, &mut mb0_v, &mb0_s)?;
-    tbo_mb_tail(ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, loop_mark, &mut mb1_v, &mb1_s)?;
+    // Both halves run on the joined stream. Keep their product below the
+    // tail mark so that MB1 can recycle MB0's temporaries without losing it.
+    ctx.arena_reset_to(loop_mark);
+    let logits = ctx.arena_alloc(&[2 * bc_h, weights.vocab_shard_len as i64], DType::BF16)?;
+    let tail_mark = ctx.arena_mark();
+    tbo_mb_tail(
+        ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, tail_mark,
+        &mut mb0_v, &mb0_s, &mut logits.slice_dim0(0, bc_h),
+    )?;
+    tbo_mb_tail(
+        ctx, weights, cfg, tp_comm, tp_size, bc_h, tl_h, tail_mark,
+        &mut mb1_v, &mb1_s, &mut logits.slice_dim0(bc_h, bc_h),
+    )?;
 
     ctx.set_use_graph_arena(false);
-    Ok(())
+    Ok(logits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6605,7 +6632,6 @@ fn run_rank_decode_graphed(
             tp_size,
             tc.head_dim,
             tc.hidden_size,
-            weights.vocab_shard_len,
             weights.dspark.is_some(),
         )?;
         graph_mgr.bufs.insert(buf_key, b);
@@ -6730,43 +6756,29 @@ fn run_rank_decode_graphed(
     }
 
     let m_out = pb.t;
-    let v_len = weights.vocab_shard_len;
 
-    if !any_need {
-        // FAST PATH: single async AclGraph replay + pipelined async D2H of top-1 BEFORE `ctx.sync()`!
-        let graph = graph_mgr.graphs.get(&key).unwrap();
-        graph.replay(ctx)?;
-        if !pb.batch.is_dummy {
-            gbuf.top1_val_out
-                .buf
-                .copy_to_host_async(&mut gbuf.h_top1_val_out[..m_out], ctx.stream)?;
-            gbuf.top1_idx_out
-                .buf
-                .copy_to_host_async(&mut gbuf.h_top1_idx_out[..m_out], ctx.stream)?;
-        }
-        ctx.sync()?;
+    let first_logits;
+    let logits = if !any_need {
+        let capture = graph_mgr.graphs.get(&key).unwrap();
+        capture.graph.replay(ctx)?;
+        &capture.logits
     } else {
-        // FIRST-HIT PATH:
-        // Phase A: Execute eagerly ONCE (computes real KV cache updates + real logits + warms workspaces!)
-        if key.use_tbo {
+        // First hit runs the real step before recording a reusable graph.
+        first_logits = if key.use_tbo {
             run_decode_graph_body_tbo(
                 global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
-            )?;
+            )?
         } else {
             run_decode_graph_body(
                 global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
-            )?;
-        }
-        if !pb.batch.is_dummy {
-            gbuf.top1_val_out
-                .buf
-                .copy_to_host_async(&mut gbuf.h_top1_val_out[..m_out], ctx.stream)?;
-            gbuf.top1_idx_out
-                .buf
-                .copy_to_host_async(&mut gbuf.h_top1_idx_out[..m_out], ctx.stream)?;
-        }
-        ctx.sync()?;
+            )?
+        };
+        &first_logits
+    };
+    if !pb.batch.is_dummy {
+        gbuf.winners.buf.copy_to_host_async(&mut gbuf.h_winners[..m_out], ctx.stream)?;
     }
+    ctx.sync()?;
 
     // Read real outputs (`0..pb.t`) straight from already-synced pinned buffers (ZERO post-sync D2H stall!)
     let (gv, greedy_ids) = if pb.batch.is_dummy {
@@ -6775,20 +6787,13 @@ fn run_rank_decode_graphed(
             vec![weights.vocab_shard_start as i32; m_out],
         )
     } else {
-        let gv = gbuf.h_top1_val_out[..m_out].to_vec();
-        let greedy_ids: Vec<i32> = gbuf.h_top1_idx_out[..m_out]
-            .iter()
-            .map(|&i| (weights.vocab_shard_start as i64 + i) as i32)
-            .collect();
-        (gv, greedy_ids)
+        unpack_winners(&gbuf.h_winners[..m_out], weights.vocab_shard_start)
     };
 
     let full_logits = if !pb.batch.is_dummy
         && (pb.batch.return_top_logprobs > 0 || pb.batch.return_full_logits)
     {
-        let mut fl = vec![0.0f32; m_out * v_len];
-        gbuf.logits_f32_out.buf.copy_to_host(&mut fl)?;
-        Some(fl)
+        Some(read_shard_logits(logits, m_out)?)
     } else {
         None
     };
@@ -6797,7 +6802,7 @@ fn run_rank_decode_graphed(
         // Phase B: Symmetric local AclGraph capture (records kernels ONLY — does NOT re-execute or mutate KV!)
         sync.barrier_all.wait();
         let t_cap = Instant::now();
-        let graph = AclGraph::capture(ctx, |ctx| {
+        let (graph, logits) = AclGraph::capture_with(ctx, |ctx| {
             if key.use_tbo {
                 run_decode_graph_body_tbo(
                     global_rank, key, cfg, mode, ctx, weights, rope, kv, ep_comm, tp_comm, gbuf,
@@ -6810,7 +6815,7 @@ fn run_rank_decode_graphed(
         })
         .with_context(|| format!("rank {global_rank} AclGraph capture {key:?}"))?;
         ctx.set_use_graph_arena(false);
-        graph_mgr.graphs.insert(key, graph);
+        graph_mgr.graphs.insert(key, CapturedDecode { graph, logits });
         graph_mgr.workspace_gen = ctx.workspace_gen;
         sync.barrier_all.wait();
         if global_rank == 0 {
@@ -7963,46 +7968,9 @@ fn run_rank_step_eager(
         // All attention scratch has been consumed on ctx.stream, including
         // the temporary gather indices. Persistent gather data lives in ram_ws.
         ctx.arena_reset_to(loop_mark);
-        if use_zerosync_moe {
-            run_moe_ep_zerosync(
-                ctx,
-                &x_norm_sp,
-                &x_i8_sp,
-                &x_sc_sp,
-                layer,
-                ep_comm,
-                (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(t),
-                tc.n_routed_experts,
-                tc.num_experts_per_tok,
-                tc.routed_scaling_factor as f32,
-                &mut ffn_out_sp,
-                |ac| {
-                    ops::mhc_pre_sinkhorn_v2(
-                        ac,
-                        &hidden_sp,
-                        &layer.hc_ffn.fn_w,
-                        &layer.hc_ffn.scale,
-                        &layer.hc_ffn.base,
-                        Some(&pre_mix_sp),
-                        hc,
-                        sinkhorn_iters,
-                        hc_eps,
-                        eps,
-                        &mut x_in_sp,
-                        &mut h_post_sp,
-                        &mut h_res_sp,
-                        &mut next_pre_sp,
-                        &mut hc_bn_sp,
-                        &mut inv_rms_sp,
-                        &mut sum_out_sp,
-                        &mut norm_out_sp,
-                    )
-                },
-            )
-            .with_context(|| format!("rank {rank} layer {layer_idx} moe_zerosync"))?;
-        } else {
+        let pre_ffn = |ac: &mut DeviceCtx| {
             ops::mhc_pre_sinkhorn_v2(
-                ctx,
+                ac,
                 &hidden_sp,
                 &layer.hc_ffn.fn_w,
                 &layer.hc_ffn.scale,
@@ -8021,10 +7989,26 @@ fn run_rank_step_eager(
                 &mut sum_out_sp,
                 &mut norm_out_sp,
             )
-            .with_context(|| format!("rank {rank} layer {layer_idx} ffn mhc_pre"))?;
+        };
+        if use_zerosync_moe {
+            run_moe_ep_zerosync(
+                ctx,
+                &x_norm_sp,
+                &x_i8_sp,
+                &x_sc_sp,
+                layer,
+                ep_comm,
+                (mode.dp_size() == 1 && mode.ep_size() == tp_size).then_some(t),
+                tc.n_routed_experts,
+                tc.num_experts_per_tok,
+                tc.routed_scaling_factor as f32,
+                &mut ffn_out_sp,
+                pre_ffn,
+            )
+            .with_context(|| format!("rank {rank} layer {layer_idx} moe_zerosync"))?;
+        } else {
             run_moe_ep_alltoallv(
                 ctx,
-                loop_mark,
                 fallback_bufs.as_mut().unwrap(),
                 &x_norm_sp,
                 &x_i8_sp,
@@ -8035,6 +8019,7 @@ fn run_rank_step_eager(
                 tc.num_experts_per_tok,
                 tc.routed_scaling_factor as f32,
                 &mut ffn_out_sp,
+                pre_ffn,
             )
             .with_context(|| format!("rank {rank} layer {layer_idx} moe_alltoallv"))?;
         }
@@ -8128,36 +8113,19 @@ fn run_rank_step_eager(
     let mut y_norm = ctx.arena_alloc(&[m_out, h], DType::BF16)?;
     ops::index_select(ctx, &y_norm_full, 0, &sel_ids_dev, &mut y_norm)?;
 
-    // 4. Vocab-Parallel LM Head `[m_out, vocab/TP]` + Fused BF16->F32 & Local Argmax
+    // Vocab-parallel head and local top-1.
     let v_len = weights.vocab_shard_len as i64;
     let mut logits_bf16 = ctx.arena_alloc(&[m_out, v_len], DType::BF16)?;
-    let mut logits_f32 = ctx.arena_alloc(&[m_out, v_len], DType::F32)?;
-    let mut top1_val = ctx.arena_alloc(&[m_out, 1], DType::F32)?;
-    let mut top1_idx = ctx.arena_alloc(&[m_out, 1], DType::I64)?;
+    let mut winners = ctx.arena_alloc(&[m_out, 2], DType::I32)?;
     ops::matmul(ctx, &y_norm, &weights.head_nz, &mut logits_bf16)?;
-    ops::dsv41_fused_cast_f32_argmax(
-        ctx,
-        &logits_bf16,
-        &mut logits_f32,
-        &mut top1_val,
-        &mut top1_idx,
-    )?;
-
+    ops::top1_bf16(ctx, &logits_bf16, &mut winners)?;
     ctx.sync()?;
 
-    let mut gv = vec![0.0f32; m_out as usize];
-    let mut gi64 = vec![0i64; m_out as usize];
-    top1_val.buf.copy_to_host(&mut gv)?;
-    top1_idx.buf.copy_to_host(&mut gi64)?;
-    let greedy_ids: Vec<i32> = gi64
-        .into_iter()
-        .map(|i| (weights.vocab_shard_start as i64 + i) as i32)
-        .collect();
-
+    let mut host = vec![[0i32; 2]; m_out as usize];
+    winners.buf.copy_to_host(&mut host)?;
+    let (gv, greedy_ids) = unpack_winners(&host, weights.vocab_shard_start);
     let full_logits = if pb.batch.return_top_logprobs > 0 || pb.batch.return_full_logits {
-        let mut fl = vec![0.0f32; (m_out * v_len) as usize];
-        logits_f32.buf.copy_to_host(&mut fl)?;
-        Some(fl)
+        Some(read_shard_logits(&logits_bf16, m_out as usize)?)
     } else {
         None
     };
@@ -8176,4 +8144,16 @@ fn run_rank_step_eager(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod lm_head_tests {
+    #[test]
+    fn unpack_winners_preserves_negative_zero_and_shard_indices() {
+        let pairs = [[i32::MIN, 0], [(-9.5f32).to_bits() as i32, 32319]];
+        let (scores, ids) = super::unpack_winners(&pairs, 32320);
+        assert_eq!(scores[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(scores[1], -9.5);
+        assert_eq!(ids, [32320, 64639]);
+    }
 }

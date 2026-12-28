@@ -30,6 +30,8 @@ Mistral passed all 347 private kernel comparisons on B2 including 65 additional 
 
 The second B2 Mistral build matched the reference for all 135 cache cases and all 10,016,280 bytes of the four-block fixture. Its two graph modes again matched all 546 rows each. The two 23-trial runs measured 3.18× and 3.28× median speedup for joint key and value retrieval. Reading 2,048 entries at 128K capacity fell from 168.6 to 8.1 μs in the repeat.
 
+On B2, all 16 measured AllToAllV prefill shapes improved, with 16,677,120 exact logits. DSpark exchanges one packet per selection. DeepSeek and GLM keep BF16 head output through top-1, then widen on the host only for requested logits. The DeepSeek head checks cover 3,803 rows across TP8 and DP2/TP4, including overlapped decode.
+
 ## 4. Architecture target
 
 ```text
@@ -85,9 +87,12 @@ The second B2 Mistral build matched the reference for all 135 cache cases and al
    - [x] Compare the Mistral MXFP4 expert layouts on B2 with an independent CPU reference and the existing kernels.
    - [x] Verify dense graph replay, sparse handoff and rollback in the Mistral fixture.
    - [x] Check Mistral single-token projection views, sparse cache gather and causal scaling on B2, then repeat eager and captured replay checks.
-   - [ ] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
+   - [x] Check large prefill exchange and DSpark with correctly sized per-sequence KV tables.
    - [ ] Compare fresh DeepSeek HTTP servers in both single-node modes on B2.
    - [ ] Profile H3 output preparation, decode and file writing on B2.
+   - [ ] Verify device conversion of all routed DeepSeek matrices and the GLM INT4 fixture against host conversion.
+   - [ ] Check paired GLM throughput under deterministic ACL settings and account for repeat variation.
+   - [ ] Test GLM-5.4 loop components in an isolated text-only pilot.
    - [ ] Repeat DeepSeek replay and the application-specific operator checks on the final combination.
    - [ ] Repeat the available workspace tests on the final combined build.
    - [ ] Record measurements, unmeasured workloads, constraints and reproduction steps.
@@ -176,6 +181,11 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-27. Use a single sparse attention kernel to gather keys and values from the same TopK indices. Direct 64-bit reads avoid a cast and a second launch. The private row kernel won all 48 measured cases at widths 256 and 1,536. Keep the shared fallback for shorter runs and other widths. Only split the last token’s scale pass when the full row is visible.
 
+- 2026-12-27. Reuse the AllToAllV receive allocation, overlap shared experts and rebuild expert identifiers from gathered I32 counts on AIV. Retain the dispatch threshold. On the baseline, switching reduction order changed 18 of 54 greedy tokens in the adversarial route test. Each optimized route matched its own baseline.
+- 2026-12-27. Pack each DSpark score and token ID into two words and gather once. The median matched-shape gain on the 24 draft cases per mode was 1.055× in TP8 and 1.041× in throughput mode.
+- 2026-12-27. Keep rank-major BF16 logits when full scores are requested. Check widening across every BF16 pattern and compare the captured and eager results to stock. Paired replay medians were 1.056× in TP8 and 1.008× in DP2/TP4. Individual regressions remain in the CSVs.
+- 2026-12-27. A fixture generator wrote FP16 scales for a loader that expects BF16. The earlier GLM prefix runs serve only as historical dispatch diagnostics. Repeat with BF16 scales. The corrected TP8 run matched across processes. Without ACL determinism, DP2 also varied between baseline runs, including one token at 64 layers. Keep those measurements out of aggregate results.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -205,6 +215,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `deepseek-v41-ascend/src/{model,dspark}.rs`, `glm53-ascend/src/model.rs` and the two arena CSVs cover the expert scratch checks.
 - `mistral5-ascend/src/{cache,cluster,model}.rs`, `src/bin/e2e_smoke.rs`, `tests/compare_mistral_mxfp4_aiv.py` and the Mistral B2 tables cover dequantization, projection, scratch storage and graph replay.
 - `mistral5-ascend/src/{model.rs,cann/mod.rs}`, `mistral5-ascend/kernels/mistral5_aiv_kernels.cpp` and `tests/compare_mistral_cache_aiv.py` cover single-token attention. Timings are in `docs/benchmarks/910b/910b2/mistral_cache.csv`.
+- `ascend_kernels/{lm_head.h,logits.rs}`, the two decoder engines and `deepseek-v41-ascend/src/dspark.rs` implement BF16 winner selection and compact collectives. See `tests/compare_{lm_head,markov,recv_metadata}_aiv.py` and `docs/benchmarks/910b/910b2/{deepseek_exchange,deepseek_threshold,deepseek_markov,head_check,head_replay}.csv`.
 
 ## 11. Session boot checklist
 

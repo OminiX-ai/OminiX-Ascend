@@ -917,22 +917,20 @@ fn run_dspark_draft_graph_body(
     let dspark_head = dspark.head_nz.as_ref().unwrap_or(&weights.head_nz);
     ops::matmul(ctx, &y_norm, dspark_head, &mut base_logits_bf16)?;
 
-    let prev_tok = ctx.arena_alloc(&[bc], DType::I32)?;
-    ops::inplace_copy_acl(ctx, &prev_tok.to_acl()?, &gbuf.anchor_tokens.to_acl()?)?;
-
+    let mut prev_tok = ctx.arena_alloc(&[bc], DType::I32)?;
     let m_rank = tc.dspark_markov_rank as i64; // 256
     let mut m_emb = ctx.arena_alloc(&[bc, m_rank], DType::BF16)?;
     let mut m_bias = ctx.arena_alloc(&[bc, v_len], DType::BF16)?;
-    let mut local_val_1d = ctx.arena_alloc(&[bc], DType::F32)?;
-    let mut global_idx_i32 = ctx.arena_alloc(&[bc], DType::I32)?;
-    let vals_tp_b = ctx.arena_alloc(&[tp_size as i64, bc], DType::F32)?;
-    let ids_tp_b = ctx.arena_alloc(&[tp_size as i64, bc], DType::I32)?;
-    let mut best_val_1b = ctx.arena_alloc(&[1, bc], DType::F32)?;
-    let mut best_rank_1b = ctx.arena_alloc(&[1, bc], DType::I64)?;
-    let mut best_id_1b = ctx.arena_alloc(&[1, bc], DType::I32)?;
+    // Preserve the FP32 bit patterns. The transport treats both halves
+    // of the packet as words and the selector reinterprets the first half.
+    let local = ctx.arena_alloc(&[2, bc], DType::I32)?;
+    let mut local_val_1d = local.slice_dim0(0, 1).borrowed_view_dtype(&[bc], DType::F32);
+    let mut global_idx_i32 = local.slice_dim0(1, 1).borrowed_view(&[bc]);
+    let packets = ctx.arena_alloc(&[tp_size as i64, 2, bc], DType::I32)?;
 
     for j in 0..k_draft {
-        ops::embedding(ctx, &dspark.markov_embed, &prev_tok, &mut m_emb)?;
+        let input = if j == 0 { &gbuf.anchor_tokens } else { &prev_tok };
+        ops::embedding(ctx, &dspark.markov_embed, input, &mut m_emb)?;
         ops::matmul(ctx, &m_emb, &dspark.markov_head_nz, &mut m_bias)?;
         ops::dsv41_fused_markov_local_argmax(
             ctx,
@@ -946,45 +944,14 @@ fn run_dspark_draft_graph_body(
         )?;
 
         tp_comm.all_gather(
-            local_val_1d.buf.ptr,
-            vals_tp_b.buf.ptr,
-            bc as u64,
-            DType::F32,
-            ctx.stream,
-        )?;
-        tp_comm.all_gather(
-            global_idx_i32.buf.ptr,
-            ids_tp_b.buf.ptr,
-            bc as u64,
+            local.buf.ptr,
+            packets.buf.ptr,
+            (2 * bc) as u64,
             DType::I32,
             ctx.stream,
         )?;
-
-        ops::topk(
-            ctx,
-            &vals_tp_b,
-            1,
-            0,
-            true,
-            true,
-            &mut best_val_1b,
-            &mut best_rank_1b,
-        )?;
-        ops::gather(ctx, &ids_tp_b, 0, &best_rank_1b, &mut best_id_1b)?;
-
-        let best_id_1d = best_id_1b.borrowed_view(&[bc]);
-        ops::inplace_copy_acl(ctx, &prev_tok.to_acl()?, &best_id_1d.to_acl()?)?;
-
-        // Write into row `j` of `gbuf.draft_tokens_out` (`[k_draft, b_cap]` I32)
-        let row_dst = gbuf.draft_tokens_out.view_acl_offset(
-            &[bc],
-            &[1],
-            (j * gbuf.b_cap) as i64,
-            &gbuf.draft_tokens_out.storage_shape,
-            DType::I32,
-            gbuf.draft_tokens_out.format,
-        )?;
-        ops::inplace_copy_acl(ctx, &row_dst, &best_id_1d.to_acl()?)?;
+        let mut row = gbuf.draft_tokens_out.slice_dim0(j as i64, 1);
+        ops::dsv41_markov_select(ctx, &packets, &mut prev_tok, &mut row)?;
     }
 
     ctx.set_use_graph_arena(false);

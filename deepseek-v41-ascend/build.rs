@@ -34,6 +34,7 @@ fn build_ascendc_kernels(cann_home: &str) {
     let kernel_src = manifest_dir.join("kernels/dsv41_aiv_kernels.cpp");
     println!("cargo:rerun-if-changed={}", kernel_src.display());
     println!("cargo:rerun-if-changed=../ascend_kernels/qli_q_prep.h");
+    println!("cargo:rerun-if-changed=../ascend_kernels/lm_head.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/router_topk.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/moe_dispatch.h");
     println!("cargo:rerun-if-changed=../ascend_kernels/routed_swiglu.h");

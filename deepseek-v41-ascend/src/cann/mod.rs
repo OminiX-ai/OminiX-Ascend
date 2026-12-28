@@ -196,7 +196,10 @@ pub struct CustomAivKernels {
     pub fn_qli_prep: AclrtFuncHandle,
     pub fn_c2_pool_norm: AclrtFuncHandle,
     pub fn_cast_f32_argmax: AclrtFuncHandle,
+    pub fn_top1_bf16: AclrtFuncHandle,
     pub fn_markov_local_argmax: AclrtFuncHandle,
+    pub fn_recv_metadata: AclrtFuncHandle,
+    pub fn_markov_select: AclrtFuncHandle,
     pub fn_engram_gate_quarot: AclrtFuncHandle,
     pub fn_kv_norm_rope_scatter: AclrtFuncHandle,
     pub fn_mhc_collapse_norm: AclrtFuncHandle,
@@ -254,8 +257,11 @@ impl CustomAivKernels {
             fn_clipped_swiglu_quant_i8: get_fn("dsv41_fused_clipped_swiglu_quant_i8")?,
             fn_qli_prep: get_fn("dsv41_fused_qli_prep")?,
             fn_c2_pool_norm: get_fn("dsv41_fused_c2_pool_norm")?,
+            fn_top1_bf16: get_fn("dsv41_top1_bf16")?,
             fn_cast_f32_argmax: get_fn("dsv41_fused_cast_f32_argmax")?,
             fn_markov_local_argmax: get_fn("dsv41_fused_markov_local_argmax")?,
+            fn_recv_metadata: get_fn("dsv41_recv_metadata")?,
+            fn_markov_select: get_fn("dsv41_markov_select")?,
             fn_engram_gate_quarot: get_fn("dsv41_fused_engram_gate_quarot")?,
             fn_kv_norm_rope_scatter: get_fn("dsv41_fused_kv_norm_rope_scatter")?,
             fn_mhc_collapse_norm: get_fn("dsv41_fused_mhc_collapse_norm")?,
@@ -1617,6 +1623,15 @@ impl AclGraph {
     where
         F: FnOnce(&mut DeviceCtx) -> Result<()>,
     {
+        Self::capture_with(ctx, f).map(|(graph, ())| graph)
+    }
+
+    /// Retain descriptors of graph outputs together with the recorded work.
+    /// End capture even when building the graph returned an error.
+    pub(crate) fn capture_with<T, F>(ctx: &mut DeviceCtx, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut DeviceCtx) -> Result<T>,
+    {
         check_acl(
             unsafe { aclmdlRICaptureBegin(ctx.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) },
             "aclmdlRICaptureBegin",
@@ -1624,9 +1639,11 @@ impl AclGraph {
         let res = f(ctx);
         let mut handle: AclmdlRI = ptr::null_mut();
         let end_rc = unsafe { aclmdlRICaptureEnd(ctx.stream, &mut handle) };
-        res?;
         check_acl(end_rc, "aclmdlRICaptureEnd")?;
-        Ok(Self { handle })
+        // A capture can finish even if a later launch failed. Own the
+        // returned handle before propagating errors from the body.
+        let graph = Self { handle };
+        Ok((graph, res?))
     }
 
     pub fn replay(&self, ctx: &DeviceCtx) -> Result<()> {
@@ -4957,6 +4974,151 @@ pub mod ops {
             )
         }
         .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// BF16 logits to one pair of 32-bit words per row. The first word
+    /// contains the FP32 score bits and the second the local token ID.
+    pub(crate) fn top1_bf16(ctx: &DeviceCtx, logits: &Tensor, out: &mut Tensor) -> Result<()> {
+        anyhow::ensure!(logits.shape.len() == 2, "expected a matrix of logits");
+        let rows = logits.shape[0];
+        let cols = logits.shape[1];
+        anyhow::ensure!(
+            logits.dtype == DType::BF16 && (0..=i32::MAX as i64).contains(&rows)
+                && (1..=i32::MAX as i64).contains(&cols)
+                && out.dtype == DType::I32 && out.shape == [rows, 2],
+            "invalid packed top-1 tensors"
+        );
+        if rows == 0 {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct Args {
+            logits: *mut c_void,
+            out: *mut c_void,
+            rows: i64,
+            cols: i64,
+        }
+        let mut args = Args { logits: logits.buf.ptr, out: out.buf.ptr, rows, cols };
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_top1_bf16,
+                    (rows as u32).min(48),
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_top1_bf16)",
+        )
+    }
+
+    /// Receive order from AllToAllV is peer-major, then expert-major.
+    pub(crate) fn recv_metadata(
+        ctx: &DeviceCtx,
+        counts: &Tensor,
+        rank: usize,
+        peers: usize,
+        ids: &mut Tensor,
+        groups: &mut Tensor,
+    ) -> Result<()> {
+        anyhow::ensure!(ids.shape.len() == 2 && groups.shape.len() == 1, "invalid receive layout");
+        let rows = ids.shape[0];
+        let local = groups.shape[0];
+        anyhow::ensure!(
+            rank < peers && rows > 0 && ids.shape == [rows, 1]
+                && local > 0 && local * peers as i64 <= 512
+                && counts.shape == [(peers * peers) as i64 * local]
+                && counts.dtype == DType::I32 && ids.dtype == DType::I32
+                && groups.dtype == DType::I64 && groups.shape == [local],
+            "invalid expert exchange dimensions"
+        );
+        #[repr(C)]
+        struct Args {
+            counts: *mut c_void,
+            ids: *mut c_void,
+            groups: *mut c_void,
+            peers: i64,
+            rank: i64,
+            local: i64,
+            rows: i64,
+        }
+        let mut args = Args {
+            counts: counts.buf.ptr,
+            ids: ids.buf.ptr,
+            groups: groups.buf.ptr,
+            peers: peers as i64,
+            rank: rank as i64,
+            local,
+            rows,
+        };
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_recv_metadata,
+                    local.min(48) as u32,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_recv_metadata)",
+        )
+    }
+
+    /// Resolve the Markov TopK winners and save the step in one launch.
+    pub(crate) fn dsv41_markov_select(
+        ctx: &DeviceCtx,
+        packed: &Tensor,
+        prev: &mut Tensor,
+        row: &mut Tensor,
+    ) -> Result<()> {
+        anyhow::ensure!(prev.shape.len() == 1 && packed.shape.len() == 3, "invalid winner layout");
+        let batch = prev.shape[0];
+        let ranks = packed.shape[0];
+        anyhow::ensure!(
+            (1..=16).contains(&ranks) && (1..=i32::MAX as i64).contains(&batch)
+                && packed.shape == [ranks, 2, batch]
+                && prev.shape == [batch] && row.shape == [1, batch]
+                && packed.dtype == DType::I32 && prev.dtype == DType::I32 && row.dtype == DType::I32,
+            "invalid DSpark winner packet"
+        );
+        #[repr(C)]
+        struct Args {
+            packed: *mut c_void,
+            prev: *mut c_void,
+            row: *mut c_void,
+            batch: i64,
+            ranks: i64,
+        }
+        let mut args = Args {
+            packed: packed.buf.ptr,
+            prev: prev.buf.ptr,
+            row: row.buf.ptr,
+            batch,
+            ranks,
+        };
+        check_acl(
+            unsafe {
+                aclrtLaunchKernelWithHostArgs(
+                    ctx.custom_aiv.fn_markov_select,
+                    ((batch + 7) / 8).min(48) as u32,
+                    ctx.stream,
+                    ptr::null_mut(),
+                    &mut args as *mut Args as *mut c_void,
+                    std::mem::size_of::<Args>(),
+                    ptr::null_mut(),
+                    0,
+                )
+            },
+            "aclrtLaunchKernelWithHostArgs(dsv41_markov_select)",
+        )
     }
 
     /// Custom Ascend C fused DSpark Markov step `add(base_logits[r*K+j], m_bias[r]) + local argmax + vocab_offset`

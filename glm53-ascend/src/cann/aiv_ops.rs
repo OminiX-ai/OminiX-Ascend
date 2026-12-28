@@ -796,6 +796,40 @@ pub fn glm53_fused_unpack_mask_ep8_bf16(
     }
 }
 
+/// BF16 logits to one pair of 32-bit words per row. The first word
+/// contains the FP32 score bits and the second the local token ID.
+pub(crate) fn top1_bf16(ctx: &DeviceCtx, logits: &Tensor, out: &mut Tensor) -> Result<()> {
+    anyhow::ensure!(logits.shape.len() == 2, "expected a matrix of logits");
+    let rows = logits.shape[0];
+    let cols = logits.shape[1];
+    anyhow::ensure!(
+        logits.dtype == DType::BF16 && (0..=i32::MAX as i64).contains(&rows)
+            && (1..=i32::MAX as i64).contains(&cols)
+            && out.dtype == DType::I32 && out.shape == [rows, 2],
+        "invalid packed top-1 tensors"
+    );
+    if rows == 0 {
+        return Ok(());
+    }
+    #[repr(C)]
+    struct Args {
+        logits: *mut c_void,
+        out: *mut c_void,
+        rows: i64,
+        cols: i64,
+    }
+    let mut args = Args { logits: logits.buf.ptr, out: out.buf.ptr, rows, cols };
+    unsafe {
+        launch_aiv(
+            ctx.custom_aiv.fn_top1_bf16,
+            (rows as u32).min(48),
+            ctx.stream,
+            &mut args,
+            "glm53_top1_bf16",
+        )
+    }
+}
+
 /// Kernel 11: Single-pass LM-head `BF16 -> F32` cast + local Top-1 Argmax (`top1_idx_out` is `I32`).
 pub fn glm53_fused_cast_f32_argmax(
     ctx: &DeviceCtx,

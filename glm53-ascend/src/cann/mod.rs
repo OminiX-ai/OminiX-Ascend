@@ -200,6 +200,7 @@ pub struct CustomAivKernels {
     pub fn_router_pack_ep8_bf16: AclrtFuncHandle,
     pub fn_unpack_mask_ep8_bf16: AclrtFuncHandle,
     pub fn_cast_f32_argmax: AclrtFuncHandle,
+    pub fn_top1_bf16: AclrtFuncHandle,
     pub fn_mtp_eh_norm_cat: AclrtFuncHandle,
     pub fn_fill_dense_sparse_indices: AclrtFuncHandle,
 }
@@ -251,6 +252,7 @@ impl CustomAivKernels {
             fn_router_sigmoid: get_fn("glm53_fused_router_sigmoid")?,
             fn_router_pack_ep8_bf16: get_fn("glm53_fused_router_pack_ep8_bf16")?,
             fn_unpack_mask_ep8_bf16: get_fn("glm53_fused_unpack_mask_ep8_bf16")?,
+            fn_top1_bf16: get_fn("glm53_top1_bf16")?,
             fn_cast_f32_argmax: get_fn("glm53_fused_cast_f32_argmax")?,
             fn_mtp_eh_norm_cat: get_fn("glm53_fused_mtp_eh_norm_cat")?,
             fn_fill_dense_sparse_indices: get_fn("glm53_fill_dense_sparse_indices")?,
@@ -1561,6 +1563,15 @@ impl AclGraph {
     where
         F: FnOnce(&mut DeviceCtx) -> Result<()>,
     {
+        Self::capture_with(ctx, f).map(|(graph, ())| graph)
+    }
+
+    /// Retain descriptors of graph outputs together with the recorded work.
+    /// End capture even when building the graph returned an error.
+    pub(crate) fn capture_with<T, F>(ctx: &mut DeviceCtx, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut DeviceCtx) -> Result<T>,
+    {
         check_acl(
             unsafe { aclmdlRICaptureBegin(ctx.stream, ACL_MODEL_RI_CAPTURE_MODE_THREAD_LOCAL) },
             "aclmdlRICaptureBegin",
@@ -1568,9 +1579,11 @@ impl AclGraph {
         let res = f(ctx);
         let mut handle: AclmdlRI = ptr::null_mut();
         let end_rc = unsafe { aclmdlRICaptureEnd(ctx.stream, &mut handle) };
-        res?;
         check_acl(end_rc, "aclmdlRICaptureEnd")?;
-        Ok(Self { handle })
+        // A capture can finish even if a later launch failed. Own the
+        // returned handle before propagating errors from the body.
+        let graph = Self { handle };
+        Ok((graph, res?))
     }
 
     pub fn replay(&self, ctx: &DeviceCtx) -> Result<()> {
