@@ -10,7 +10,7 @@ The selector checks the chip, data types, workspace and supported projectors bef
 
 Each of the 24 Cube cores has two vector subblocks. All three read the expert counts, including empty experts, in the same order. They derive the same tiles without a host-side prefix sum. The vector subblocks expand signed nibbles. Group-32 dequantization multiplies in FP32 and rounds once to BF16. Group-128 uses FP16 throughout expansion. The Cube accumulates in FP32 before casting the result. Two alternating workspace regions and per-team flags prevent early consumption or reuse. The two streams in overlapping DeepSeek batches keep separate workspaces.
 
-For a capacity of up to 96 assignments in DeepSeek or 128 in GLM, each Cube retains its activation block in L1. For the 5,120, 6,144 and 2,048 inner dimensions, the vectors publish 1,024 rows of dequantized weights per notification. Cube reads two 512-row pages before returning that slot. The 2,304 dimension uses a 768-row strip. At capacities above 768 the kernel schedules up to 256 rows per expert job and trims the last matrix product to the live rows. The 128-channel weight layout is unchanged.
+For a capacity of up to 96 assignments in DeepSeek or 128 in GLM, each Cube retains its activation block in L1. For the 5,120, 6,144 and 2,048 inner dimensions, the vectors publish 1,024 rows of dequantized weights per notification. Cube reads two 512-row pages before returning that slot. The 2,304 dimension uses a 768-row strip. At capacities above 768, DeepSeek schedules up to 256 rows per expert job. GLM schedules 64 rows for capacities 129–768 and 128 for larger capacities. Each vector worker expands 256 rows of GLM weights at once for every capacity. GLM keeps the 1,024-row notification interval in prefill. Both models round the final matrix product up to the next 16-row tile and store only the live rows. The 128-channel weight layout is unchanged.
 
 The vector store uses a contiguous copy. The matrix pipe orders successive products into the same accumulator. A matrix-to-fixpipe event protects each output, and its reverse prevents the next job from recycling L0C before the store completes. An earlier prototype with 64-channel panels hit a device error without explicit ordering. It was discarded. A separate ordered retest passed but was slower.
 
@@ -46,6 +46,23 @@ For large prefill, record the 48 local expert counts for each of 40 layers and e
 See the [breakdown by projector](all_route_summary.csv). The control is the original 128-channel panel kernel at `ad66afb7c`. The `probe184` timings use the mixed image extracted from the linked candidate. Each row in the detailed measurement package includes a unique run, layer, rank and projection.
 
 For short batches the [rotating weights test](selected.csv) cycles independent synthetic weights across layers. The selected schedule improved all 32 nonempty route patterns over the prior panels. The median ratios for K = 2,048, 2,304, 5,120 and 6,144 were 1.026×, 1.081×, 1.062× and 1.092×. This test uses the selected kernel in isolation.
+
+## GLM prefill scheduling
+
+The initial short-sequence tuning at `1170f5437` left GLM prefill slower on 11 of 14 measured cases relative to `ad66afb7c`. A follow-up compared eight schedules on exactly the same inputs, using one engine load per parallel mode. The selected schedule publishes 1,024 weight rows at a time, with 256 rows per vector operation and a 128-token limit per large matrix product. The BF16 path and GLM capacities through 128 stay unchanged.
+
+The TP8 fixture runs 78 target layers. The DP2/TP4 fixture runs 64. Both load converted GLM‑5.4 weights with BF16 expert scales and exercise the GLM‑5.3 engine without MTP or the additional loop. Each input runs 16 timed repetitions of each schedule. The order rotates and reverses each pair. The two additional passes before and after timing compare the 6,144-channel hidden output, greedy ID and all 154,880 vocabulary scores for every request. All eight schedules matched. The timed passes check the greedy ID only.
+
+| Plan | Cases faster than initial panel | Paired trials faster | Median vs initial panel | Median vs short-sequence tuning |
+|---|---:|---:|---:|---:|
+| TP8 | 7/7 | 106/112 | 1.0410× | 1.0555× |
+| DP2/TP4 | 7/7 | 102/112 | 1.0214× | 1.0347× |
+
+The ratios compare the median elapsed time per input, then take the median over inputs. Relative to the initial panel the chosen schedule improved all 14 cases in each half of the timed trials. The largest input was 1,024 tokens per replica. These are engine prefill calls. No network, request queue or text decoding time is included.
+
+The [trial records](glm_prefill_samples.csv), [per-input results](glm_prefill.csv) and [eight schedules](glm_schedules.csv) use ID 0 for the initial panel, 1 for short-sequence tuning and 5 for the selected schedule. Run `python3 check_prefill.py` to verify the ordering, timing and counts. To reproduce the eight-way search, check out the original source at `d173c2557` in a new build directory and use `reproduction/gmm/mixed/glm/run.sh` in the measurement package.
+
+The [combined recheck](glm_recheck.csv) repeated the five configurations above including the 106-pass GLM‑5.4 text test. All 1,448,496 calls matched the native product on 925,618,503,680 live bytes. Separate from these checks, [1,290 standalone tests](glm_sweep.csv) included padding and zero-row cases. Each set of results stands on its own.
 
 ## Reproduce the isolated comparison
 

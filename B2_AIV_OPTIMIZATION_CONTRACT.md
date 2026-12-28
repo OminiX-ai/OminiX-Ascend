@@ -84,6 +84,8 @@ DeepSeek TP8 now retains up to three residual rows per worker. A four-process te
 
 At 2,048 and 2,176 padded sparse slots, the GLM index width matters even when every discarded entry is −1. Shortening the index list changed BF16 results on 49 of 297 tested shapes. The second-pass circular KV allocation keeps the original index width.
 
+With the B2 FP16 expert schedule, all 14 prefill inputs improved in both halves of the 16 timed trials. Relative to the previous short-input schedule, median prefill ratios were 1.0555× for 78 layers on TP8 and 1.0347× for 64 layers on DP2/TP4. Both use compatible GLM‑5.4 weights without the loop. A separate instrumented build repeated 1,448,496 live projections including the GLM‑5.4 text loop. All 925,618,503,680 bytes matched ACLNN.
+
 ## 4. Architecture target
 
 ```text
@@ -171,7 +173,7 @@ At 2,048 and 2,176 padded sparse slots, the GLM index width matters even when ev
    - [x] Measure the GLM direct restore and shared expert addition with native FP16 rounding.
    - [x] Check fused selection and expansion for a single GLM token, including empty ranks and route ties.
    - [x] Check whether 910B2 TP8 can avoid exchanging seven padding rows on single-token DeepSeek graphs without changing BF16 reductions.
-   - [ ] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
+   - [x] Compare prefill schedules for GLM on the 78-layer and 64-layer fixtures with one set of weights per process.
    - [ ] Measure attention and FFN residual reductions plus direct single-token dispatch in the DeepSeek graphs.
    - [ ] Measure 6,144-channel GLM residual normalization inside the quantized graph.
    - [ ] Exercise initialization failure before the first collective, during KV allocation and while binding the AIV image on B2.
@@ -327,6 +329,8 @@ Compare outputs byte for byte for changes to scheduling and data movement, inclu
 
 - 2026-12-28. Retain all GLM sparse index columns. On two B2 attention banks even the subset through 512 positions showed 27 failures in 61 cases. The separate nine-page second-pass cache still passes the original 49 generation comparisons.
 
+- 2026-12-28. Select 256-row FP16 vector operations and 1,024-row publication groups for all GLM capacities. At more than 768 allocated assignments use at most 128 tokens per job. Arm 5 won 208 of 224 paired trials against the initial panel and all 14 case medians. DeepSeek retains its BF16 schedule.
+
 ## 9. Parallelism playbook
 
 Use separate hardware processes for independent measurements. Keep one writer for shared code and integrate only tested variants. Compare both chip families to the same baseline.
@@ -383,6 +387,7 @@ Use separate hardware processes for independent measurements. Keep one writer fo
 - `docs/benchmarks/910b/910b2/routed_w4/{selected,all_route_summary}.csv` record rotating layer weights and the full DeepSeek route replay.
 - `deepseek-v41-ascend/src/model.rs` selects fixed-address graph buffers for small TP8 buckets. `docs/benchmarks/910b/910b2/deepseek_tp8/` contains the collective and generation comparisons.
 - `docs/benchmarks/910b/910b2/glm54_window/short_{indices,cases}.csv` records the rejected sparse-index experiment and exact controls.
+- `docs/benchmarks/910b/910b2/routed_w4/check_prefill.py` verifies timing order, per-case summaries and the combined projection checks.
 
 ## 11. Session boot checklist
 

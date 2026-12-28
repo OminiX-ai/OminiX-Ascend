@@ -17,7 +17,7 @@ __aicore__ inline void execute(GM_ADDR addr, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM
     // The FP16 path can expand twice as many rows in UB. A pair of
     // vector subblocks publishes one K strip per notification. The
     // Cube consumes it in smaller L1 pages, keeping two pages live.
-    constexpr int V = G == 128 && M == 16 ? 256 : 128;
+    constexpr int V = G == 128 ? 256 : 128;
     constexpr int Page = M == 256 ? 256 : (K == 1024 ? 512 : K);
     static_assert(K % Page == 0 && K <= 1024);
     constexpr int tile = K * N;
@@ -123,9 +123,9 @@ OP_MIX(ominix_routed_w4a16)(GM_ADDR ctrl, GM_ADDR x, GM_ADDR w, GM_ADDR s, GM_AD
     if (cap <= 128)
         execute<half, 128, 1024, 16>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     else if (cap <= 768)
-        execute<half, 128, 512, 64>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+        execute<half, 128, 1024, 64>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
     else
-        execute<half, 128, 512, 256>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
+        execute<half, 128, 1024, 128>(ctrl, x, w, s, counts, y, tmp, experts, cap, k, n, blocks);
 #else
     if (k == 2304) {
         if (cap <= 96)
